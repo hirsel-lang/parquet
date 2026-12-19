@@ -1,0 +1,881 @@
+// File metadata: the footer model, its bounded parse, and `open`.
+
+/// Why a read, plan or typed binding was refused. Every limit is checked
+/// before the bytes or values it admits are fetched or allocated.
+pub type Fault =
+    NotParquet
+    | Truncated
+    | Corrupt(String)
+    | Unsupported(String)
+    | Over(String)
+    | Fetch(u64, u64)
+    | NoColumn(String)
+    | MissingColumn(String)
+    | Incompatible(String)
+    | Nullability(String)
+    | Narrowing(String)
+    | UnexpectedNull(String)
+    | OutOfRange(String)
+    | Partial(String)
+    | Predicate(String)
+    | Shape(String)
+    | Rejected(Error)
+    | Decode
+
+/// Caller-chosen read bounds. `footer_bytes` caps the metadata, `chunk_bytes`
+/// one stored column chunk, `page_bytes` one decompressed page, `group_rows`
+/// the rows of a row group and `group_bytes` the decompressed bytes one
+/// `read_group` decodes across its columns.
+pub type Limits: send {
+    file_bytes: u64,
+    footer_bytes: u64,
+    columns: u64,
+    row_groups: u64,
+    group_rows: u64,
+    chunk_bytes: u64,
+    page_bytes: u64,
+    group_bytes: u64,
+}
+
+/// 1 GiB files, 16 MiB footers, 4096 columns, 65536 groups, 2^24 rows a group,
+/// 256 MiB chunks, 64 MiB pages and 512 MiB decoded a group.
+pub fn limits() -> Limits {
+    Limits(
+        file_bytes: 1 << 30,
+        footer_bytes: 1 << 24,
+        columns: 4096,
+        row_groups: 65536,
+        group_rows: 1 << 24,
+        chunk_bytes: 1 << 28,
+        page_bytes: 1 << 26,
+        group_bytes: 1 << 29,
+    )
+}
+
+/// A cell of a flat row. `Missing` is a null; integers widen to 64 bits and
+/// FLOAT widens exactly to `Real`.
+pub type Cell: send =
+    Missing
+    | Flag(bool)
+    | Signed(i64)
+    | Unsigned(u64)
+    | Real(f64)
+    | Chars(String)
+    | Octets(Bytes)
+
+/// A leaf column of a file. `kind` is None for a type this reader does not
+/// map (INT96, FIXED_LEN_BYTE_ARRAY, DECIMAL, DATE, non-UTC or non-microsecond
+/// timestamps); such a column can be listed but not read.
+pub type Field: send {
+    name: String,
+    kind: Option[Kind],
+    nullable: bool,
+    physical: u8,
+    why: String,
+}
+
+/// Row-group statistics for one column. Absent bounds are unknown.
+pub type Stats: send {
+    nulls: Option[u64],
+    min: Option[Cell],
+    max: Option[Cell],
+}
+
+pub type ChunkInfo: send {
+    codec: u64,
+    values: u64,
+    offset: u64,
+    length: u64,
+    stats: Stats,
+}
+
+pub type RowGroup: send {
+    rows: u64,
+    chunks: List[ChunkInfo],
+}
+
+/// An opened file's footer.
+pub type File: send {
+    size: u64,
+    rows: u64,
+    fields: List[Field],
+    groups: List[RowGroup],
+    notes: List[(String, String)],
+    created_by: Option[String],
+}
+
+/// A caller's byte-range read: `fetch(offset, length)` returns exactly that
+/// many bytes or an error. The reader never asks for bytes outside the file.
+pub type Fetch = scoped fn(u64, u64) -> Result[Bytes, ()]
+
+/// Reads `length` bytes at `offset` from an in-memory file, for a Fetch.
+pub fn slice_of(data: Bytes, offset: u64, length: u64) -> Result[Bytes, ()] {
+    if offset > list.len(data) || length > list.len(data) - offset {
+        return Error(())
+    }
+    Ok(clone(list.slice(data, offset, offset + length)))
+}
+
+fn joined(a: String, b: String) -> String {
+    let mut s = string.from(a)
+    string.push(mut s, b)
+    s
+}
+
+fn fetch_exact(fetch: Fetch, offset: u64, length: u64) -> Result[Bytes, Fault] {
+    match fetch(offset, length) {
+        Ok(take b) => if list.len(b) == length {
+            Ok(take b)
+        } else {
+            Error(Fetch(offset, length))
+        },
+        Error(_) => Error(Fetch(offset, length)),
+    }
+}
+
+type Element {
+    name: String,
+    physical: Option[u64],
+    repetition: u64,
+    children: u64,
+    converted: Option[u64],
+    logical: Logical,
+}
+
+type Logical: key =
+    NoLogical
+    | LString
+    | LInteger(u8, bool)
+    | LTimestamp(bool, u64)
+    | LJson
+    | LEnum
+    | LOther
+
+fn parse_logical(b: Bytes, mut at: u64) -> Result[Logical, Fault] {
+    let mut prev = 0i64
+    let mut out: Logical = NoLogical
+    loop {
+        let (id, kind) = read_field(b, mut at, mut prev)?
+        if kind == T_STOP {
+            break
+        }
+        if kind != T_STRUCT {
+            skip(b, mut at, kind, false, 1)?
+            continue
+        }
+        match id {
+            1 => {
+                skip(b, mut at, kind, false, 1)?
+                out = LString
+            },
+            4 => {
+                skip(b, mut at, kind, false, 1)?
+                out = LEnum
+            },
+            12 => {
+                skip(b, mut at, kind, false, 1)?
+                out = LJson
+            },
+            8 => {
+                let mut inner = 0i64
+                let mut utc = false
+                let mut unit = 0u64
+                loop {
+                    let (field, t) = read_field(b, mut at, mut inner)?
+                    if t == T_STOP {
+                        break
+                    }
+                    if field == 1 && (t == T_TRUE || t == T_FALSE) {
+                        utc = field_bool(t)?
+                    } else if field == 2 && t == T_STRUCT {
+                        let mut u = 0i64
+                        loop {
+                            let (which, ut) = read_field(b, mut at, mut u)?
+                            if ut == T_STOP {
+                                break
+                            }
+                            unit = int.narrow(which)
+                            skip(b, mut at, ut, false, 2)?
+                        }
+                    } else {
+                        skip(b, mut at, t, false, 2)?
+                    }
+                }
+                out = LTimestamp(utc, unit)
+            },
+            10 => {
+                let mut inner = 0i64
+                let mut bits = 0u8
+                let mut signed = true
+                loop {
+                    let (field, t) = read_field(b, mut at, mut inner)?
+                    if t == T_STOP {
+                        break
+                    }
+                    if field == 1 && t == T_BYTE {
+                        bits = byte_at(b, mut at)?
+                    } else if field == 2 && (t == T_TRUE || t == T_FALSE) {
+                        signed = field_bool(t)?
+                    } else {
+                        skip(b, mut at, t, false, 2)?
+                    }
+                }
+                out = LInteger(bits, signed)
+            },
+            _ => {
+                skip(b, mut at, kind, false, 1)?
+                out = LOther
+            },
+        }
+    }
+    Ok(out)
+}
+
+fn parse_element(b: Bytes, mut at: u64) -> Result[Element, Fault] {
+    let mut prev = 0i64
+    let mut e = Element(
+        name: string.new(),
+        physical: None,
+        repetition: 0,
+        children: 0,
+        converted: None,
+        logical: NoLogical,
+    )
+    loop {
+        let (id, kind) = read_field(b, mut at, mut prev)?
+        if kind == T_STOP {
+            break
+        }
+        match id {
+            1 if kind == T_I32 => {
+                e.physical = Some(read_count(b, mut at)?)
+            },
+            3 if kind == T_I32 => {
+                e.repetition = read_count(b, mut at)?
+            },
+            4 if kind == T_BINARY => {
+                e.name = read_text(b, mut at)?
+            },
+            5 if kind == T_I32 => {
+                e.children = read_count(b, mut at)?
+            },
+            6 if kind == T_I32 => {
+                e.converted = Some(read_count(b, mut at)?)
+            },
+            10 if kind == T_STRUCT => {
+                e.logical = parse_logical(b, mut at)?
+            },
+            _ => skip(b, mut at, kind, false, 1)?,
+        }
+    }
+    Ok(take e)
+}
+
+// Maps a leaf's physical, converted and logical types to a Kind, or the reason it is unmapped.
+fn leaf_kind(e: Element) -> Result[Kind, String] {
+    let Some(physical) = e.physical else {
+        return Error("group column")
+    }
+    let converted = match e.converted {
+        Some(c) => c,
+        None => 0xffff,
+    }
+    match physical {
+        0 => Ok(Bool),
+        1 | 2 => {
+            let wide = physical == 2
+            match e.logical {
+                LInteger(bits, signed) => {
+                    let fits = if wide {
+                        bits == 64
+                    } else {
+                        bits == 8 || bits == 16 || bits == 32
+                    }
+                    if !fits {
+                        return Error("integer width does not match its physical type")
+                    }
+                    if signed {
+                        Ok(Int(bits))
+                    } else {
+                        Ok(Uint(bits))
+                    }
+                },
+                LTimestamp(utc, unit) => if wide && utc && unit == 2 {
+                    Ok(Micros)
+                } else {
+                    Error("timestamp other than UTC microseconds")
+                },
+                NoLogical => {
+                    if converted >= 11 && converted <= 18 {
+                        let signed = converted >= 15
+                        let step = if signed {
+                            converted - 15
+                        } else {
+                            converted - 11
+                        }
+                        let bits: u8 = int.narrow(8u64 << step)
+                        if (bits == 64) != wide {
+                            return Error("integer width does not match its physical type")
+                        }
+                        if signed {
+                            Ok(Int(bits))
+                        } else {
+                            Ok(Uint(bits))
+                        }
+                    } else if converted == 10 && wide {
+                        Ok(Micros)
+                    } else if converted == 0xffff {
+                        if wide {
+                            Ok(Int(64))
+                        } else {
+                            Ok(Int(32))
+                        }
+                    } else {
+                        Error("annotated integer type")
+                    }
+                },
+                _ => Error("annotated integer type"),
+            }
+        },
+        4 => if converted == 0xffff && e.logical == NoLogical {
+            Ok(Float)
+        } else {
+            Error("annotated FLOAT")
+        },
+        5 => if converted == 0xffff && e.logical == NoLogical {
+            Ok(Double)
+        } else {
+            Error("annotated DOUBLE")
+        },
+        6 => match e.logical {
+            LString => Ok(Text),
+            LJson => Ok(Text),
+            LEnum => Ok(Text),
+            NoLogical => if converted == 0 || converted == 4 || converted == 19 {
+                Ok(Text)
+            } else if converted == 0xffff {
+                Ok(Blob)
+            } else {
+                Error("annotated BYTE_ARRAY")
+            },
+            _ => Error("annotated BYTE_ARRAY"),
+        },
+        3 => Error("INT96"),
+        7 => Error("FIXED_LEN_BYTE_ARRAY"),
+        _ => Error("unknown physical type"),
+    }
+}
+
+type RawStats {
+    nulls: Option[u64],
+    min: Option[Bytes],
+    max: Option[Bytes],
+    legacy_min: Option[Bytes],
+    legacy_max: Option[Bytes],
+}
+
+fn parse_stats(b: Bytes, mut at: u64) -> Result[RawStats, Fault] {
+    let mut prev = 0i64
+    let mut s = RawStats(nulls: None, min: None, max: None, legacy_min: None, legacy_max: None)
+    loop {
+        let (id, kind) = read_field(b, mut at, mut prev)?
+        if kind == T_STOP {
+            break
+        }
+        match id {
+            1 if kind == T_BINARY => {
+                s.legacy_max = Some(read_binary(b, mut at)?)
+            },
+            2 if kind == T_BINARY => {
+                s.legacy_min = Some(read_binary(b, mut at)?)
+            },
+            3 if kind == T_I64 => {
+                s.nulls = Some(read_count(b, mut at)?)
+            },
+            5 if kind == T_BINARY => {
+                s.max = Some(read_binary(b, mut at)?)
+            },
+            6 if kind == T_BINARY => {
+                s.min = Some(read_binary(b, mut at)?)
+            },
+            _ => skip(b, mut at, kind, false, 1)?,
+        }
+    }
+    Ok(take s)
+}
+
+type RawChunk {
+    external: bool,
+    physical: u64,
+    path: List[String],
+    codec: u64,
+    values: u64,
+    stored: u64,
+    data_at: Option[u64],
+    dict_at: Option[u64],
+    stats: Option[RawStats],
+}
+
+fn parse_meta(b: Bytes, mut at: u64, mut c: RawChunk) -> Result[(), Fault] {
+    let mut prev = 0i64
+    loop {
+        let (id, kind) = read_field(b, mut at, mut prev)?
+        if kind == T_STOP {
+            break
+        }
+        match id {
+            1 if kind == T_I32 => {
+                c.physical = read_count(b, mut at)?
+            },
+            3 if kind == T_LIST => {
+                let (count, element) = read_list(b, mut at)?
+                expect(element, T_BINARY)?
+                for _ in 0u64 .. count {
+                    list.push(mut c.path, read_text(b, mut at)?)
+                }
+            },
+            4 if kind == T_I32 => {
+                c.codec = read_count(b, mut at)?
+            },
+            5 if kind == T_I64 => {
+                c.values = read_count(b, mut at)?
+            },
+            7 if kind == T_I64 => {
+                c.stored = read_count(b, mut at)?
+            },
+            9 if kind == T_I64 => {
+                c.data_at = Some(read_count(b, mut at)?)
+            },
+            11 if kind == T_I64 => {
+                c.dict_at = Some(read_count(b, mut at)?)
+            },
+            12 if kind == T_STRUCT => {
+                c.stats = Some(parse_stats(b, mut at)?)
+            },
+            _ => skip(b, mut at, kind, false, 1)?,
+        }
+    }
+    Ok(())
+}
+
+fn parse_chunk(b: Bytes, mut at: u64) -> Result[RawChunk, Fault] {
+    let mut prev = 0i64
+    let mut c = RawChunk(
+        external: false,
+        physical: 0xffff,
+        path: list.new(),
+        codec: 0,
+        values: 0,
+        stored: 0,
+        data_at: None,
+        dict_at: None,
+        stats: None,
+    )
+    let mut has_meta = false
+    loop {
+        let (id, kind) = read_field(b, mut at, mut prev)?
+        if kind == T_STOP {
+            break
+        }
+        match id {
+            1 if kind == T_BINARY => {
+                let _ = read_binary(b, mut at)?
+                c.external = true
+            },
+            3 if kind == T_STRUCT => {
+                parse_meta(b, mut at, mut c)?
+                has_meta = true
+            },
+            _ => skip(b, mut at, kind, false, 1)?,
+        }
+    }
+    if !has_meta {
+        return Error(corrupt("column chunk without metadata"))
+    }
+    Ok(take c)
+}
+
+type RawGroup {
+    rows: u64,
+    chunks: List[RawChunk],
+}
+
+fn parse_group(b: Bytes, mut at: u64, l: Limits) -> Result[RawGroup, Fault] {
+    let mut prev = 0i64
+    let mut g = RawGroup(rows: 0, chunks: list.new())
+    loop {
+        let (id, kind) = read_field(b, mut at, mut prev)?
+        if kind == T_STOP {
+            break
+        }
+        match id {
+            1 if kind == T_LIST => {
+                let (count, element) = read_list(b, mut at)?
+                expect(element, T_STRUCT)?
+                if count > l.columns {
+                    return Error(Over("columns"))
+                }
+                for _ in 0u64 .. count {
+                    list.push(mut g.chunks, parse_chunk(b, mut at)?)
+                }
+            },
+            3 if kind == T_I64 => {
+                g.rows = read_count(b, mut at)?
+            },
+            _ => skip(b, mut at, kind, false, 1)?,
+        }
+    }
+    Ok(take g)
+}
+
+type RawFile {
+    rows: u64,
+    elements: List[Element],
+    groups: List[RawGroup],
+    notes: List[(String, String)],
+    created_by: Option[String],
+    ordered: Option[List[bool]],
+}
+
+fn parse_file(b: Bytes, l: Limits) -> Result[RawFile, Fault] {
+    let mut at = 0u64
+    let mut prev = 0i64
+    let mut f = RawFile(
+        rows: 0,
+        elements: list.new(),
+        groups: list.new(),
+        notes: list.new(),
+        created_by: None,
+        ordered: None,
+    )
+    loop {
+        let (id, kind) = read_field(b, mut at, mut prev)?
+        if kind == T_STOP {
+            break
+        }
+        match id {
+            2 if kind == T_LIST => {
+                let (count, element) = read_list(b, mut at)?
+                expect(element, T_STRUCT)?
+                if count > l.columns + 1 {
+                    return Error(Over("columns"))
+                }
+                for _ in 0u64 .. count {
+                    list.push(mut f.elements, parse_element(b, mut at)?)
+                }
+            },
+            3 if kind == T_I64 => {
+                f.rows = read_count(b, mut at)?
+            },
+            4 if kind == T_LIST => {
+                let (count, element) = read_list(b, mut at)?
+                expect(element, T_STRUCT)?
+                if count > l.row_groups {
+                    return Error(Over("row_groups"))
+                }
+                for _ in 0u64 .. count {
+                    list.push(mut f.groups, parse_group(b, mut at, l)?)
+                }
+            },
+            5 if kind == T_LIST => {
+                let (count, element) = read_list(b, mut at)?
+                expect(element, T_STRUCT)?
+                for _ in 0u64 .. count {
+                    let mut kv = 0i64
+                    let mut key = string.new()
+                    let mut value = string.new()
+                    loop {
+                        let (which, t) = read_field(b, mut at, mut kv)?
+                        if t == T_STOP {
+                            break
+                        }
+                        if which == 1 && t == T_BINARY {
+                            key = read_text(b, mut at)?
+                        } else if which == 2 && t == T_BINARY {
+                            value = read_text(b, mut at)?
+                        } else {
+                            skip(b, mut at, t, false, 2)?
+                        }
+                    }
+                    list.push(mut f.notes, (take key, take value))
+                }
+            },
+            6 if kind == T_BINARY => {
+                f.created_by = Some(read_text(b, mut at)?)
+            },
+            7 if kind == T_LIST => {
+                let (count, element) = read_list(b, mut at)?
+                expect(element, T_STRUCT)?
+                let mut orders: List[bool] = list.with_capacity(count)
+                for _ in 0u64 .. count {
+                    let mut o = 0i64
+                    let mut type_defined = false
+                    loop {
+                        let (which, t) = read_field(b, mut at, mut o)?
+                        if t == T_STOP {
+                            break
+                        }
+                        if which == 1 {
+                            type_defined = true
+                        }
+                        skip(b, mut at, t, false, 2)?
+                    }
+                    list.push(mut orders, type_defined)
+                }
+                f.ordered = Some(take orders)
+            },
+            _ => skip(b, mut at, kind, false, 1)?,
+        }
+    }
+    if at != list.len(b) {
+        return Error(corrupt("bytes after the footer struct"))
+    }
+    Ok(take f)
+}
+
+fn signed32(w: u32) -> i64 {
+    let s: i32 = int.truncate(w)
+    int.widen(s)
+}
+
+// Decodes a PLAIN-encoded statistics bound, or None when its width is wrong.
+fn stat_cell(kind: Kind, raw: Bytes) -> Option[Cell] {
+    let n = list.len(raw)
+    match kind {
+        Bool => if n == 1 && raw[0] <= 1 {
+            Some(Flag(raw[0] == 1))
+        } else {
+            None
+        },
+        Int(bits) => if bits <= 32 && n == 4 {
+            let w: u32 = list.word_le(raw, 0)
+            Some(Signed(signed32(w)))
+        } else if bits == 64 && n == 8 {
+            let w: u64 = list.word_le(raw, 0)
+            Some(Signed(int.truncate(w)))
+        } else {
+            None
+        },
+        Micros => if n == 8 {
+            let w: u64 = list.word_le(raw, 0)
+            Some(Signed(int.truncate(w)))
+        } else {
+            None
+        },
+        Uint(bits) => if bits <= 32 && n == 4 {
+            let w: u32 = list.word_le(raw, 0)
+            Some(Unsigned(int.widen(w)))
+        } else if bits == 64 && n == 8 {
+            Some(Unsigned(list.word_le(raw, 0)))
+        } else {
+            None
+        },
+        Float => if n == 4 {
+            let x = float.widen(float.from_bits32(list.word_le(raw, 0)))
+            if std.float.is_nan(x) {
+                None
+            } else {
+                Some(Real(x))
+            }
+        } else {
+            None
+        },
+        Double => if n == 8 {
+            let x = float.from_bits64(list.word_le(raw, 0))
+            if std.float.is_nan(x) {
+                None
+            } else {
+                Some(Real(x))
+            }
+        } else {
+            None
+        },
+        Text => Some(Octets(clone(raw))),
+        Blob => Some(Octets(clone(raw))),
+    }
+}
+
+// The deprecated min/max fields used signed order; they bound only kinds
+// whose logical order is signed.
+fn legacy_ordered(kind: Kind) -> bool {
+    match kind {
+        Bool => true,
+        Int(_) => true,
+        Micros => true,
+        Float => true,
+        Double => true,
+        _ => false,
+    }
+}
+
+fn stats_of(kind: Option[Kind], raw: Option[RawStats], ordered: bool) -> Stats {
+    let Some(s) = raw else {
+        return Stats(nulls: None, min: None, max: None)
+    }
+    let Some(k) = kind else {
+        return Stats(nulls: s.nulls, min: None, max: None)
+    }
+    let bounds = if ordered && option.is_some(s.min) && option.is_some(s.max) {
+        (clone(s.min), clone(s.max))
+    } else if legacy_ordered(k) {
+        (clone(s.legacy_min), clone(s.legacy_max))
+    } else {
+        (None, None)
+    }
+    let (Some(lo_raw), Some(hi_raw)) = bounds else {
+        return Stats(nulls: s.nulls, min: None, max: None)
+    }
+    let (Some(min), Some(max)) = (stat_cell(k, lo_raw), stat_cell(k, hi_raw)) else {
+        return Stats(nulls: s.nulls, min: None, max: None)
+    }
+    Stats(nulls: s.nulls, min: Some(take min), max: Some(take max))
+}
+
+/// Opens a Parquet file of `size` bytes: reads its trailer and footer through
+/// `fetch`, and checks the flat schema, every row group and chunk range.
+/// Fails: NotParquet, Truncated, Corrupt, Over(limit) before fetching or
+/// allocating past a limit, Unsupported for nested or repeated columns and
+/// external chunks.
+pub fn open(size: u64, fetch: Fetch, l: Limits) -> Result[File, Fault] {
+    if size > l.file_bytes {
+        return Error(Over("file_bytes"))
+    }
+    if size < 12 {
+        return Error(NotParquet)
+    }
+    let trailer = fetch_exact(fetch, size - 8, 8)?
+    if list.slice(trailer, 4, 8) != b"PAR1" {
+        return Error(NotParquet)
+    }
+    let length32: u32 = list.word_le(trailer, 0)
+    let length: u64 = int.widen(length32)
+    if length > l.footer_bytes {
+        return Error(Over("footer_bytes"))
+    }
+    if length + 12 > size {
+        return Error(Truncated)
+    }
+    let footer_at = size - 8 - length
+    let head = fetch_exact(fetch, 0, 4)?
+    if head != b"PAR1" {
+        return Error(NotParquet)
+    }
+    let meta = fetch_exact(fetch, footer_at, length)?
+    let raw = parse_file(meta, l)?
+    let count = list.len(raw.elements)
+    if count == 0 {
+        return Error(corrupt("empty schema"))
+    }
+    let root = raw.elements[0]
+    if option.is_some(root.physical) || root.children != count - 1 {
+        return Error(Unsupported(string.from("nested schema")))
+    }
+    let mut fields: List[Field] = list.with_capacity(count - 1)
+    let mut names: Map[String, bool] = map.new()
+    for i in 1u64 .. count {
+        let e = raw.elements[i]
+        if e.children != 0 || !option.is_some(e.physical) {
+            return Error(Unsupported(string.from("nested schema")))
+        }
+        if e.repetition > 1 {
+            return Error(Unsupported(string.from("repeated column")))
+        }
+        if map.contains(names, e.name) {
+            return Error(corrupt("duplicate column name"))
+        }
+        let _ = map.insert(mut names, clone(e.name), true)
+        let (kind, why) = match leaf_kind(e) {
+            Ok(k) => (Some(k), string.new()),
+            Error(take reason) => (None, take reason),
+        }
+        list.push(
+            mut fields,
+            Field(
+                name: clone(e.name),
+                kind,
+                nullable: e.repetition == 1,
+                physical: int.narrow(option.unwrap(e.physical)),
+                why: take why,
+            ),
+        )
+    }
+    let width = list.len(fields)
+    let ordered: List[bool] = match clone(raw.ordered) {
+        Some(take o) if list.len(o) == width => take o,
+        _ => {
+            let mut none: List[bool] = list.with_capacity(width)
+            list.fill(mut none, width, false)
+            take none
+        },
+    }
+    let mut groups: List[RowGroup] = list.with_capacity(list.len(raw.groups))
+    let mut total = 0u64
+    for g in raw.groups {
+        if list.len(g.chunks) != width {
+            return Error(corrupt("row group column count"))
+        }
+        if g.rows > l.group_rows {
+            return Error(Over("group_rows"))
+        }
+        total += g.rows
+        let mut chunks: List[ChunkInfo] = list.with_capacity(width)
+        for i in 0u64 .. width {
+            let c = g.chunks[i]
+            let f = fields[i]
+            if c.external {
+                return Error(Unsupported(string.from("external column chunk")))
+            }
+            if list.len(c.path) != 1 || c.path[0] != f.name {
+                return Error(corrupt("column chunk path"))
+            }
+            if c.physical != int.widen(f.physical) {
+                return Error(corrupt("column chunk type"))
+            }
+            let Some(data_at) = c.data_at else {
+                return Error(corrupt("column chunk without a data page"))
+            }
+            let offset = match c.dict_at {
+                Some(d) if d > 0 && d < data_at => d,
+                _ => data_at,
+            }
+            if offset < 4 || offset > footer_at || c.stored > footer_at - offset {
+                return Error(corrupt("column chunk range"))
+            }
+            if c.values != g.rows {
+                return Error(corrupt("column chunk value count"))
+            }
+            list.push(
+                mut chunks,
+                ChunkInfo(
+                    codec: c.codec,
+                    values: c.values,
+                    offset,
+                    length: c.stored,
+                    stats: stats_of(f.kind, c.stats, ordered[i]),
+                ),
+            )
+        }
+        list.push(mut groups, RowGroup(rows: g.rows, chunks: take chunks))
+    }
+    if total != raw.rows {
+        return Error(corrupt("row count"))
+    }
+    Ok(File(
+        size,
+        rows: raw.rows,
+        fields: take fields,
+        groups: take groups,
+        notes: clone(raw.notes),
+        created_by: clone(raw.created_by),
+    ))
+}
+
+/// The index of the column named `name`.
+pub fn field_index(f: File, name: String) -> Option[u64] {
+    for i in 0u64 .. list.len(f.fields) {
+        if f.fields[i].name == name {
+            return Some(i)
+        }
+    }
+    None
+}

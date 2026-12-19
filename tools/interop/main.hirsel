@@ -1,0 +1,501 @@
+// Interoperability fixtures, through the packed library as a dependent sees
+// it. Writes Hirsel-made files for PyArrow and DuckDB to check, and reads the
+// files they made (listed in foreign/list.txt) into dumps verify.py compares
+// with their own reading. Text and bytes in dumps are base64, integers decimal
+// strings and floats their IEEE bits, so a dump is exact.
+
+fn flat_columns() -> List[parquet.Column] {
+    [
+        parquet.Column(name: "event_us", kind: Micros, nullable: false),
+        parquet.Column(name: "event_alt", kind: Micros, nullable: true),
+        parquet.Column(name: "u", kind: Uint(64), nullable: false),
+        parquet.Column(name: "u_alt", kind: Uint(64), nullable: true),
+        parquet.Column(name: "i", kind: Int(64), nullable: false),
+        parquet.Column(name: "i_alt", kind: Int(64), nullable: true),
+        parquet.Column(name: "x", kind: Double, nullable: false),
+        parquet.Column(name: "x_alt", kind: Double, nullable: true),
+        parquet.Column(name: "truth", kind: Bool, nullable: false),
+        parquet.Column(name: "truth_alt", kind: Bool, nullable: true),
+        parquet.Column(name: "label", kind: Text, nullable: false),
+        parquet.Column(name: "label_alt", kind: Text, nullable: true),
+        parquet.Column(name: "blob", kind: Blob, nullable: false),
+        parquet.Column(name: "blob_alt", kind: Blob, nullable: true),
+        parquet.Column(name: "all_null", kind: Int(64), nullable: true),
+    ]
+}
+
+fn flat(c: parquet.Compression) -> Bytes {
+    let mut w = result.unwrap(parquet.writer(flat_columns(), c, 65))
+    parquet.note(mut w, "parquet.fixture", "flat")
+    for j in 0u64 .. 130 {
+        let k: i64 = int.narrow(j)
+        let present = j % 2 == 0
+        let unix_us = k - 100
+        let id = 0xffffffffffffffffu64 - j
+        let number: f64 = float.from_int(k)
+        let x: f64 = match j {
+            0 => float.from_bits64(0x8000000000000000),
+            1 => 0.0,
+            2 => float.from_bits64(0x7ff0000000000000),
+            3 => float.from_bits64(0xfff0000000000000),
+            4 => float.from_bits64(0x7ff8000000000000),
+            _ => if j >= 65 {
+                0.0
+            } else {
+                number * 0.5
+            },
+        }
+        let truth = j % 3 == 0
+        let label = if j % 3 == 0 {
+            ""
+        } else {
+            "海"
+        }
+        let mut blob: Bytes = list.with_capacity(18000)
+        list.fill(mut blob, 18000, int.narrow(j))
+        parquet.push_i64(mut w, unix_us)
+        if present {
+            parquet.push_i64(mut w, unix_us)
+        } else {
+            parquet.push_null(mut w)
+        }
+        parquet.push_u64(mut w, id)
+        if present {
+            parquet.push_u64(mut w, id)
+        } else {
+            parquet.push_null(mut w)
+        }
+        parquet.push_i64(mut w, k)
+        if present {
+            parquet.push_i64(mut w, k)
+        } else {
+            parquet.push_null(mut w)
+        }
+        parquet.push_f64(mut w, x)
+        if present {
+            parquet.push_f64(mut w, x)
+        } else {
+            parquet.push_null(mut w)
+        }
+        parquet.push_bool(mut w, truth)
+        if present {
+            parquet.push_bool(mut w, truth)
+        } else {
+            parquet.push_null(mut w)
+        }
+        parquet.push_text(mut w, label)
+        if present {
+            parquet.push_text(mut w, label)
+        } else {
+            parquet.push_null(mut w)
+        }
+        parquet.push_bytes(mut w, blob)
+        if present {
+            parquet.push_bytes(mut w, b"\x00\xff")
+        } else {
+            parquet.push_null(mut w)
+        }
+        parquet.push_null(mut w)
+    }
+    parquet.finish(take w)
+}
+
+fn hybrid(c: parquet.Compression) -> Bytes {
+    let cols: List[
+        parquet.Column,
+    ] = [
+        parquet.Column(name: "run", kind: Uint(64), nullable: false),
+        parquet.Column(name: "run_alt", kind: Uint(64), nullable: true),
+    ]
+    let mut w = result.unwrap(parquet.writer(take cols, c, 1024))
+    for i in 0u64 .. 1024 {
+        let value = (i / 512) % 2
+        parquet.push_u64(mut w, value)
+        if i % 16 == 15 {
+            parquet.push_null(mut w)
+        } else {
+            parquet.push_u64(mut w, value)
+        }
+    }
+    parquet.finish(take w)
+}
+
+fn zstd_level(level: u64) -> Bytes {
+    let cols: List[
+        parquet.Column,
+    ] = [parquet.Column(name: "value", kind: Uint(64), nullable: false)]
+    let mut w = result.unwrap(parquet.writer(take cols, Zstd(int.narrow(level)), 8))
+    for i in 0u64 .. 8 {
+        parquet.push_u64(mut w, i / 4)
+    }
+    parquet.finish(take w)
+}
+
+type Size: codec = Small | Crate(u16, u16) | Custom(String)
+
+type Shipment: codec {
+    id: u64,
+    weight: f32,
+    label: String,
+    note: Option[String],
+    size: Size,
+    outcome: Result[i32, String],
+    tags: List[String],
+    dims: (u8, i64),
+}
+
+fn shipment(i: u64) -> Shipment {
+    let k: i64 = int.narrow(i)
+    let mut tags: List[String] = list.new()
+    for t in 0u64 .. i % 3 {
+        list.push(mut tags, "t\(t)")
+    }
+    Shipment(
+        id: 0xffffffffffffffffu64 - i,
+        weight: float.narrow(0.5 + float.from_int(k)),
+        label: "ship-\(i)",
+        note: if i % 4 == 0 {
+            None
+        } else {
+            Some("n\(i)")
+        },
+        size: match i % 3 {
+            0 => Small,
+            1 => Crate(int.narrow(i), 65535),
+            _ => Custom("c\(i)"),
+        },
+        outcome: if i % 2 == 0 {
+            Ok(int.narrow(0 - k * 1000))
+        } else {
+            Error("e\(i)")
+        },
+        tags: take tags,
+        dims: (int.narrow(i % 256), -9000000000 - k),
+    )
+}
+
+// Rows a typed table writes, streamed: every released prefix and the tail
+// concatenate to the file.
+fn typed_fixture() -> Result[Bytes, parquet.Fault] {
+    let mut t: parquet.Table[Shipment] = parquet.table(Zstd(3), 40)?
+    parquet.table_note(mut t, "parquet.fixture", "typed")
+    let mut out: Bytes = list.new()
+    for i in 0u64 .. 100 {
+        parquet.append(mut t, shipment(i))?
+        list.append(mut out, parquet.table_release(mut t))
+    }
+    list.append(mut out, parquet.table_finish(take t))
+    Ok(take out)
+}
+
+type Foreign: codec {
+    id: u64,
+    small: Option[i16],
+    tiny: u8,
+    ratio: Option[f32],
+    score: f64,
+    name: Option[String],
+    blob: Option[Bytes],
+    flag: Option[bool],
+    at: i64,
+    big: i64,
+    word: Option[u32],
+}
+
+fn push_b64(mut out: String, b: Bytes) {
+    string.push(mut out, "\"")
+    std.base64.encode(mut out, b)
+    string.push(mut out, "\"")
+}
+
+fn push_cell(mut out: String, c: parquet.Cell) {
+    match c {
+        Missing => string.push(mut out, "null"),
+        Flag(x) => string.push(
+            mut out,
+            if x {
+                "true"
+            } else {
+                "false"
+            },
+        ),
+        Signed(x) => string.push(mut out, "{\"i\":\"\(x)\"}"),
+        Unsigned(x) => string.push(mut out, "{\"u\":\"\(x)\"}"),
+        Real(x) => string.push(mut out, "{\"f\":\"\(float.to_bits64(x))\"}"),
+        Chars(x) => {
+            string.push(mut out, "{\"t\":")
+            push_b64(mut out, string.as_bytes(x))
+            string.push(mut out, "}")
+        },
+        Octets(x) => {
+            string.push(mut out, "{\"b\":")
+            push_b64(mut out, x)
+            string.push(mut out, "}")
+        },
+    }
+}
+
+fn kind_name(k: Option[parquet.Kind]) -> String {
+    match k {
+        None => "unmapped",
+        Some(Bool) => "bool",
+        Some(Int(b)) => "int\(b)",
+        Some(Uint(b)) => "uint\(b)",
+        Some(Float) => "float",
+        Some(Double) => "double",
+        Some(Text) => "text",
+        Some(Blob) => "blob",
+        Some(Micros) => "micros",
+    }
+}
+
+fn opt_cell[T](x: Option[T], f: scoped fn(T) -> parquet.Cell) -> parquet.Cell {
+    match x {
+        None => Missing,
+        Some(v) => f(v),
+    }
+}
+
+// Every row of a file, then the rows a selective query (id >= 500, two
+// columns) returns and the groups it skipped, then the typed Foreign rows.
+fn dump(data: Bytes) -> Result[String, parquet.Fault] {
+    let f = parquet.open(
+        list.len(data),
+        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+            parquet.slice_of(data, offset, length)
+        },
+        parquet.limits(),
+    )?
+    let mut out = string.new()
+    string.push(mut out, "{\"fields\":[")
+    for i in 0u64 .. list.len(f.fields) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "[")
+        push_b64(mut out, string.as_bytes(f.fields[i].name))
+        string.push(mut out, ",\"\(kind_name(f.fields[i].kind))\",\(f.fields[i].nullable)]")
+    }
+    string.push(mut out, "],\"rows\":[")
+    let all = parquet.plan(f, parquet.everything())?
+    let mut first = true
+    for n in 0u64 .. list.len(all.groups) {
+        let b = parquet.read_group(
+            f,
+            all,
+            n,
+            scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+                parquet.slice_of(data, offset, length)
+            },
+            parquet.limits(),
+        )?
+        for r in 0u64 .. b.rows {
+            if !first {
+                string.push(mut out, ",")
+            }
+            first = false
+            string.push(mut out, "[")
+            for c in 0u64 .. list.len(b.columns) {
+                if c > 0 {
+                    string.push(mut out, ",")
+                }
+                push_cell(mut out, b.columns[c][r])
+            }
+            string.push(mut out, "]")
+        }
+    }
+    string.push(mut out, "],\"selected\":[")
+    let q = parquet.Query(
+        columns: Some(["id", "name"]),
+        groups: None,
+        filter: Some(Ge("id", Unsigned(500))),
+    )
+    let p = parquet.plan(f, q)?
+    let mut fetched = 0u64
+    first = true
+    for n in 0u64 .. list.len(p.groups) {
+        let b = parquet.read_group(
+            f,
+            p,
+            n,
+            scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+                fetched += length
+                parquet.slice_of(data, offset, length)
+            },
+            parquet.limits(),
+        )?
+        for r in 0u64 .. b.rows {
+            if !first {
+                string.push(mut out, ",")
+            }
+            first = false
+            string.push(mut out, "[")
+            push_cell(mut out, b.columns[0][r])
+            string.push(mut out, ",")
+            push_cell(mut out, b.columns[1][r])
+            string.push(mut out, "]")
+        }
+    }
+    string.push(mut out, "],\"skipped\":[")
+    for i in 0u64 .. list.len(p.skipped) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "\(p.skipped[i])")
+    }
+    // A file whose required-in-Foreign columns are declared optional (DuckDB
+    // writes every column optional) is refused under Widen and read Checked.
+    let mut mode = "widen"
+    let first_try: Result[parquet.Reader[Foreign], parquet.Fault] = parquet.reader(f, Widen)
+    let r: parquet.Reader[Foreign] = match take first_try {
+        Ok(r) => r,
+        Error(Nullability(_)) => {
+            mode = "checked"
+            parquet.reader(f, Checked)?
+        },
+        Error(e) => return Error(e),
+    }
+    string.push(mut out, "],\"fetched\":\(fetched),\"mode\":\"\(mode)\",\"typed\":[")
+    let tp = parquet.plan(f, parquet.typed_query(r, None, None))?
+    first = true
+    for n in 0u64 .. list.len(tp.groups) {
+        let rows = parquet.read_rows(
+            r,
+            f,
+            tp,
+            n,
+            scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+                parquet.slice_of(data, offset, length)
+            },
+            parquet.limits(),
+        )?
+        for v in rows {
+            if !first {
+                string.push(mut out, ",")
+            }
+            first = false
+            let cells: List[
+                parquet.Cell,
+            ] = [
+                Unsigned(v.id),
+                opt_cell(
+                    v.small,
+                    scoped fn(x: i16) -> parquet.Cell {
+                        Signed(int.widen(x))
+                    },
+                ),
+                Unsigned(int.widen(v.tiny)),
+                opt_cell(
+                    v.ratio,
+                    scoped fn(x: f32) -> parquet.Cell {
+                        Real(float.widen(x))
+                    },
+                ),
+                Real(v.score),
+                match v.name {
+                    None => Missing,
+                    Some(s) => Chars(clone(s)),
+                },
+                match v.blob {
+                    None => Missing,
+                    Some(b) => Octets(clone(b)),
+                },
+                opt_cell(
+                    v.flag,
+                    scoped fn(x: bool) -> parquet.Cell {
+                        Flag(x)
+                    },
+                ),
+                Signed(v.at),
+                Signed(v.big),
+                opt_cell(
+                    v.word,
+                    scoped fn(x: u32) -> parquet.Cell {
+                        Unsigned(int.widen(x))
+                    },
+                ),
+            ]
+            string.push(mut out, "[")
+            for c in 0u64 .. list.len(cells) {
+                if c > 0 {
+                    string.push(mut out, ",")
+                }
+                push_cell(mut out, cells[c])
+            }
+            string.push(mut out, "]")
+        }
+    }
+    string.push(mut out, "]}")
+    Ok(take out)
+}
+
+fn fault_text(f: parquet.Fault) -> String {
+    match f {
+        NotParquet => "not parquet",
+        Truncated => "truncated",
+        Corrupt(w) => "corrupt \(w)",
+        Unsupported(w) => "unsupported \(w)",
+        Over(w) => "over \(w)",
+        Fetch(a, b) => "fetch \(a) \(b)",
+        NoColumn(w) => "no column \(w)",
+        MissingColumn(w) => "missing column \(w)",
+        Incompatible(w) => "incompatible \(w)",
+        Nullability(w) => "nullability \(w)",
+        Narrowing(w) => "narrowing \(w)",
+        UnexpectedNull(w) => "unexpected null \(w)",
+        OutOfRange(w) => "out of range \(w)",
+        Partial(w) => "partial \(w)",
+        Predicate(w) => "predicate \(w)",
+        Shape(w) => "shape \(w)",
+        Rejected(_) => "rejected",
+        Decode => "decode",
+    }
+}
+
+fn put(d: Dir, name: String, data: Bytes) -> Result[(), Exit] waits {
+    match std.file.replace(d, name, data) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(Exit(status: 1)),
+    }
+}
+
+pub fn main(d: Dir) -> Result[(), Exit] waits {
+    put(d, "plain.parquet", flat(Uncompressed))?
+    put(d, "zstd.parquet", flat(Zstd(3)))?
+    put(d, "zstd-wide-input.parquet", flat(Zstd(19)))?
+    put(d, "hybrid.parquet", hybrid(Uncompressed))?
+    put(d, "hybrid-zstd.parquet", hybrid(Zstd(3)))?
+    for level in 1u64 .. 20 {
+        put(d, "zstd-level-\(level).parquet", zstd_level(level))?
+    }
+    let Ok(typed) = typed_fixture() else {
+        return Error(Exit(status: 2))
+    }
+    put(d, "typed.parquet", typed)?
+    let mut listing = string.new()
+    if let Error(_) = std.file.read_string(d, mut listing, "foreign/list.txt") {
+        return Error(Exit(status: 3))
+    }
+    let raw = string.as_bytes(listing)
+    let mut start = 0u64
+    for at in 0u64 .. list.len(raw) {
+        if raw[at] != b'\n' {
+            continue
+        }
+        let name = clone(string.slice(listing, start, at))
+        start = at + 1
+        let mut data: Bytes = list.new()
+        if let Error(_) = std.file.read(d, mut data, "foreign/\(name)") {
+            return Error(Exit(status: 4))
+        }
+        let text = match dump(data) {
+            Ok(t) => t,
+            Error(why) => {
+                put(d, "dump-\(name).refused", string.into_bytes(fault_text(why)))?
+                continue
+            },
+        }
+        put(d, "dump-\(name).json", string.into_bytes(take text))?
+    }
+    Ok(())
+}

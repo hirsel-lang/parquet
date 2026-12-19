@@ -1,0 +1,196 @@
+# Hirsel parquet
+
+`hirsel.ai/parquet@1.0.0` reads and writes Apache Parquet files in pure Hirsel.
+One `codec` declaration both writes a table and reads it back. Files from
+other writers are read through the same typed reader or as untyped cells. The
+package depends on toolchain `std@1` and `hirsel.ai/bitpack@1`. It holds no
+authority: the caller supplies bytes to read and receives bytes to store.
+
+```hirsel
+type Order: codec {
+    id: u64,
+    customer: String,
+    amount: u32,
+    note: Option[String],
+}
+
+fn write(orders: List[Order]) -> Result[Bytes, parquet.Fault] {
+    let mut t: parquet.Table[Order] = parquet.table(Zstd(3), 10000)?
+    for o in orders {
+        parquet.append(mut t, o)?
+    }
+    Ok(parquet.table_finish(take t))
+}
+
+fn read(data: Bytes) -> Result[List[Order], parquet.Fault] {
+    let fetch = scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+        parquet.slice_of(data, offset, length)
+    }
+    let f = parquet.open(list.len(data), fetch, parquet.limits())?
+    let r: parquet.Reader[Order] = parquet.reader(f, Exact)?
+    let p = parquet.plan(f, parquet.typed_query(r, None, None))?
+    let mut out: List[Order] = list.new()
+    for n in 0u64 .. list.len(p.groups) {
+        let rows = parquet.read_rows(r, f, p, n, fetch, parquet.limits())?
+        for take o in take rows {
+            list.push(mut out, take o)
+        }
+    }
+    Ok(take out)
+}
+```
+
+`examples/consumer` is a complete dependent. CI runs it against the packed
+archive.
+
+## Writing
+
+`table[T](compression, group_rows)` opens a streaming writer whose columns are
+the codec layout of `T`. `append` adds one value as one row and cuts a row
+group every `group_rows` rows. `table_release` hands back the bytes completed
+so far, so a caller can stream a file to storage while holding at most one
+row group. `table_note` adds a footer key/value pair, and `table_finish`
+returns the remaining bytes.
+
+The untyped `writer(columns, compression, group_rows)` takes an explicit
+`Column` list and one `push_*` call per cell in column order. Columns are
+required or optional `Bool`, `Int(bits)` or `Uint(bits)` with 8, 16, 32 or
+64 bits, `Float`, `Double`, `Text`, `Blob` and UTC `Micros`. The writer emits
+V1 pages with PLAIN or dictionary encoding and an uncompressed or Zstandard
+body. Row-group statistics use logical order, keep unsigned extrema and signed
+zero, and exclude NaN from the extrema. Large byte extrema are omitted in
+pairs.
+
+## Layout
+
+A value's codec description maps to flat columns as follows:
+
+- A record field is `path.name` and a tuple element is `path.i`.
+- A sum writes its variant name as Text at `path.$tag`, with payloads at
+  `path.Variant.j`. A `Result` uses `path.$tag` with `path.Ok.0` and
+  `path.Error.0`.
+- An `Option` of a scalar, `Bytes`, list or map is a nullable column at the
+  same path. An `Option` of a tuple or record adds a Bool `path.$present`, and
+  an `Option` of an `Option` nests its payload at `path.Some`.
+- `Bytes` is Blob and unit is Text `"null"`.
+- Lists, maps and recursive types are one JSON Text column. The JSON keeps
+  every value exact: 64-bit integers as decimal strings, NaN and the
+  infinities as strings, `Bytes` as base64, and sums as `{"Name":[...]}`.
+
+Integer widths are kept: a `u16` field is a `Uint(16)` column, stored as INT32
+with the UINT_16 logical type.
+
+## Reading
+
+`open(size, fetch, limits)` reads only the footer through `fetch(offset,
+length)`. `plan(f, query)` checks a `Query` against it. A query names
+`columns` (all when None), `groups` (all when None) and a `filter`.
+`read_group(f, plan, n, fetch, limits)` fetches the chunks of only the planned
+columns of one kept group and returns a `Batch` of `Cell`s.
+
+The reader handles PLAIN, dictionary, RLE and bit-packed data in V1 and V2
+pages, compressed with nothing, Snappy, gzip or Zstandard. It refuses INT96,
+fixed-length byte arrays, decimals, dates, non-UTC or non-microsecond
+timestamps, and nested repetition with `Unsupported`.
+
+The filter is a `Pred`: comparisons, `IsNull`, `NotNull`, `And` and `Or`.
+Comparisons with null are false. A group is skipped only when its statistics
+prove that no row can match. Missing statistics and NaN keep the group, and
+`plan.skipped` lists the skipped groups. A skipped group is never fetched.
+
+### Typed reads and projection
+
+`reader[T](file, evolution)` binds each leaf of `T` to a file column. The
+`T` comes from the result's type. `read_rows` reassembles each row through
+`T`'s codec, so every value it returns is a complete, validated `T`.
+
+To read fewer columns, declare a smaller type with the fields you need, such
+as `type Amount: codec { amount: u32 }`. Only that type's columns are fetched.
+A `Batch` is the only partial form: it carries cells, not a `T`.
+`decode_batch` refuses a batch that lacks a bound column with `Partial`.
+
+### Evolution
+
+| Rule | `Exact` | `Widen` | `Checked` |
+| --- | --- | --- | --- |
+| Same kind and nullability | reads | reads | reads |
+| Column missing from the file | `MissingColumn` | absent or the field default if `T` allows it, else `MissingColumn` | same as `Widen` |
+| Narrower integer, unsigned into wider signed, Float into `f64`, `Micros` into `i64`, Text into `Bytes` | `Incompatible` | reads | reads |
+| Wider integer, Double into `f32`, Blob into `String` | `Incompatible` | `Narrowing` | per value, `OutOfRange` |
+| Required column into an `Option` | `Nullability` | reads | reads |
+| Nullable column into a required field | `Nullability` | `Nullability` | per value, `UnexpectedNull` |
+| Any other kind change | `Incompatible` | `Incompatible` | `Incompatible` |
+
+Field defaults come from the declaration, for example `level: u8 = 7`.
+
+### Limits
+
+`limits()` gives the defaults, and callers can lower any of them:
+
+| Limit | Default |
+| --- | --- |
+| File size | 1 GiB |
+| Footer | 16 MiB |
+| Columns | 4096 |
+| Row groups | 65536 |
+| Rows per group | 2^24 |
+| Stored column chunk | 256 MiB |
+| Decompressed page | 64 MiB |
+| Decompressed bytes per `read_group` | 512 MiB |
+
+Every limit is checked against the declared size before anything is fetched
+or allocated. An input that breaks one fails with `Over("<limit>")`.
+Truncated or malformed input fails with `Truncated`, `NotParquet` or
+`Corrupt`.
+
+## Runtime-described schemas
+
+A program that only has codec descriptions at run time, such as a store
+export, uses the layout directly:
+
+- `layout(versions, root)` takes `(version, std.codec.Schema)` pairs and
+  builds one widened column set. A path whose kinds no widening joins splits
+  into `path@version` columns. A path missing from some version is nullable.
+- `writer(columns(layout), ...)` opens the file.
+- `push_cells(mut w, shred(layout, version, raw)?)` writes one codec-encoded
+  value as one row.
+- Each `Leaf` carries its Hirsel `type_text` and an `encoding` label, which a
+  caller can record with `note`.
+
+## Verification
+
+```sh
+hirsel fmt --check .
+hirsel check . --locked
+hirsel test . --locked
+hirsel test . --locked --backend llvm
+tools/check-packed
+python -m pip install --require-hashes -r tools/interop/requirements.txt
+mkdir interop-out
+python -I tools/interop/verify.py generate interop-out
+tools/interop/emit.sh interop-out
+python -I tools/interop/verify.py check interop-out
+```
+
+The laws cover:
+
+- typed round trips over every layout shape
+- evolution rules and refusals
+- projection, including the exact bytes fetched
+- a brute-force oracle for statistics pruning
+- hand-built Snappy vectors
+- refusal of every truncated prefix, corrupt framing and every limit before
+  its bytes are fetched
+
+The interop job checks both directions:
+
+- DuckDB and PyArrow read every file this package writes.
+- This package reads PyArrow and DuckDB files in every combination of
+  compression (none, Snappy, gzip, Zstandard), V1 and V2 pages, and
+  dictionary or plain encoding.
+- It checks each cell and typed value.
+- It also checks the groups a selective query skips and the exact bytes it
+  fetches.
+
+`tools/check-packed` runs the consumer against the packed archive. It also
+checks that no reachable export holds authority.

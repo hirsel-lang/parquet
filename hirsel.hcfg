@@ -1,0 +1,50 @@
+pkg_v1.Package(
+    name: "hirsel.ai/parquet",
+    version: "1.0.0",
+    min_hirsel: "0.5.0",
+    description: Some("Typed Apache Parquet reading and writing derived from codec declarations."),
+    topics: Some(["parquet", "columnar", "storage", "analytics", "codec"]),
+    charge: ChargeV1,
+    sources: [
+        ("parquet.hirsel", "parquet"),
+        ("page_write.hirsel", "parquet"),
+        ("thrift_write.hirsel", "parquet"),
+        ("thrift_read.hirsel", "parquet"),
+        ("footer.hirsel", "parquet"),
+        ("snappy.hirsel", "parquet"),
+        ("page_read.hirsel", "parquet"),
+        ("read.hirsel", "parquet"),
+        ("layout.hirsel", "parquet"),
+        ("assemble.hirsel", "parquet"),
+        ("typed.hirsel", "parquet"),
+    ],
+    dependencies: [
+        (
+            "bitpack",
+            Published(
+                package: "hirsel.ai/bitpack",
+                major: 1,
+                root: "sha256:7769b6fbfc53a268f4d10aae89e7ba9e9e9b755396f04efecba3a11bf44be662",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/bitpack",
+                    rev: "82bd41f6ba36ab00f6061e5ea61afc8c9b6e8b13",
+                    reference: None,
+                    dir: None,
+                ),
+                authority: [],
+            ),
+        ),
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+    tests: Some(Tests(
+        sources: [
+            ("laws/writer_laws.hirsel", "parquet"),
+            ("laws/reader_laws.hirsel", "parquet"),
+            ("laws/typed_laws.hirsel", "parquet"),
+            ("laws/format_laws.hirsel", "parquet"),
+        ],
+        root_limit: Some(268435456),
+        grants: [],
+        runs: [],
+    )),
+)

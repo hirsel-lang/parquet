@@ -1,0 +1,751 @@
+// Reassembly: one row of layout cells back into the codec bytes of a value,
+// walking the reader's own codec description. Every cell is checked against
+// the type it fills, so a narrowing the binding admitted under Checked fails
+// on the first value that does not fit, never silently.
+
+/// The cells of one row, by layout leaf, and which paths have a bound column.
+type Row {
+    cells: List[Cell],
+    under: Map[String, bool],
+}
+
+fn row_cell(l: Layout, row: Row, path: String) -> Result[Cell, Fault] {
+    let name = leaf_name(path)
+    match map.get(l.by_path, name) {
+        Some(i) => Ok(clone(row.cells[clone(i)])),
+        None => Error(Shape("no layout column \(name)")),
+    }
+}
+
+fn has_bound_under(row: Row, path: String) -> bool {
+    if string.is_empty(path) {
+        return map.len(row.under) != 0
+    }
+    map.contains(row.under, path)
+}
+
+fn null_at(path: String) -> Fault {
+    UnexpectedNull(leaf_name(path))
+}
+
+fn range_at(path: String) -> Fault {
+    OutOfRange(leaf_name(path))
+}
+
+fn unsigned_of(c: Cell, path: String) -> Result[u64, Fault] {
+    match c {
+        Unsigned(x) => Ok(x),
+        Signed(x) => if x < 0 {
+            Error(range_at(path))
+        } else {
+            Ok(int.truncate(x))
+        },
+        Missing => Error(null_at(path)),
+        _ => Error(Incompatible(leaf_name(path))),
+    }
+}
+
+fn signed_of(c: Cell, path: String) -> Result[i64, Fault] {
+    match c {
+        Signed(x) => Ok(x),
+        Unsigned(x) => if x > 0x7fffffffffffffff {
+            Error(range_at(path))
+        } else {
+            Ok(int.truncate(x))
+        },
+        Missing => Error(null_at(path)),
+        _ => Error(Incompatible(leaf_name(path))),
+    }
+}
+
+fn put_scalar(op: u8, c: Cell, path: String, mut out: Bytes) -> Result[(), Fault] {
+    if let Missing = c {
+        return Error(null_at(path))
+    }
+    match op {
+        0 => match c {
+            Chars(t) => if t != "null" {
+                return Error(Incompatible(leaf_name(path)))
+            },
+            _ => return Error(Incompatible(leaf_name(path))),
+        },
+        1 => match c {
+            Flag(x) => std.codec.put_bool(mut out, x),
+            _ => return Error(Incompatible(leaf_name(path))),
+        },
+        2 => match c {
+            Chars(t) => {
+                let Some((ch, end)) = string.next_scalar(t, 0) else {
+                    return Error(range_at(path))
+                }
+                if end != string.byte_len(t) {
+                    return Error(range_at(path))
+                }
+                std.codec.put_char(mut out, ch)
+            },
+            _ => return Error(Incompatible(leaf_name(path))),
+        },
+        3 | 4 | 5 | 6 => {
+            let x = unsigned_of(c, path)?
+            let limit = match op {
+                3 => 0xffu64,
+                4 => 0xffffu64,
+                5 => 0xffffffffu64,
+                _ => 0xffffffffffffffffu64,
+            }
+            if x > limit {
+                return Error(range_at(path))
+            }
+            match op {
+                3 => std.codec.put_u8(mut out, int.narrow(x)),
+                4 => std.codec.put_u16(mut out, int.narrow(x)),
+                5 => std.codec.put_u32(mut out, int.narrow(x)),
+                _ => std.codec.put_u64(mut out, x),
+            }
+        },
+        7 | 8 | 9 | 10 => {
+            let x = signed_of(c, path)?
+            let bits: u64 = match op {
+                7 => 8,
+                8 => 16,
+                9 => 32,
+                _ => 64,
+            }
+            if bits < 64 {
+                let limit = 1i64 << int.narrow(bits - 1)
+                if x < -limit || x >= limit {
+                    return Error(range_at(path))
+                }
+            }
+            match op {
+                7 => std.codec.put_i8(mut out, int.narrow(x)),
+                8 => std.codec.put_i16(mut out, int.narrow(x)),
+                9 => std.codec.put_i32(mut out, int.narrow(x)),
+                _ => std.codec.put_i64(mut out, x),
+            }
+        },
+        11 => match c {
+            Real(x) => {
+                let y = float.narrow(x)
+                if !std.float.is_nan(x) && float.to_bits64(float.widen(y)) != float.to_bits64(x) {
+                    return Error(range_at(path))
+                }
+                std.codec.put_f32(mut out, y)
+            },
+            _ => return Error(Incompatible(leaf_name(path))),
+        },
+        12 => match c {
+            Real(x) => std.codec.put_f64(mut out, x),
+            _ => return Error(Incompatible(leaf_name(path))),
+        },
+        _ => match c {
+            Chars(t) => std.codec.put_string(mut out, t) ?=> |_| range_at(path),
+            Octets(b) => match string.view_utf8(b) {
+                Some(t) => std.codec.put_string(mut out, t) ?=> |_| range_at(path),
+                None => return Error(range_at(path)),
+            },
+            _ => return Error(Incompatible(leaf_name(path))),
+        },
+    }
+    Ok(())
+}
+
+/// Appends the codec bytes of the value at `at` in `expr` whose columns
+/// lie under `path`.
+fn build_expr(
+    l: Layout,
+    s: std.codec.Schema,
+    expr: Bytes,
+    at: u64,
+    row: Row,
+    path: String,
+    mut active: List[u64],
+    mut out: Bytes,
+) -> Result[(), Fault] {
+    let op = expr[at]
+    let next = at + 1
+    if op <= 13 {
+        return put_scalar(op, row_cell(l, row, path)?, path, mut out)
+    }
+    if op == 14 && expr[next] == 3 {
+        match row_cell(l, row, path)? {
+            Octets(b) => std.codec.put_bytes(mut out, b) ?=> |_| range_at(path),
+            Chars(t) => std.codec.put_bytes(mut out, string.as_bytes(t)) ?=> |_| range_at(path),
+            Missing => return Error(null_at(path)),
+            _ => return Error(Incompatible(leaf_name(path))),
+        }
+        return Ok(())
+    }
+    if op == 14 || op == 15 {
+        return json_cell(s, expr, at, row_cell(l, row, path)?, path, mut out)
+    }
+    if op == 16 {
+        let present = if expr[next] >= 16 {
+            match row_cell(l, row, child(path, "$present"))? {
+                Flag(x) => x,
+                Missing => {
+                    let inner = child(path, "$present")
+                    if map.contains(row.under, inner) {
+                        false
+                    } else {
+                        has_bound_under(row, path)
+                    }
+                },
+                _ => return Error(Incompatible(child(path, "$present"))),
+            }
+        } else {
+            match row_cell(l, row, path)? {
+                Missing => false,
+                _ => true,
+            }
+        }
+        if !present {
+            std.codec.put_tag(mut out, 0)
+            return Ok(())
+        }
+        std.codec.put_tag(mut out, 1)
+        let inner = if expr[next] == 16 {
+            child(path, "Some")
+        } else {
+            clone(path)
+        }
+        return build_expr(l, s, expr, next, row, inner, mut active, mut out)
+    }
+    if op == 17 {
+        let tag = child(path, "$tag")
+        match row_cell(l, row, tag)? {
+            Chars(t) => if t == "Ok" {
+                std.codec.put_tag(mut out, 0)
+                build_expr(l, s, expr, next, row, child(path, "Ok.0"), mut active, mut out)
+            } else if t == "Error" {
+                std.codec.put_tag(mut out, 1)
+                build_expr(
+                    l,
+                    s,
+                    expr,
+                    std.codec.schema_next(expr, next),
+                    row,
+                    child(path, "Error.0"),
+                    mut active,
+                    mut out,
+                )
+            } else {
+                Error(Incompatible(tag))
+            },
+            Missing => Error(UnexpectedNull(tag)),
+            _ => Error(Incompatible(tag)),
+        }
+    } else if op == 18 {
+        let n = std.codec.schema_word(expr, next)
+        let mut start = next + 4
+        for i in 0u64 .. n {
+            build_expr(l, s, expr, start, row, child(path, "\(i)"), mut active, mut out)?
+            start = std.codec.schema_next(expr, start)
+        }
+        Ok(())
+    } else if op == 19 {
+        let id = std.codec.schema_word(expr, next)
+        if std.list.contains(active, id) {
+            return json_cell(s, expr, at, row_cell(l, row, path)?, path, mut out)
+        }
+        list.push(mut active, id)
+        build_definition(l, s, id, row, path, mut active, mut out)?
+        let _ = list.pop(mut active)
+        Ok(())
+    } else {
+        Error(Decode)
+    }
+}
+
+fn build_definition(
+    l: Layout,
+    s: std.codec.Schema,
+    id: u64,
+    row: Row,
+    path: String,
+    mut active: List[u64],
+    mut out: Bytes,
+) -> Result[(), Fault] {
+    let def = std.codec.schema_definition(s, id)
+    if def[0] == 2 {
+        return build_expr(l, s, def, 1, row, path, mut active, mut out)
+    }
+    let n = std.codec.schema_word(def, 1)
+    if def[0] == 0 {
+        let mut field = 5u64
+        for _ in 0u64 .. n {
+            let live = def[field] == 0
+            let mut label = field + 1
+            let name = std.codec.take_string(def, mut label) ?=> |_| Decode
+            field = label
+            if live {
+                let p = child(path, name)
+                match map.get(l.defaults, p) {
+                    Some(d) if !has_bound_under(row, p) => list.append(mut out, d),
+                    _ => build_expr(l, s, def, field, row, p, mut active, mut out)?,
+                }
+            }
+            field = std.codec.schema_next(def, field)
+        }
+        return Ok(())
+    }
+    let tag_path = child(path, "$tag")
+    let chosen = match row_cell(l, row, tag_path)? {
+        Chars(t) => t,
+        Missing => return Error(UnexpectedNull(tag_path)),
+        _ => return Error(Incompatible(tag_path)),
+    }
+    let mut field = 5u64
+    for i in 0u64 .. n {
+        let live = def[field] == 0
+        let mut label = field + 1
+        let name = std.codec.take_string(def, mut label) ?=> |_| Decode
+        field = label
+        let width = std.codec.schema_word(def, field)
+        field += 4
+        let picked = live && name == chosen
+        if picked {
+            std.codec.put_tag(mut out, int.narrow(i))
+        }
+        for j in 0u64 .. width {
+            if picked {
+                build_expr(l, s, def, field, row, child(path, "\(name).\(j)"), mut active, mut out)?
+            }
+            field = std.codec.schema_next(def, field)
+        }
+        if picked {
+            return Ok(())
+        }
+    }
+    Error(Incompatible("\(tag_path) = \(chosen)"))
+}
+
+fn json_cell(
+    s: std.codec.Schema,
+    expr: Bytes,
+    at: u64,
+    c: Cell,
+    path: String,
+    mut out: Bytes,
+) -> Result[(), Fault] {
+    let text = match c {
+        Chars(t) => t,
+        Missing => return Error(null_at(path)),
+        _ => return Error(Incompatible(leaf_name(path))),
+    }
+    let mut failed: Option[Fault] = None
+    let mark = list.len(out)
+    let decoded = std.json.decode(
+        text,
+        scoped fn(t: String, mut k: std.json.Cursor) -> Result[(), std.json.Error] {
+            match json_into(s, expr, at, t, mut k, mut out, 0) {
+                Ok(()) => Ok(()),
+                Error(take f) => {
+                    failed = Some(take f)
+                    Error(Depth)
+                },
+            }
+        },
+    )
+    if let Error(_) = decoded {
+        list.truncate(mut out, mark)
+        return match take failed {
+            Some(take f) => Error(take f),
+            None => Error(Corrupt("JSON in \(leaf_name(path))")),
+        }
+    }
+    Ok(())
+}
+
+// Reads a JSON array, calling `each` with each element's index.
+fn json_items(
+    text: String,
+    mut c: std.json.Cursor,
+    each: scoped fn(u64, String, mut std.json.Cursor) -> Result[(), Fault],
+) -> Result[u64, Fault] {
+    let mut failed: Option[Fault] = None
+    let mut index = 0u64
+    let mut unused: List[()] = list.new()
+    let read = std.json.list_of(
+        mut unused,
+        text,
+        mut c,
+        scoped fn(t: String, mut k: std.json.Cursor) -> Result[(), std.json.Error] {
+            match each(index, t, mut k) {
+                Ok(()) => {
+                    index += 1
+                    Ok(())
+                },
+                Error(take f) => {
+                    failed = Some(take f)
+                    Error(Depth)
+                },
+            }
+        },
+    )
+    match read {
+        Ok(()) => Ok(index),
+        Error(_) => match take failed {
+            Some(take f) => Error(take f),
+            None => Error(Decode),
+        },
+    }
+}
+
+// Reads a JSON object, calling `each` with each member's key and index.
+fn json_members(
+    text: String,
+    mut c: std.json.Cursor,
+    each: scoped fn(u64, String, String, mut std.json.Cursor) -> Result[(), Fault],
+) -> Result[u64, Fault] {
+    let mut failed: Option[Fault] = None
+    let read = std.json.record_of(
+        text,
+        mut c,
+        0u64,
+        scoped fn(
+            key: String,
+            t: String,
+            mut k: std.json.Cursor,
+            mut n: u64,
+        ) -> Result[(), std.json.Error] {
+            match each(n, key, t, mut k) {
+                Ok(()) => {
+                    n += 1
+                    Ok(())
+                },
+                Error(take f) => {
+                    failed = Some(take f)
+                    Error(Depth)
+                },
+            }
+        },
+    )
+    match read {
+        Ok(n) => Ok(n),
+        Error(_) => match take failed {
+            Some(take f) => Error(take f),
+            None => Error(Decode),
+        },
+    }
+}
+
+fn json_text_of(text: String, mut c: std.json.Cursor) -> Result[String, Fault] {
+    let mut s = string.new()
+    std.json.read_string(mut s, text, mut c) ?=> |_| Decode
+    Ok(take s)
+}
+
+// One tagged JSON object {"Name":[payload...]}: `body` gets the name and
+// the payload array.
+fn json_tagged(
+    text: String,
+    mut c: std.json.Cursor,
+    body: scoped fn(String, String, mut std.json.Cursor) -> Result[(), Fault],
+) -> Result[(), Fault] {
+    let n = json_members(
+        text,
+        mut c,
+        scoped fn(i: u64, key: String, t: String, mut k: std.json.Cursor) -> Result[(), Fault] {
+            if i != 0 {
+                return Error(Decode)
+            }
+            body(key, t, mut k)
+        },
+    )?
+    if n != 1 {
+        return Error(Decode)
+    }
+    Ok(())
+}
+
+// A payload array of exactly `width` values at `types` in `expr`.
+fn json_payload(
+    s: std.codec.Schema,
+    expr: Bytes,
+    types: List[u64],
+    text: String,
+    mut c: std.json.Cursor,
+    mut out: Bytes,
+    depth: u64,
+) -> Result[(), Fault] {
+    let count = json_items(
+        text,
+        mut c,
+        scoped fn(j: u64, t: String, mut k: std.json.Cursor) -> Result[(), Fault] {
+            if j >= list.len(types) {
+                return Error(Decode)
+            }
+            json_into(s, expr, types[j], t, mut k, mut out, depth + 1)
+        },
+    )?
+    if count != list.len(types) {
+        return Error(Decode)
+    }
+    Ok(())
+}
+
+fn json_into(
+    s: std.codec.Schema,
+    expr: Bytes,
+    at: u64,
+    text: String,
+    mut c: std.json.Cursor,
+    mut out: Bytes,
+    depth: u64,
+) -> Result[(), Fault] {
+    if depth > JSON_DEPTH {
+        return Error(Over("json depth"))
+    }
+    let op = expr[at]
+    let next = at + 1
+    match op {
+        0 => {
+            if std.json.peek(text, c) ?=> |_| Decode != JsonNull {
+                return Error(Decode)
+            }
+            std.json.skip_value(text, mut c) ?=> |_| Decode
+        },
+        1 => std.codec.put_bool(mut out, std.json.read_bool(text, mut c) ?=> |_| Decode),
+        2 => {
+            let t = json_text_of(text, mut c)?
+            put_scalar(2, Chars(take t), "", mut out)?
+        },
+        3
+            | 4
+            | 5 => put_scalar(
+            op,
+            Unsigned(std.json.read_u64(text, mut c) ?=> |_| Decode),
+            "",
+            mut out,
+        )?,
+        7
+            | 8
+            | 9 => put_scalar(
+            op,
+            Signed(std.json.read_i64(text, mut c) ?=> |_| Decode),
+            "",
+            mut out,
+        )?,
+        6 => {
+            let t = json_text_of(text, mut c)?
+            let x: u64 = int.parse(t) ?=> |_| Decode
+            std.codec.put_u64(mut out, x)
+        },
+        10 => {
+            let t = json_text_of(text, mut c)?
+            let x: i64 = int.parse(t) ?=> |_| Decode
+            std.codec.put_i64(mut out, x)
+        },
+        11 | 12 => {
+            let kind = std.json.peek(text, c) ?=> |_| Decode
+            let x = if kind == JsonString {
+                let t = json_text_of(text, mut c)?
+                if t == "NaN" {
+                    float.from_bits64(0x7ff8000000000000)
+                } else if t == "Infinity" {
+                    float.from_bits64(0x7ff0000000000000)
+                } else if t == "-Infinity" {
+                    float.from_bits64(0xfff0000000000000)
+                } else {
+                    return Error(Decode)
+                }
+            } else {
+                std.json.read_f64(text, mut c) ?=> |_| Decode
+            }
+            put_scalar(op, Real(x), "", mut out)?
+        },
+        13 => {
+            let t = json_text_of(text, mut c)?
+            std.codec.put_string(mut out, t) ?=> |_| Decode
+        },
+        14 => if expr[next] == 3 {
+            let t = json_text_of(text, mut c)?
+            let mut b: Bytes = list.new()
+            if !std.base64.decode(mut b, string.as_bytes(t)) {
+                return Error(Decode)
+            }
+            std.codec.put_bytes(mut out, b) ?=> |_| Decode
+        } else {
+            let mark = list.len(out)
+            std.codec.put_u32(mut out, 0)
+            let n = json_items(
+                text,
+                mut c,
+                scoped fn(_i: u64, t: String, mut k: std.json.Cursor) -> Result[(), Fault] {
+                    json_into(s, expr, next, t, mut k, mut out, depth + 1)
+                },
+            )?
+            if n > 0xffffffff {
+                return Error(Over("list length"))
+            }
+            let count: u32 = int.narrow(n)
+            list.set_word_le(mut out, mark, count)
+        },
+        15 => {
+            let value_at = std.codec.schema_next(expr, next)
+            let mark = list.len(out)
+            std.codec.put_u32(mut out, 0)
+            let n = json_items(
+                text,
+                mut c,
+                scoped fn(_i: u64, t: String, mut k: std.json.Cursor) -> Result[(), Fault] {
+                    let parts = json_items(
+                        t,
+                        mut k,
+                        scoped fn(j: u64, u: String, mut m: std.json.Cursor) -> Result[(), Fault] {
+                            if j == 0 {
+                                json_into(s, expr, next, u, mut m, mut out, depth + 2)
+                            } else if j == 1 {
+                                json_into(s, expr, value_at, u, mut m, mut out, depth + 2)
+                            } else {
+                                Error(Decode)
+                            }
+                        },
+                    )?
+                    if parts != 2 {
+                        return Error(Decode)
+                    }
+                    Ok(())
+                },
+            )?
+            if n > 0xffffffff {
+                return Error(Over("map length"))
+            }
+            let count: u32 = int.narrow(n)
+            list.set_word_le(mut out, mark, count)
+        },
+        16 => json_tagged(
+            text,
+            mut c,
+            scoped fn(key: String, t: String, mut k: std.json.Cursor) -> Result[(), Fault] {
+                if key == "None" {
+                    std.codec.put_tag(mut out, 0)
+                    json_payload(s, expr, list.new(), t, mut k, mut out, depth)
+                } else if key == "Some" {
+                    std.codec.put_tag(mut out, 1)
+                    json_payload(s, expr, [next], t, mut k, mut out, depth)
+                } else {
+                    Error(Decode)
+                }
+            },
+        )?,
+        17 => json_tagged(
+            text,
+            mut c,
+            scoped fn(key: String, t: String, mut k: std.json.Cursor) -> Result[(), Fault] {
+                if key == "Ok" {
+                    std.codec.put_tag(mut out, 0)
+                    json_payload(s, expr, [next], t, mut k, mut out, depth)
+                } else if key == "Error" {
+                    std.codec.put_tag(mut out, 1)
+                    json_payload(
+                        s,
+                        expr,
+                        [std.codec.schema_next(expr, next)],
+                        t,
+                        mut k,
+                        mut out,
+                        depth,
+                    )
+                } else {
+                    Error(Decode)
+                }
+            },
+        )?,
+        18 => {
+            let n = std.codec.schema_word(expr, next)
+            let mut starts: List[u64] = list.with_capacity(n)
+            let mut start = next + 4
+            for _ in 0u64 .. n {
+                list.push(mut starts, start)
+                start = std.codec.schema_next(expr, start)
+            }
+            let count = json_items(
+                text,
+                mut c,
+                scoped fn(i: u64, t: String, mut k: std.json.Cursor) -> Result[(), Fault] {
+                    if i >= n {
+                        return Error(Decode)
+                    }
+                    json_into(s, expr, starts[i], t, mut k, mut out, depth + 1)
+                },
+            )?
+            if count != n {
+                return Error(Decode)
+            }
+        },
+        19 => {
+            let id = std.codec.schema_word(expr, next)
+            let def = std.codec.schema_definition(s, id)
+            if def[0] == 2 {
+                return json_into(s, def, 1, text, mut c, mut out, depth + 1)
+            }
+            let n = std.codec.schema_word(def, 1)
+            // Each live entry: its name, its tag and the offsets of its types.
+            let mut names: List[String] = list.new()
+            let mut tags: List[u32] = list.new()
+            let mut types: List[List[u64]] = list.new()
+            let mut field = 5u64
+            for i in 0u64 .. n {
+                let live = def[field] == 0
+                let mut label = field + 1
+                let name = std.codec.take_string(def, mut label) ?=> |_| Decode
+                field = label
+                let width = if def[0] == 0 {
+                    1u64
+                } else {
+                    let w = std.codec.schema_word(def, field)
+                    field += 4
+                    w
+                }
+                let mut offsets: List[u64] = list.with_capacity(width)
+                for _ in 0u64 .. width {
+                    list.push(mut offsets, field)
+                    field = std.codec.schema_next(def, field)
+                }
+                if live {
+                    list.push(mut names, take name)
+                    list.push(mut tags, int.narrow(i))
+                    list.push(mut types, take offsets)
+                }
+            }
+            if def[0] == 0 {
+                let count = json_members(
+                    text,
+                    mut c,
+                    scoped fn(
+                        i: u64,
+                        key: String,
+                        t: String,
+                        mut k: std.json.Cursor,
+                    ) -> Result[(), Fault] {
+                        if i >= list.len(names) || names[i] != key {
+                            return Error(Decode)
+                        }
+                        json_into(s, def, types[i][0], t, mut k, mut out, depth + 1)
+                    },
+                )?
+                if count != list.len(names) {
+                    return Error(Decode)
+                }
+            } else {
+                json_tagged(
+                    text,
+                    mut c,
+                    scoped fn(key: String, t: String, mut k: std.json.Cursor) -> Result[(), Fault] {
+                        for i in 0u64 .. list.len(names) {
+                            if names[i] == key {
+                                std.codec.put_tag(mut out, tags[i])
+                                return json_payload(s, def, types[i], t, mut k, mut out, depth)
+                            }
+                        }
+                        Error(Decode)
+                    },
+                )?
+            }
+        },
+        _ => return Error(Decode),
+    }
+    Ok(())
+}

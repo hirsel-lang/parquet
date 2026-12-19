@@ -1,0 +1,483 @@
+// Queries over an opened file: column projection, row-group selection, sound
+// statistics pruning and row filtering. A plan is checked against the footer
+// before anything past it is fetched, and `read_group` fetches only the
+// chunks of the columns the plan decodes in the group it names.
+
+/// A row predicate. A comparison with a null cell is false, as in SQL; use
+/// `IsNull` to select nulls. Text compares by UTF-8 bytes, floating point by
+/// IEEE order (any NaN compares false), and integers by value across
+/// signedness.
+pub type Pred: send =
+    Eq(String, Cell)
+    | Lt(String, Cell)
+    | Le(String, Cell)
+    | Gt(String, Cell)
+    | Ge(String, Cell)
+    | IsNull(String)
+    | NotNull(String)
+    | And(List[Pred])
+    | Or(List[Pred])
+
+/// What to read. `columns` None reads every column; `groups` None considers
+/// every row group; `filter` prunes groups by statistics and drops rows.
+pub type Query: send {
+    columns: Option[List[String]],
+    groups: Option[List[u64]],
+    filter: Option[Pred],
+}
+
+/// Every column of every row group, unfiltered.
+pub fn everything() -> Query {
+    Query(columns: None, groups: None, filter: None)
+}
+
+/// A checked query. `columns` are the projected field indices in query order,
+/// `decode` adds the filter's columns, `groups` are the row groups to read in
+/// file order and `skipped` the groups the statistics prove hold no match.
+pub type Plan: send {
+    columns: List[u64],
+    decode: List[u64],
+    groups: List[u64],
+    skipped: List[u64],
+    filter: Option[Pred],
+}
+
+/// The rows of one row group that pass the plan's filter, one cell list per
+/// projected column. A batch is a partial projection: it carries no typed
+/// guarantee beyond each column's kind and nullability.
+pub type Batch: send {
+    group: u64,
+    fields: List[Field],
+    columns: List[List[Cell]],
+    rows: u64,
+}
+
+fn readable(f: File, i: u64) -> Result[Kind, Fault] {
+    let field = f.fields[i]
+    match field.kind {
+        Some(k) => Ok(k),
+        None => Error(Unsupported("\(field.name): \(field.why)")),
+    }
+}
+
+fn column_of(f: File, name: String) -> Result[u64, Fault] {
+    match field_index(f, name) {
+        Some(i) => Ok(i),
+        None => Error(NoColumn(clone(name))),
+    }
+}
+
+fn comparable(kind: Kind, value: Cell) -> bool {
+    match value {
+        Flag(_) => kind == Bool,
+        Signed(_) => match kind {
+            Int(_) => true,
+            Uint(_) => true,
+            Micros => true,
+            _ => false,
+        },
+        Unsigned(_) => match kind {
+            Int(_) => true,
+            Uint(_) => true,
+            Micros => true,
+            _ => false,
+        },
+        Real(_) => kind == Float || kind == Double,
+        Chars(_) => kind == Text,
+        Octets(_) => kind == Blob,
+        Missing => false,
+    }
+}
+
+fn check_pred(f: File, p: Pred, mut used: List[u64], depth: u64) -> Result[(), Fault] {
+    if depth > 64 {
+        return Error(Predicate(string.from("nesting")))
+    }
+    let (name, value) = match p {
+        Eq(n, v) => (n, Some(v)),
+        Lt(n, v) => (n, Some(v)),
+        Le(n, v) => (n, Some(v)),
+        Gt(n, v) => (n, Some(v)),
+        Ge(n, v) => (n, Some(v)),
+        IsNull(n) => (n, None),
+        NotNull(n) => (n, None),
+        And(ps) => {
+            for q in ps {
+                check_pred(f, q, mut used, depth + 1)?
+            }
+            return Ok(())
+        },
+        Or(ps) => {
+            for q in ps {
+                check_pred(f, q, mut used, depth + 1)?
+            }
+            return Ok(())
+        },
+    }
+    let i = column_of(f, name)?
+    let kind = readable(f, i)?
+    if let Some(v) = value {
+        if !comparable(kind, v) {
+            return Error(Predicate("\(name): value does not compare with the column"))
+        }
+    }
+    if !std.list.contains(used, i) {
+        list.push(mut used, i)
+    }
+    Ok(())
+}
+
+fn order_bytes(a: Bytes, b: Bytes) -> i8 {
+    let n = order.min(list.len(a), list.len(b))
+    for i in 0u64 .. n {
+        if a[i] != b[i] {
+            return if a[i] < b[i] {
+                -1
+            } else {
+                1
+            }
+        }
+    }
+    if list.len(a) < list.len(b) {
+        -1
+    } else if list.len(a) > list.len(b) {
+        1
+    } else {
+        0
+    }
+}
+
+fn order_u64(a: u64, b: u64) -> i8 {
+    if a < b {
+        -1
+    } else if a > b {
+        1
+    } else {
+        0
+    }
+}
+
+fn order_i64(a: i64, b: i64) -> i8 {
+    if a < b {
+        -1
+    } else if a > b {
+        1
+    } else {
+        0
+    }
+}
+
+fn bit(x: bool) -> u64 {
+    if x {
+        1
+    } else {
+        0
+    }
+}
+
+/// Orders two non-null cells of comparable kinds, or None when either is NaN
+/// or they do not compare.
+fn compare(a: Cell, b: Cell) -> Option[i8] {
+    match a {
+        Flag(x) => match b {
+            Flag(y) => Some(order_u64(bit(x), bit(y))),
+            _ => None,
+        },
+        Signed(x) => match b {
+            Signed(y) => Some(order_i64(x, y)),
+            Unsigned(y) => if x < 0 {
+                Some(-1)
+            } else {
+                Some(order_u64(int.truncate(x), y))
+            },
+            _ => None,
+        },
+        Unsigned(x) => match b {
+            Unsigned(y) => Some(order_u64(x, y)),
+            Signed(y) => if y < 0 {
+                Some(1)
+            } else {
+                Some(order_u64(x, int.truncate(y)))
+            },
+            _ => None,
+        },
+        Real(x) => match b {
+            Real(y) => if std.float.is_nan(x) || std.float.is_nan(y) {
+                None
+            } else if x < y {
+                Some(-1)
+            } else if x > y {
+                Some(1)
+            } else {
+                Some(0)
+            },
+            _ => None,
+        },
+        Chars(x) => match b {
+            Chars(y) => Some(order_bytes(string.as_bytes(x), string.as_bytes(y))),
+            Octets(y) => Some(order_bytes(string.as_bytes(x), y)),
+            _ => None,
+        },
+        Octets(x) => match b {
+            Chars(y) => Some(order_bytes(x, string.as_bytes(y))),
+            Octets(y) => Some(order_bytes(x, y)),
+            _ => None,
+        },
+        Missing => None,
+    }
+}
+
+// Whether the group's statistics leave room for a row matching p. False only
+// when the bounds prove no row can match.
+fn may_match(f: File, group: u64, p: Pred) -> bool {
+    let g = f.groups[group]
+    let (name, op, value) = match p {
+        And(ps) => {
+            for q in ps {
+                if !may_match(f, group, q) {
+                    return false
+                }
+            }
+            return true
+        },
+        Or(ps) => {
+            for q in ps {
+                if may_match(f, group, q) {
+                    return true
+                }
+            }
+            return false
+        },
+        Eq(n, v) => (n, 0u8, Some(v)),
+        Lt(n, v) => (n, 1u8, Some(v)),
+        Le(n, v) => (n, 2u8, Some(v)),
+        Gt(n, v) => (n, 3u8, Some(v)),
+        Ge(n, v) => (n, 4u8, Some(v)),
+        IsNull(n) => (n, 5u8, None),
+        NotNull(n) => (n, 6u8, None),
+    }
+    let Some(i) = field_index(f, name) else {
+        return true
+    }
+    let s = g.chunks[i].stats
+    let all_null = s.nulls == Some(g.rows)
+    if op == 5 {
+        return f.fields[i].nullable && s.nulls != Some(0u64)
+    }
+    if op == 6 || all_null {
+        return !all_null
+    }
+    let Some(v) = value else {
+        return true
+    }
+    let (Some(lo), Some(hi)) = (s.min, s.max) else {
+        return true
+    }
+    let (Some(at_lo), Some(at_hi)) = (compare(lo, v), compare(hi, v)) else {
+        // A NaN bound or value: no comparison with NaN holds, so only a NaN
+        // value proves nothing matches.
+        if let Real(x) = v {
+            return !std.float.is_nan(x)
+        }
+        return true
+    }
+    match op {
+        0 => at_lo <= 0 && at_hi >= 0,
+        1 => at_lo < 0,
+        2 => at_lo <= 0,
+        3 => at_hi > 0,
+        _ => at_hi >= 0,
+    }
+}
+
+/// Checks a query against the file's footer and prunes row groups whose
+/// statistics prove the filter matches no row. Fails: NoColumn, Unsupported
+/// for an unmapped column, Predicate for a value that does not compare with
+/// its column, Shape for a row group index past the file.
+pub fn plan(f: File, q: Query) -> Result[Plan, Fault] {
+    let mut columns: List[u64] = list.new()
+    match q.columns {
+        Some(names) => for name in names {
+            let i = column_of(f, name)?
+            let _ = readable(f, i)?
+            if std.list.contains(columns, i) {
+                return Error(Shape("\(name) is projected twice"))
+            }
+            list.push(mut columns, i)
+        },
+        None => for i in 0u64 .. list.len(f.fields) {
+            let _ = readable(f, i)?
+            list.push(mut columns, i)
+        },
+    }
+    let mut decode = clone(columns)
+    if let Some(p) = q.filter {
+        check_pred(f, p, mut decode, 0)?
+    }
+    let count = list.len(f.groups)
+    let mut chosen: List[bool] = list.with_capacity(count)
+    list.fill(mut chosen, count, q.groups == None)
+    if let Some(gs) = q.groups {
+        for g in gs {
+            if g >= count {
+                return Error(Shape("row group \(g) is past the file's \(count)"))
+            }
+            if chosen[g] {
+                return Error(Shape("row group \(g) is selected twice"))
+            }
+            chosen[g] = true
+        }
+    }
+    let mut groups: List[u64] = list.new()
+    let mut skipped: List[u64] = list.new()
+    for g in 0u64 .. count {
+        if !chosen[g] {
+            continue
+        }
+        let keep = match q.filter {
+            Some(p) => may_match(f, g, p),
+            None => true,
+        }
+        if keep {
+            list.push(mut groups, g)
+        } else {
+            list.push(mut skipped, g)
+        }
+    }
+    Ok(Plan(
+        columns: take columns,
+        decode: take decode,
+        groups: take groups,
+        skipped: take skipped,
+        filter: clone(q.filter),
+    ))
+}
+
+fn is_missing(c: Cell) -> bool {
+    match c {
+        Missing => true,
+        _ => false,
+    }
+}
+
+fn holds(p: Pred, names: List[String], row: List[Cell]) -> bool {
+    let (name, op, value) = match p {
+        And(ps) => {
+            for q in ps {
+                if !holds(q, names, row) {
+                    return false
+                }
+            }
+            return true
+        },
+        Or(ps) => {
+            for q in ps {
+                if holds(q, names, row) {
+                    return true
+                }
+            }
+            return false
+        },
+        Eq(n, v) => (n, 0u8, Some(v)),
+        Lt(n, v) => (n, 1u8, Some(v)),
+        Le(n, v) => (n, 2u8, Some(v)),
+        Gt(n, v) => (n, 3u8, Some(v)),
+        Ge(n, v) => (n, 4u8, Some(v)),
+        IsNull(n) => (n, 5u8, None),
+        NotNull(n) => (n, 6u8, None),
+    }
+    let mut at = 0u64
+    while names[at] != name {
+        at += 1
+    }
+    let c = row[at]
+    if op == 5 {
+        return is_missing(c)
+    }
+    if op == 6 {
+        return !is_missing(c)
+    }
+    if is_missing(c) {
+        return false
+    }
+    let Some(v) = value else {
+        return false
+    }
+    let Some(o) = compare(c, v) else {
+        return false
+    }
+    match op {
+        0 => o == 0,
+        1 => o < 0,
+        2 => o <= 0,
+        3 => o > 0,
+        _ => o >= 0,
+    }
+}
+
+/// The byte ranges `read_group` fetches for the plan's `n`th group, as
+/// (offset, length): one per decoded column chunk.
+pub fn group_ranges(f: File, p: Plan, n: u64) -> List[(u64, u64)] {
+    let g = f.groups[p.groups[n]]
+    let mut out: List[(u64, u64)] = list.with_capacity(list.len(p.decode))
+    for i in p.decode {
+        list.push(mut out, (g.chunks[i].offset, g.chunks[i].length))
+    }
+    take out
+}
+
+/// Reads the plan's `n`th row group: fetches each decoded column's chunk,
+/// checked against `chunk_bytes` before the fetch, decodes its pages within
+/// `group_bytes` of decompressed data, and keeps the rows the filter passes.
+pub fn read_group(f: File, p: Plan, n: u64, fetch: Fetch, l: Limits) -> Result[Batch, Fault] {
+    if n >= list.len(p.groups) {
+        return Error(Shape("plan group \(n) is past the plan's \(list.len(p.groups))"))
+    }
+    let index = p.groups[n]
+    let g = f.groups[index]
+    let mut budget = l.group_bytes
+    let width = list.len(p.decode)
+    let mut decoded: List[List[Cell]] = list.with_capacity(width)
+    let mut names: List[String] = list.with_capacity(width)
+    for i in p.decode {
+        let info = g.chunks[i]
+        if info.length > l.chunk_bytes {
+            return Error(Over("chunk_bytes"))
+        }
+        let kind = readable(f, i)?
+        let raw = fetch_exact(fetch, info.offset, info.length)?
+        list.push(mut decoded, decode_chunk(raw, f.fields[i], kind, info, l, mut budget)?)
+        list.push(mut names, clone(f.fields[i].name))
+    }
+    let projected = list.len(p.columns)
+    let mut fields: List[Field] = list.with_capacity(projected)
+    for i in p.columns {
+        list.push(mut fields, clone(f.fields[i]))
+    }
+    let Some(filter) = p.filter else {
+        let mut columns: List[List[Cell]] = list.with_capacity(projected)
+        for k in 0u64 .. projected {
+            list.push(mut columns, replace(mut decoded[k], list.new()))
+        }
+        return Ok(Batch(group: index, fields: take fields, columns: take columns, rows: g.rows))
+    }
+    let mut columns: List[List[Cell]] = list.with_capacity(projected)
+    for _ in 0u64 .. projected {
+        list.push(mut columns, list.new())
+    }
+    let mut row: List[Cell] = list.with_capacity(width)
+    let mut kept = 0u64
+    for r in 0u64 .. g.rows {
+        list.clear(mut row)
+        for k in 0u64 .. width {
+            list.push(mut row, clone(decoded[k][r]))
+        }
+        if holds(filter, names, row) {
+            for k in 0u64 .. projected {
+                list.push(mut columns[k], replace(mut row[k], Missing))
+            }
+            kept += 1
+        }
+    }
+    Ok(Batch(group: index, fields: take fields, columns: take columns, rows: kept))
+}

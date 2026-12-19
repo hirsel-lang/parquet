@@ -1,0 +1,325 @@
+//! Pure-Hirsel Apache Parquet writer and reader for flat tables.
+//!
+//! The writer emits V1 data pages with PLAIN or dictionary encoding and an
+//! uncompressed or Zstandard body. The reader opens files through a caller's
+//! byte-range fetch, so it reads only the footer and the column chunks a query
+//! selects. Typed tables derive their columns from a `codec` declaration; see
+//! `layout.hirsel` and `typed.hirsel`.
+
+/// A column's logical type. `Int(bits)` and `Uint(bits)` take 8, 16, 32 or 64
+/// bits; widths up to 32 are stored as INT32 and 64 as INT64. `Micros` is a UTC
+/// microsecond timestamp stored as INT64. `Text` is UTF-8 and `Blob` raw bytes.
+pub type Kind: key = Bool | Int(u8) | Uint(u8) | Float | Double | Text | Blob | Micros
+
+pub type Column: send {
+    name: String,
+    kind: Kind,
+    nullable: bool
+}
+
+pub type Compression: send + key = Uncompressed | Zstd(u8)
+
+type PageCompression = PlainPages | ZstdPages(std.zstd.Encoder)
+
+pub type Error =
+    NoColumns
+    | DuplicateName(String)
+    | Width(String)
+    | Level(u8)
+    | GroupRows
+    | EncoderCapacity
+
+type Value: key = Null | Bits(u64) | Binary(Bytes)
+
+type Note {
+    key: String,
+    value: String
+}
+
+type Chunk {
+    data_at: u64,
+    dict_at: Option[u64],
+    values: u64,
+    plain_size: u64,
+    stored_size: u64,
+    nulls: u64,
+    min: Option[Bytes],
+    max: Option[Bytes],
+}
+
+type Group {
+    rows: u64,
+    chunks: List[Chunk],
+}
+
+pub opaque type Writer {
+    columns: List[Column],
+    compression: PageCompression,
+    group_rows: u64,
+    pending: List[List[Value]],
+    cursor: u64,
+    pending_rows: u64,
+    pending_bytes: u64,
+    total_rows: u64,
+    flushed: u64,
+    out: Bytes,
+    groups: List[Group],
+    notes: List[Note],
+}
+
+fn valid_width(bits: u8) -> bool {
+    bits == 8 || bits == 16 || bits == 32 || bits == 64
+}
+
+/// Opens a writer for `columns`, cutting a row group every `group_rows` rows.
+/// Fails: NoColumns, DuplicateName, Width for an integer width other than
+/// 8/16/32/64, GroupRows outside 1..2^31-1, Level for a Zstd level outside 1..=19.
+pub fn writer(
+    take columns: List[Column],
+    c: Compression,
+    group_rows: u64,
+) -> Result[Writer, Error] {
+    let count = list.len(columns)
+    if count == 0 {
+        return Error(NoColumns)
+    }
+    if group_rows == 0 || group_rows > 0x7fffffff {
+        return Error(GroupRows)
+    }
+    let compression = match c {
+        Uncompressed => PlainPages,
+        Zstd(level) => {
+            let Some(checked) = std.zstd.checked_level(level) else {
+                return Error(Level(level))
+            }
+            let profile = std.zstd.Profile(level: checked, window_log: 18, checksum: true)
+            let encoder = std.zstd.try_encoder(profile, 0x7fffffff) ?=> |_| EncoderCapacity
+            ZstdPages(take encoder)
+        },
+    }
+    let mut names: Map[String, bool] = map.new()
+    let mut pending: List[List[Value]] = list.with_capacity(count)
+    for col in columns {
+        if map.contains(names, col.name) {
+            return Error(DuplicateName(clone(col.name)))
+        }
+        match col.kind {
+            Int(bits) if !valid_width(bits) => return Error(Width(clone(col.name))),
+            Uint(bits) if !valid_width(bits) => return Error(Width(clone(col.name))),
+            _ => (),
+        }
+        let _ = map.insert(mut names, clone(col.name), true)
+        list.push(mut pending, list.new())
+    }
+    Ok(Writer(
+        columns: take columns,
+        compression: take compression,
+        group_rows,
+        pending: take pending,
+        cursor: 0,
+        pending_rows: 0,
+        pending_bytes: 0,
+        total_rows: 0,
+        flushed: 0,
+        out: b"PAR1",
+        groups: list.new(),
+        notes: list.new(),
+    ))
+}
+
+/// Rows appended so far.
+pub fn rows(w: Writer) -> u64 {
+    w.total_rows
+}
+
+/// Bytes the writer holds: unreleased file bytes plus the open row group's values.
+pub fn buffered(w: Writer) -> u64 {
+    list.len(w.out) + w.pending_bytes
+}
+
+/// Rows in the open row group.
+pub fn pending_rows(w: Writer) -> u64 {
+    w.pending_rows
+}
+
+/// Adds a footer key-value note.
+pub fn note(mut w: Writer, take key: String, take value: String) {
+    list.push(mut w.notes, Note(key: take key, value: take value))
+}
+
+/// Releases the file bytes written so far: the magic and every completed row
+/// group. Concatenating each release and `finish` gives the whole file, so a
+/// streaming writer holds at most one row group.
+pub fn release(mut w: Writer) -> Bytes {
+    w.flushed += list.len(w.out)
+    replace(mut w.out, list.new())
+}
+
+/// Cuts the open row group now, if it holds any rows.
+pub fn flush_group(mut w: Writer) {
+    if w.cursor != 0 {
+        fail("flush_group inside a row")
+    }
+    finish_group(mut w)
+}
+
+fn push(mut w: Writer, take v: Value, n: u64) {
+    list.push(mut w.pending[w.cursor], take v)
+    w.pending_bytes += n
+    w.cursor += 1
+    if w.cursor == list.len(w.columns) {
+        w.cursor = 0
+        w.pending_rows += 1
+        w.total_rows += 1
+        if w.pending_rows == w.group_rows {
+            finish_group(mut w)
+        }
+    }
+}
+
+/// The kind of the column the next value fills.
+pub fn next_kind(w: Writer) -> Kind {
+    w.columns[w.cursor].kind
+}
+
+pub fn push_bool(mut w: Writer, v: bool) {
+    if w.columns[w.cursor].kind != Bool {
+        fail("push_bool requires BOOLEAN")
+    }
+    push(
+        mut w,
+        Bits(
+            if v {
+                1
+            } else {
+                0
+            },
+        ),
+        1,
+    )
+}
+
+fn signed_fits(v: i64, bits: u8) -> bool {
+    if bits >= 64 {
+        return true
+    }
+    let shift: u64 = int.widen(bits - 1)
+    let bound: i64 = int.narrow(1u64 << shift)
+    v >= 0 - bound && v < bound
+}
+
+fn unsigned_fits(v: u64, bits: u8) -> bool {
+    bits >= 64 || v < (1u64 << int.widen(bits))
+}
+
+/// Appends a signed integer to an `Int` or `Micros` column. Fails when the
+/// value does not fit the column's width.
+pub fn push_i64(mut w: Writer, v: i64) {
+    let size = match w.columns[w.cursor].kind {
+        Int(bits) => {
+            if !signed_fits(v, bits) {
+                fail("push_i64 value exceeds the column width")
+            }
+            if bits <= 32 {
+                4u64
+            } else {
+                8u64
+            }
+        },
+        Micros => 8u64,
+        _ => fail("push_i64 requires a signed integer column"),
+    }
+    push(mut w, Bits(int.truncate(v)), size)
+}
+
+/// Appends an unsigned integer to a `Uint` column. Fails when the value does
+/// not fit the column's width.
+pub fn push_u64(mut w: Writer, v: u64) {
+    let size = match w.columns[w.cursor].kind {
+        Uint(bits) => {
+            if !unsigned_fits(v, bits) {
+                fail("push_u64 value exceeds the column width")
+            }
+            if bits <= 32 {
+                4u64
+            } else {
+                8u64
+            }
+        },
+        _ => fail("push_u64 requires an unsigned integer column"),
+    }
+    push(mut w, Bits(v), size)
+}
+
+pub fn push_f32(mut w: Writer, v: f32) {
+    if w.columns[w.cursor].kind != Float {
+        fail("push_f32 requires FLOAT")
+    }
+    push(mut w, Bits(int.widen(float.to_bits32(v))), 4)
+}
+
+pub fn push_f64(mut w: Writer, v: f64) {
+    if w.columns[w.cursor].kind != Double {
+        fail("push_f64 requires DOUBLE")
+    }
+    push(mut w, Bits(float.to_bits64(v)), 8)
+}
+
+pub fn push_bytes(mut w: Writer, v: Bytes) {
+    let kind = w.columns[w.cursor].kind
+    if kind != Text && kind != Blob {
+        fail("push_bytes requires BYTE_ARRAY")
+    }
+    let n = list.len(v)
+    if n > 0x7fffff00 {
+        fail("Parquet byte value exceeds V1 page size")
+    }
+    push(mut w, Binary(clone(v)), n + 4)
+}
+
+pub fn push_text(mut w: Writer, v: String) {
+    if w.columns[w.cursor].kind != Text {
+        fail("push_text requires a UTF-8 column")
+    }
+    push_bytes(mut w, string.as_bytes(v))
+}
+
+pub fn push_null(mut w: Writer) {
+    if !w.columns[w.cursor].nullable {
+        fail("push_null requires an optional column")
+    }
+    push(mut w, Null, 1)
+}
+
+fn finish_group(mut w: Writer) {
+    if w.pending_rows == 0 {
+        return
+    }
+    let n = list.len(w.columns)
+    let mut chunks: List[Chunk] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let chunk = write_chunk(mut w.out, w.flushed, w.columns[i], w.pending[i], mut w.compression)
+        list.push(mut chunks, take chunk)
+        list.truncate(mut w.pending[i], 0)
+    }
+    list.push(mut w.groups, Group(rows: w.pending_rows, chunks: take chunks))
+    w.pending_rows = 0
+    w.pending_bytes = 0
+}
+
+/// Completes the file and returns its unreleased bytes: the whole file, or the
+/// tail after the last `release`.
+pub fn finish(take w0: Writer) -> Bytes {
+    let mut w = take w0
+    if w.cursor != 0 {
+        fail("incomplete Parquet row")
+    }
+    finish_group(mut w)
+    let start = list.len(w.out)
+    footer(mut w.out, w.columns, w.groups, w.compression, w.total_rows, w.notes)
+    let size = list.len(w.out) - start
+    let size32: u32 = int.narrow(size)
+    list.put_word_le(mut w.out, size32)
+    list.append(mut w.out, b"PAR1")
+    replace(mut w.out, list.new())
+}

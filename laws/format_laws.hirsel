@@ -1,0 +1,443 @@
+// Format, budget and layout laws. Expected values are hand-derived from the
+// Snappy and Parquet formats, from the rows each law writes, or from a
+// brute-force evaluation over those rows; never from the reader under test.
+
+@test
+pub fn snappy_streams_decode_by_the_format() -> Result[(), String] {
+    // 12 = varint length; 0x08 = literal of 3; 0x15 = copy-1 of 9 at offset 3.
+    let one = snappy_decode([0x0cu8, 0x08, 0x61, 0x62, 0x63, 0x15, 0x03], 12) ?=> |_| "copy-1"
+    if one != string.as_bytes("abcabcabcabc") {
+        return Error("copy-1 output")
+    }
+    // 0x0e 0x02 0x00 = copy-2 of 4 at offset 2 (overlapping).
+    let two = snappy_decode([0x07u8, 0x08, 0x78, 0x79, 0x7a, 0x0e, 0x02, 0x00], 7) ?=> |_| "copy-2"
+    if two != string.as_bytes("xyzyzyz") {
+        return Error("copy-2 output")
+    }
+    // 0xf0 then 60 = a literal of 61 bytes, its length in the next byte.
+    let mut long: Bytes = [61u8, 0xf0, 60]
+    let mut plain: Bytes = list.new()
+    for k in 0u64 .. 61 {
+        list.push(mut plain, int.narrow(k + 32))
+        list.push(mut long, int.narrow(k + 32))
+    }
+    if snappy_decode(long, 61) ?=> |_| "long literal" != plain {
+        return Error("long literal output")
+    }
+    // An offset past the output, an offset of zero, a declared length other
+    // than the page's and a literal past the input are all refused.
+    let malformed: List[
+        (Bytes, u64),
+    ] = [
+        ([0x06u8, 0x08u8, 0x61u8, 0x62u8, 0x63u8, 0x0au8, 0x05u8, 0x00u8], 6u64),
+        ([0x06u8, 0x08u8, 0x61u8, 0x62u8, 0x63u8, 0x0au8, 0x00u8, 0x00u8], 6u64),
+        ([0x0cu8, 0x08u8, 0x61u8, 0x62u8, 0x63u8, 0x15u8, 0x03u8], 13u64),
+        ([0x05u8, 0x10u8, 0x61u8, 0x62u8], 5u64),
+    ]
+    for (stream, size) in malformed {
+        if let Ok(_) = snappy_decode(stream, size) {
+            return Error("a malformed stream decoded")
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn every_proper_prefix_is_refused() -> Result[(), String] {
+    let data = mixed_file(20, Uncompressed, 8)
+    let size = list.len(data)
+    for cut in 0u64 .. size {
+        let part = clone(list.slice(data, 0, cut))
+        let opened = open(
+            cut,
+            scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+                slice_of(part, offset, length)
+            },
+            limits(),
+        )
+        if let Ok(_) = opened {
+            return Error("a \(cut)-byte prefix of a \(size)-byte file opened")
+        }
+    }
+    Ok(())
+}
+
+fn footer_length(data: Bytes) -> u64 {
+    let n = list.len(data)
+    let word: u32 = list.word_le(clone(list.slice(data, n - 8, n - 4)), 0)
+    int.widen(word)
+}
+
+@test
+pub fn limits_refuse_before_the_bytes_are_fetched() -> Result[(), String] {
+    let data = mixed_file(600, Zstd(3), 300)
+    let size = list.len(data)
+    let mut fetched: List[(u64, u64)] = list.new()
+    let mut l = limits()
+    l.file_bytes = size - 1
+    match open(
+        size,
+        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+            list.push(mut fetched, (offset, length))
+            slice_of(data, offset, length)
+        },
+        l,
+    ) {
+        Error(Over(what)) if what == "file_bytes" && list.len(fetched) == 0 => (),
+        _ => return Error("file_bytes"),
+    }
+    // Only the 8-byte trailer that states the footer's length is read.
+    let mut l = limits()
+    l.footer_bytes = footer_length(data) - 1
+    match open(
+        size,
+        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+            list.push(mut fetched, (offset, length))
+            slice_of(data, offset, length)
+        },
+        l,
+    ) {
+        Error(Over(what)) if what == "footer_bytes" && fetched == [(size - 8, 8u64)] => (),
+        _ => return Error("footer_bytes"),
+    }
+    let f = whole(data) ?=> |_| "open"
+    let p = plan(f, everything()) ?=> |_| "plan"
+    // A chunk past chunk_bytes is refused without fetching it.
+    let mut l = limits()
+    l.chunk_bytes = f.groups[0].chunks[0].length - 1
+    list.clear(mut fetched)
+    match read_group(
+        f,
+        p,
+        0,
+        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+            list.push(mut fetched, (offset, length))
+            slice_of(data, offset, length)
+        },
+        l,
+    ) {
+        Error(Over(what)) if what == "chunk_bytes" && list.len(fetched) == 0 => (),
+        _ => return Error("chunk_bytes"),
+    }
+    // 300 rows of an 8-byte column decompress to more than 2000 bytes.
+    let mut l = limits()
+    l.page_bytes = 2000
+    match read_group(
+        f,
+        p,
+        0,
+        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+            slice_of(data, offset, length)
+        },
+        l,
+    ) {
+        Error(Over(what)) if what == "page_bytes" => (),
+        _ => return Error("page_bytes"),
+    }
+    let mut l = limits()
+    l.group_bytes = 4000
+    match read_group(
+        f,
+        p,
+        0,
+        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+            slice_of(data, offset, length)
+        },
+        l,
+    ) {
+        Error(Over(what)) if what == "group_bytes" => Ok(()),
+        _ => Error("group_bytes"),
+    }
+}
+
+@test
+pub fn corrupt_framing_is_refused() -> Result[(), String] {
+    let data = mixed_file(50, Uncompressed, 50)
+    let size = list.len(data)
+    // A wrong leading magic.
+    let mut head = clone(data)
+    head[3] = 0x30
+    match whole(head) {
+        Error(NotParquet) => (),
+        _ => return Error("leading magic"),
+    }
+    // A footer length reaching before the file's start.
+    let mut long = clone(data)
+    let past: u32 = int.narrow(size)
+    let at = size - 8
+    long[at] = int.narrow(past % 256)
+    long[at + 1] = int.narrow(past / 256 % 256)
+    long[at + 2] = int.narrow(past / 65536 % 256)
+    long[at + 3] = int.narrow(past / 16777216)
+    match whole(long) {
+        Error(Truncated) | Error(Corrupt(_)) => (),
+        _ => return Error("footer length"),
+    }
+    // 0x1d opens a page header field of compact type 13, which Thrift lacks.
+    let f = whole(data) ?=> |_| "open"
+    let mut page = clone(data)
+    page[f.groups[0].chunks[0].offset] = 0x1d
+    let p = plan(f, Query(columns: Some(["id"]), groups: None, filter: None)) ?=> |_| "plan"
+    match read_group(
+        f,
+        p,
+        0,
+        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+            slice_of(page, offset, length)
+        },
+        limits(),
+    ) {
+        Error(Corrupt(_)) => Ok(()),
+        _ => Error("page header"),
+    }
+}
+
+type Pick = scoped fn(List[Cell]) -> bool
+
+fn signed_cell(c: Cell) -> Option[i64] {
+    match c {
+        Signed(x) => Some(x),
+        _ => None,
+    }
+}
+
+fn unsigned_cell(c: Cell) -> Option[u64] {
+    match c {
+        Unsigned(x) => Some(x),
+        _ => None,
+    }
+}
+
+fn check_filter(f: File, data: Bytes, rows: u64, filter: Pred, pick: Pick) -> Result[(), String] {
+    let p = plan(f, Query(columns: Some(["id"]), groups: None, filter: Some(clone(filter))))
+        ?=> |_| "plan"
+    let mut got: List[u64] = list.new()
+    for n in 0u64 .. list.len(p.groups) {
+        let b = read_group(
+            f,
+            p,
+            n,
+            scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+                slice_of(data, offset, length)
+            },
+            limits(),
+        )
+            ?=> |_| "read"
+        for r in 0u64 .. b.rows {
+            list.push(mut got, unsigned_cell(b.columns[0][r]) ?=> |_| "id")
+        }
+    }
+    let mut want: List[u64] = list.new()
+    for i in 0u64 .. rows {
+        if pick(mixed_row(i)) {
+            list.push(mut want, i * 1000003)
+        }
+    }
+    if got != want {
+        return Error("\(list.len(got)) rows read, \(list.len(want)) match")
+    }
+    Ok(())
+}
+
+// Pruning may only drop groups holding no match: the rows read equal a
+// brute-force evaluation over every row, whatever the statistics say.
+@test
+pub fn pruning_keeps_every_matching_row() -> Result[(), String] {
+    let rows = 3000u64
+    let data = mixed_file(rows, Zstd(1), 100)
+    let f = whole(data) ?=> |_| "open"
+    check_filter(
+        f,
+        data,
+        rows,
+        Gt("delta", Signed(500)),
+        scoped fn(c: List[Cell]) -> bool {
+            match signed_cell(c[1]) {
+                Some(x) => x > 500,
+                None => false,
+            }
+        },
+    )
+        ?=> |m| "delta > 500: \(m)"
+    // Across signedness: an unsigned bound on a signed column.
+    check_filter(
+        f,
+        data,
+        rows,
+        Lt("delta", Unsigned(0)),
+        scoped fn(c: List[Cell]) -> bool {
+            match signed_cell(c[1]) {
+                Some(x) => x < 0,
+                None => false,
+            }
+        },
+    )
+        ?=> |m| "delta < 0u: \(m)"
+    check_filter(
+        f,
+        data,
+        rows,
+        Eq("name", Chars("name-5")),
+        scoped fn(c: List[Cell]) -> bool {
+            match c[5] {
+                Chars(s) => s == "name-5",
+                _ => false,
+            }
+        },
+    )
+        ?=> |m| "name: \(m)"
+    check_filter(
+        f,
+        data,
+        rows,
+        IsNull("flag"),
+        scoped fn(c: List[Cell]) -> bool {
+            match c[7] {
+                Missing => true,
+                _ => false,
+            }
+        },
+    )
+        ?=> |m| "flag null: \(m)"
+    check_filter(
+        f,
+        data,
+        rows,
+        Or([Lt("id", Unsigned(50 * 1000003)), Gt("small", Unsigned(249))]),
+        scoped fn(c: List[Cell]) -> bool {
+            let id = option.unwrap(unsigned_cell(c[0]))
+            let small = option.unwrap(unsigned_cell(c[2]))
+            id < 50 * 1000003 || small > 249
+        },
+    )
+        ?=> |m| "or: \(m)"
+    // Rows 1000..1100 with a non-null ratio: a range on one column, a null
+    // test on another.
+    check_filter(
+        f,
+        data,
+        rows,
+        And([
+            Ge("id", Unsigned(1000 * 1000003)),
+            Le("id", Unsigned(1100 * 1000003)),
+            NotNull("ratio"),
+        ]),
+        scoped fn(c: List[Cell]) -> bool {
+            let id = option.unwrap(unsigned_cell(c[0]))
+            let present = match c[3] {
+                Missing => false,
+                _ => true,
+            }
+            id >= 1000 * 1000003 && id <= 1100 * 1000003 && present
+        },
+    )
+        ?=> |m| "and: \(m)"
+    // NaN compares false with everything.
+    check_filter(
+        f,
+        data,
+        rows,
+        Ge("score", Real(float.from_bits64(0x7ff8000000000000u64))),
+        scoped fn(_c: List[Cell]) -> bool {
+            false
+        },
+    )
+        ?=> |m| "nan: \(m)"
+    Ok(())
+}
+
+type FirstShape: codec {
+    id: u32,
+    ratio: f32,
+    tag: String,
+    note: Option[String],
+}
+
+type SecondShape: codec {
+    id: u64,
+    ratio: f64,
+    tag: u32,
+    extra: Option[bool],
+}
+
+fn encoded[T: codec](x: T) -> Bytes {
+    let c: std.codec.Codec[T] = std.codec.of()
+    let mut out: Bytes = list.new()
+    result.unwrap(std.codec.encode(c, mut out, x))
+    take out
+}
+
+fn described[T: codec](_witness: T) -> std.codec.Schema {
+    let c: std.codec.Codec[T] = std.codec.of()
+    result.unwrap(std.codec.describe(c))
+}
+
+fn column_cells(f: File, data: Bytes, name: String) -> Result[(Field, List[Cell]), String] {
+    let p = plan(f, Query(columns: Some([clone(name)]), groups: None, filter: None))
+        ?=> |_| "plan \(name)"
+    let b = read_group(
+        f,
+        p,
+        0,
+        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+            slice_of(data, offset, length)
+        },
+        limits(),
+    )
+        ?=> |_| "read \(name)"
+    Ok((clone(b.fields[0]), clone(b.columns[0])))
+}
+
+// Two runtime-described versions of one value share one file: a path both
+// versions hold widens, a path one version lacks is nullable, and a path
+// whose kinds no widening joins splits into `path@version`.
+@test
+pub fn runtime_versions_share_one_widened_layout() -> Result[(), String] {
+    let first = FirstShape(
+        id: 4000000000,
+        ratio: float.from_bits32(0x3fc00000u32),
+        tag: "red",
+        note: Some("n"),
+    )
+    let second = SecondShape(
+        id: 0xffffffffffffffffu64,
+        ratio: float.from_bits64(0x400921fb54442d18u64),
+        tag: 9,
+        extra: Some(false),
+    )
+    let mut versions: List[(u16, std.codec.Schema)] = list.new()
+    list.push(mut versions, (1u16, described(clone(first))))
+    list.push(mut versions, (2u16, described(clone(second))))
+    let l = layout(versions, "value") ?=> |_| "layout"
+    let mut w = writer(columns(l), Uncompressed, 10) ?=> |_| "writer"
+    push_cells(mut w, shred(l, 1, encoded(first)) ?=> |_| "shred 1")
+    push_cells(mut w, shred(l, 2, encoded(second)) ?=> |_| "shred 2")
+    let data = finish(take w)
+    let f = whole(data) ?=> |_| "open"
+    for (
+        name,
+        kind,
+        nullable,
+        want,
+    ) in [
+        ("value.id", Uint(64), false, [Unsigned(4000000000), Unsigned(0xffffffffffffffffu64)]),
+        ("value.ratio", Double, false, [Real(1.5), Real(float.from_bits64(0x400921fb54442d18u64))]),
+        ("value.tag", Text, true, [Chars("red"), Missing]),
+        ("value.tag@2", Uint(32), true, [Missing, Unsigned(9)]),
+        ("value.note", Text, true, [Chars("n"), Missing]),
+        ("value.extra", Bool, true, [Missing, Flag(false)]),
+    ] {
+        let (field, cells) = column_cells(f, data, name)?
+        if field.kind != Some(kind) || field.nullable != nullable {
+            return Error("\(name) kind or nullability")
+        }
+        if !same_cell(cells[0], want[0]) || !same_cell(cells[1], want[1]) {
+            return Error("\(name) cells")
+        }
+    }
+    // A version the layout was not built from cannot shred.
+    match shred(l, 3, encoded(first)) {
+        Error(Shape(_)) => Ok(()),
+        _ => Error("an unknown version shredded"),
+    }
+}

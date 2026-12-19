@@ -1,0 +1,226 @@
+// Thrift Compact Protocol reader for Parquet metadata. Every read is bounded
+// by the input: a count is accepted only when the remaining bytes could hold
+// that many elements, so a corrupt length cannot reserve memory it never fills.
+
+const T_STOP: u8 = 0
+
+const T_FALSE: u8 = 2
+
+const T_BYTE: u8 = 3
+
+const T_I16: u8 = 4
+
+const T_DOUBLE: u8 = 7
+
+const T_SET: u8 = 10
+
+const T_MAP: u8 = 11
+
+const NEST: u64 = 32
+
+fn corrupt(what: String) -> Fault {
+    Corrupt(string.from(what))
+}
+
+fn byte_at(b: Bytes, mut at: u64) -> Result[u8, Fault] {
+    if at >= list.len(b) {
+        return Error(Truncated)
+    }
+    let x = b[at]
+    at += 1
+    Ok(x)
+}
+
+fn read_varint(b: Bytes, mut at: u64) -> Result[u64, Fault] {
+    let mut value = 0u64
+    let mut shift = 0u64
+    loop {
+        let x = byte_at(b, mut at)?
+        if shift == 63 && x > 1 {
+            return Error(corrupt("varint overflow"))
+        }
+        value |= int.widen(x & 0x7f) << shift
+        if x & 0x80 == 0 {
+            return Ok(value)
+        }
+        shift += 7
+        if shift > 63 {
+            return Error(corrupt("varint overflow"))
+        }
+    }
+}
+
+fn read_zigzag(b: Bytes, mut at: u64) -> Result[i64, Fault] {
+    let n = read_varint(b, mut at)?
+    let half: i64 = int.truncate(n >> 1)
+    if n & 1 == 0 {
+        Ok(half)
+    } else {
+        Ok(-1 - half)
+    }
+}
+
+fn read_i32(b: Bytes, mut at: u64) -> Result[i64, Fault] {
+    let v = read_zigzag(b, mut at)?
+    if v < -2147483648 || v > 2147483647 {
+        return Error(corrupt("i32 out of range"))
+    }
+    Ok(v)
+}
+
+// A nonnegative i32 or i64 field as u64.
+fn read_count(b: Bytes, mut at: u64) -> Result[u64, Fault] {
+    let v = read_zigzag(b, mut at)?
+    if v < 0 {
+        return Error(corrupt("negative size"))
+    }
+    Ok(int.truncate(v))
+}
+
+fn read_binary(b: Bytes, mut at: u64) -> Result[Bytes, Fault] {
+    let n = read_varint(b, mut at)?
+    if n > list.len(b) - at {
+        return Error(Truncated)
+    }
+    let out: Bytes = clone(list.slice(b, at, at + n))
+    at += n
+    Ok(out)
+}
+
+fn read_text(b: Bytes, mut at: u64) -> Result[String, Fault] {
+    let raw = read_binary(b, mut at)?
+    match string.from_utf8(take raw) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error(corrupt("metadata string is not UTF-8")),
+    }
+}
+
+// Reads a field header and returns (id, type); type 0 ends the struct.
+fn read_field(b: Bytes, mut at: u64, mut prev: i64) -> Result[(i64, u8), Fault] {
+    let head = byte_at(b, mut at)?
+    let kind = head & 0x0f
+    if kind == T_STOP {
+        return Ok((0, T_STOP))
+    }
+    let delta = head >> 4
+    let id = if delta == 0 {
+        read_zigzag(b, mut at)?
+    } else {
+        prev + int.widen(delta)
+    }
+    prev = id
+    Ok((id, kind))
+}
+
+// Reads a list or set header and returns (count, element type). Each element
+// takes at least one byte, so the count is bounded by the remaining input.
+fn read_list(b: Bytes, mut at: u64) -> Result[(u64, u8), Fault] {
+    let head = byte_at(b, mut at)?
+    let short: u64 = int.widen(head >> 4)
+    let count = if short == 15 {
+        read_varint(b, mut at)?
+    } else {
+        short
+    }
+    let kind = head & 0x0f
+    if count > list.len(b) - at {
+        return Error(Truncated)
+    }
+    Ok((count, kind))
+}
+
+fn field_bool(kind: u8) -> Result[bool, Fault] {
+    if kind == T_TRUE {
+        Ok(true)
+    } else if kind == T_FALSE {
+        Ok(false)
+    } else {
+        Error(corrupt("expected a boolean field"))
+    }
+}
+
+fn expect(kind: u8, want: u8) -> Result[(), Fault] {
+    if kind == want {
+        Ok(())
+    } else {
+        Error(corrupt("unexpected Thrift field type"))
+    }
+}
+
+// Skips one value of `kind`. `element` is true inside a list, set or map,
+// where a boolean takes one byte instead of living in its field header.
+fn skip(b: Bytes, mut at: u64, kind: u8, element: bool, depth: u64) -> Result[(), Fault] {
+    if depth > NEST {
+        return Error(corrupt("Thrift nesting"))
+    }
+    match kind {
+        1 => if element {
+            let _ = byte_at(b, mut at)?
+        },
+        2 => if element {
+            let _ = byte_at(b, mut at)?
+        },
+        3 => {
+            let _ = byte_at(b, mut at)?
+        },
+        4 => {
+            let _ = read_varint(b, mut at)?
+        },
+        5 => {
+            let _ = read_varint(b, mut at)?
+        },
+        6 => {
+            let _ = read_varint(b, mut at)?
+        },
+        7 => {
+            if list.len(b) - at < 8 {
+                return Error(Truncated)
+            }
+            at += 8
+        },
+        8 => {
+            let n = read_varint(b, mut at)?
+            if n > list.len(b) - at {
+                return Error(Truncated)
+            }
+            at += n
+        },
+        9 => {
+            let (count, inner) = read_list(b, mut at)?
+            for _ in 0u64 .. count {
+                skip(b, mut at, inner, true, depth + 1)?
+            }
+        },
+        10 => {
+            let (count, inner) = read_list(b, mut at)?
+            for _ in 0u64 .. count {
+                skip(b, mut at, inner, true, depth + 1)?
+            }
+        },
+        11 => {
+            let count = read_varint(b, mut at)?
+            if count != 0 {
+                if count > list.len(b) - at {
+                    return Error(Truncated)
+                }
+                let kinds = byte_at(b, mut at)?
+                for _ in 0u64 .. count {
+                    skip(b, mut at, kinds >> 4, true, depth + 1)?
+                    skip(b, mut at, kinds & 0x0f, true, depth + 1)?
+                }
+            }
+        },
+        12 => {
+            let mut prev = 0i64
+            loop {
+                let (_, inner) = read_field(b, mut at, mut prev)?
+                if inner == T_STOP {
+                    break
+                }
+                skip(b, mut at, inner, false, depth + 1)?
+            }
+        },
+        _ => return Error(corrupt("unknown Thrift type")),
+    }
+    Ok(())
+}

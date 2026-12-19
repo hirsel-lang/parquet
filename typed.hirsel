@@ -1,0 +1,278 @@
+// Typed tables: one Hirsel declaration both writes and reads a file. A
+// table's columns are the codec layout of T (see layout.hirsel); a reader
+// binds the layout of its own T to a file's columns under an explicit
+// evolution rule and reassembles each row through T's codec, so a value it
+// returns is a complete, validated T. Reading a subset of columns is reading
+// with a smaller declared type; an untyped `Batch` is the only partial form.
+
+/// How a reader's declared type may differ from the file it reads.
+///
+/// Exact: every leaf of T is a file column of the same kind and nullability.
+/// Widen: a file column may be narrower than T's (an integer of fewer bits,
+/// an unsigned integer into a wider signed one, Float into Double, Micros
+/// into i64, Text into Bytes) or required where T is optional; a column T
+/// has but the file lacks reads as absent where T allows it (an Option, a
+/// variant payload) or as the field's declared default. Narrowing is refused.
+/// Checked: Widen, plus narrowing (a wider integer, Double into f32, Blob into
+/// String, a nullable column into a required field) checked per value, so a
+/// value that does not fit fails the read with OutOfRange or UnexpectedNull.
+pub type Evolution: send + key = Exact | Widen | Checked
+
+/// A streaming writer of T values.
+pub opaque type Table[T] {
+    codec: std.codec.Codec[T],
+    layout: Layout,
+    writer: Writer,
+    scratch: Bytes,
+}
+
+/// A reader of T values bound to one file's columns.
+pub opaque type Reader[T] {
+    codec: std.codec.Codec[T],
+    schema: std.codec.Schema,
+    layout: Layout,
+    names: List[Option[String]],
+    under: Map[String, bool],
+}
+
+fn layout_of[T](c: std.codec.Codec[T]) -> Result[Layout, Fault] {
+    let s = std.codec.describe(c) ?=> |_| Shape("the type has no codec description")
+    layout([(0u16, take s)], "")
+}
+
+/// A table writer of T, cutting a row group every `group_rows` rows. Fails
+/// Rejected for writer options the format refuses.
+pub fn table[T: codec](compression: Compression, group_rows: u64) -> Result[Table[T], Fault] {
+    let c: std.codec.Codec[T] = std.codec.of()
+    let l = layout_of(c)?
+    let w = writer(columns(l), compression, group_rows) ?=> |e| Rejected(e)
+    Ok(Table(codec: c, layout: take l, writer: take w, scratch: list.new()))
+}
+
+/// The layout a table of T writes and a reader of T binds.
+pub fn table_layout[T: codec]() -> Result[Layout, Fault] {
+    let c: std.codec.Codec[T] = std.codec.of()
+    layout_of(c)
+}
+
+/// Appends one value as one row.
+pub fn append[T](mut t: Table[T], x: T) -> Result[(), Fault] {
+    list.clear(mut t.scratch)
+    std.codec.encode(t.codec, mut t.scratch, x) ?=> |_| Over("value too large to encode")
+    let cells = shred(t.layout, 0, t.scratch)?
+    push_cells(mut t.writer, cells)
+    Ok(())
+}
+
+/// Rows appended so far.
+pub fn table_rows[T](t: Table[T]) -> u64 {
+    rows(t.writer)
+}
+
+/// Bytes the table holds; see `buffered`.
+pub fn table_buffered[T](t: Table[T]) -> u64 {
+    buffered(t.writer)
+}
+
+/// Adds a footer key-value note.
+pub fn table_note[T](mut t: Table[T], take key: String, take value: String) {
+    note(mut t.writer, take key, take value)
+}
+
+/// Releases the completed file bytes; see `release`.
+pub fn table_release[T](mut t: Table[T]) -> Bytes {
+    release(mut t.writer)
+}
+
+/// Completes the file; see `finish`.
+pub fn table_finish[T](take t: Table[T]) -> Bytes {
+    let Table(codec: _, layout: _, writer, scratch: _) = take t
+    finish(take writer)
+}
+
+fn integer(k: Kind) -> bool {
+    match k {
+        Int(_) | Uint(_) | Micros => true,
+        _ => false,
+    }
+}
+
+fn widens(from: Kind, to: Kind) -> bool {
+    match (from, to) {
+        (Int(a), Int(b)) => a <= b,
+        (Uint(a), Uint(b)) => a <= b,
+        (Uint(a), Int(b)) => a < b,
+        (Float, Double) => true,
+        (Micros, Int(64)) => true,
+        (Text, Blob) => true,
+        _ => false,
+    }
+}
+
+fn narrows(from: Kind, to: Kind) -> bool {
+    match (from, to) {
+        (Double, Float) => true,
+        (Blob, Text) => true,
+        _ => integer(from) && integer(to),
+    }
+}
+
+fn kind_text(k: Kind) -> String {
+    match k {
+        Bool => "Bool",
+        Int(b) => "Int(\(b))",
+        Uint(b) => "Uint(\(b))",
+        Float => "Float",
+        Double => "Double",
+        Text => "Text",
+        Blob => "Blob",
+        Micros => "Micros",
+    }
+}
+
+fn defaulted(l: Layout, path: String) -> bool {
+    for (k, _) in l.defaults {
+        if path == k || string.starts_with(path, "\(k).") {
+            return true
+        }
+    }
+    false
+}
+
+fn mark_under(mut under: Map[String, bool], path: String) {
+    let mut at = 0u64
+    let raw = string.as_bytes(path)
+    while at < list.len(raw) {
+        if raw[at] == b'.' {
+            let _ = map.insert(mut under, clone(string.slice(path, 0, at)), true)
+        }
+        at += 1
+    }
+    let _ = map.insert(mut under, clone(path), true)
+}
+
+/// Binds T to the columns of `f` under `mode`. Fails: MissingColumn for a
+/// leaf of T the file lacks and T cannot do without, Incompatible for a
+/// column whose kind T cannot hold (or any kind difference under Exact),
+/// Narrowing for a narrower T outside Checked, Nullability for a nullable
+/// column into a required leaf outside Checked or any nullability difference
+/// under Exact.
+pub fn reader[T: codec](f: File, mode: Evolution) -> Result[Reader[T], Fault] {
+    let c: std.codec.Codec[T] = std.codec.of()
+    let l = layout_of(c)?
+    let schema = clone(l.versions[0].1)
+    let mut names: List[Option[String]] = list.with_capacity(list.len(l.leaves))
+    let mut under: Map[String, bool] = map.new()
+    for leaf in l.leaves {
+        let Some(i) = field_index(f, leaf.path) else {
+            if mode == Exact || !(leaf.nullable || defaulted(l, leaf.path)) {
+                return Error(MissingColumn(clone(leaf.path)))
+            }
+            list.push(mut names, None)
+            continue
+        }
+        let field = f.fields[i]
+        let Some(kind) = field.kind else {
+            return Error(Incompatible("\(leaf.path): \(field.why)"))
+        }
+        if kind != leaf.kind {
+            let shown = "\(leaf.path): \(kind_text(kind)) into \(kind_text(leaf.kind))"
+            if widens(kind, leaf.kind) {
+                if mode == Exact {
+                    return Error(Incompatible(shown))
+                }
+            } else if narrows(kind, leaf.kind) {
+                if mode != Checked {
+                    return Error(Narrowing(shown))
+                }
+            } else {
+                return Error(Incompatible(shown))
+            }
+        }
+        if field.nullable && !leaf.nullable && mode != Checked {
+            return Error(Nullability("\(leaf.path) is nullable in the file"))
+        }
+        if !field.nullable && leaf.nullable && mode == Exact {
+            return Error(Nullability("\(leaf.path) is required in the file"))
+        }
+        list.push(mut names, Some(clone(field.name)))
+        mark_under(mut under, leaf.path)
+    }
+    Ok(Reader(codec: c, schema: take schema, layout: take l, names: take names, under: take under))
+}
+
+/// The file columns a reader decodes, in layout order.
+pub fn bound_columns[T](r: Reader[T]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for n in r.names {
+        if let Some(name) = n {
+            list.push(mut out, clone(name))
+        }
+    }
+    take out
+}
+
+/// The query that reads exactly a reader's columns from `groups` (None for
+/// every group) with an optional row filter.
+pub fn typed_query[T](r: Reader[T], groups: Option[List[u64]], filter: Option[Pred]) -> Query {
+    Query(columns: Some(bound_columns(r)), groups: clone(groups), filter: clone(filter))
+}
+
+/// The T values of a batch read through `typed_query(r, ...)`. Fails Partial
+/// when the batch lacks a column the reader binds, and with the evolution
+/// faults (OutOfRange, UnexpectedNull, Incompatible) for a value T cannot hold.
+pub fn decode_batch[T](r: Reader[T], b: Batch) -> Result[List[T], Fault] {
+    let width = list.len(r.names)
+    let mut slots: List[Option[u64]] = list.with_capacity(width)
+    for n in r.names {
+        let Some(name) = n else {
+            list.push(mut slots, None)
+            continue
+        }
+        let mut found: Option[u64] = None
+        for k in 0u64 .. list.len(b.fields) {
+            if b.fields[k].name == name {
+                found = Some(k)
+            }
+        }
+        let Some(k) = found else {
+            return Error(Partial(clone(name)))
+        }
+        if list.len(b.columns[k]) != b.rows {
+            return Error(Shape("\(name) holds \(list.len(b.columns[k])) values for \(b.rows) rows"))
+        }
+        list.push(mut slots, Some(k))
+    }
+    let mut out: List[T] = list.with_capacity(b.rows)
+    let mut row = Row(cells: list.with_capacity(width), under: clone(r.under))
+    let mut raw: Bytes = list.new()
+    let mut active: List[u64] = list.new()
+    let root = std.codec.schema_root(r.schema)
+    for i in 0u64 .. b.rows {
+        list.clear(mut row.cells)
+        for s in slots {
+            match s {
+                Some(k) => list.push(mut row.cells, clone(b.columns[k][i])),
+                None => list.push(mut row.cells, Missing),
+            }
+        }
+        list.clear(mut raw)
+        list.clear(mut active)
+        build_expr(r.layout, r.schema, root, 0, row, "", mut active, mut raw)?
+        list.push(mut out, std.codec.decode(r.codec, raw) ?=> |_| Decode)
+    }
+    Ok(take out)
+}
+
+/// Reads the plan's `n`th row group as T values; see `read_group`.
+pub fn read_rows[T](
+    r: Reader[T],
+    f: File,
+    p: Plan,
+    n: u64,
+    fetch: Fetch,
+    l: Limits,
+) -> Result[List[T], Fault] {
+    let b = read_group(f, p, n, fetch, l)?
+    decode_batch(r, b)
+}

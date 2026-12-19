@@ -1,0 +1,112 @@
+// Writes a typed table of orders in memory through the packed library, then
+// reads it back two ways, as a dependent sees it: every order as the declared
+// type, and a projection of two columns filtered by amount, which skips the
+// row groups whose statistics rule out a match.
+
+type Status: codec = Open | Shipped(u32) | Cancelled(String)
+
+type Order: codec {
+    id: u64,
+    customer: String,
+    amount: u32,
+    coupon: Option[String],
+    status: Status,
+}
+
+// The columns a report needs, read without the rest.
+type Amount: codec {
+    id: u64,
+    amount: u32,
+}
+
+fn order(i: u64) -> Order {
+    Order(
+        id: i,
+        customer: "customer-\(i % 7)",
+        amount: int.narrow(i * 3),
+        coupon: if i % 5 == 0 {
+            Some("SAVE\(i % 3)")
+        } else {
+            None
+        },
+        status: match i % 3 {
+            0 => Open,
+            1 => Shipped(int.narrow(i + 1000)),
+            _ => Cancelled("reason \(i)"),
+        },
+    )
+}
+
+fn same(a: Order, b: Order) -> bool {
+    let c: std.codec.Codec[Order] = std.codec.of()
+    let mut x: Bytes = list.new()
+    let mut y: Bytes = list.new()
+    if let Error(_) = std.codec.encode(c, mut x, a) {
+        return false
+    }
+    if let Error(_) = std.codec.encode(c, mut y, b) {
+        return false
+    }
+    x == y
+}
+
+fn run() -> Result[(), u8] {
+    let mut t: parquet.Table[Order] = parquet.table(Zstd(3), 100) ?=> |_| 1
+    for i in 0u64 .. 1000 {
+        parquet.append(mut t, order(i)) ?=> |_| 2
+    }
+    let data = parquet.table_finish(take t)
+    let fetch = scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+        parquet.slice_of(data, offset, length)
+    }
+    let f = parquet.open(list.len(data), fetch, parquet.limits()) ?=> |_| 3
+
+    let all: parquet.Reader[Order] = parquet.reader(f, Exact) ?=> |_| 4
+    let p = parquet.plan(f, parquet.typed_query(all, None, None)) ?=> |_| 5
+    let mut next = 0u64
+    for n in 0u64 .. list.len(p.groups) {
+        let rows = parquet.read_rows(all, f, p, n, fetch, parquet.limits()) ?=> |_| 6
+        for o in rows {
+            if !same(o, order(next)) {
+                return Error(7)
+            }
+            next += 1
+        }
+    }
+    if next != 1000 {
+        return Error(8)
+    }
+
+    // amount = 3 * id, so amount >= 2700 holds exactly for ids 900..999,
+    // which is the last row group of ten.
+    let report: parquet.Reader[Amount] = parquet.reader(f, Exact) ?=> |_| 9
+    let q = parquet.typed_query(report, None, Some(Ge("amount", Unsigned(2700))))
+    let p = parquet.plan(f, q) ?=> |_| 10
+    if p.groups != [9u64] {
+        return Error(11)
+    }
+    let mut total = 0u64
+    let mut count = 0u64
+    for n in 0u64 .. list.len(p.groups) {
+        let rows = parquet.read_rows(report, f, p, n, fetch, parquet.limits()) ?=> |_| 12
+        for a in rows {
+            if a.amount != int.narrow(a.id * 3) {
+                return Error(13)
+            }
+            total += int.widen(a.amount)
+            count += 1
+        }
+    }
+    // 3 * (900 + ... + 999) = 3 * 94950.
+    if count != 100 || total != 284850 {
+        return Error(14)
+    }
+    Ok(())
+}
+
+pub fn main() -> Result[(), Exit] {
+    match run() {
+        Ok(()) => Ok(()),
+        Error(code) => Error(Exit(status: int.widen(code))),
+    }
+}

@@ -1,0 +1,601 @@
+// Column chunk decoding: page headers, definition levels, PLAIN, dictionary
+// and RLE values, V1 and V2 data pages, and decompression. Every page's
+// declared sizes are checked against the limits before its body is decoded.
+
+type PageKind: key = DataV1 | Dict | DataV2 | OtherPage
+
+type Header {
+    kind: PageKind,
+    plain: u64,
+    stored: u64,
+    values: u64,
+    nulls: Option[u64],
+    encoding: u64,
+    def_encoding: u64,
+    def_bytes: u64,
+    rep_bytes: u64,
+    compressed: bool,
+}
+
+fn parse_page_header(b: Bytes, mut at: u64) -> Result[Header, Fault] {
+    let mut prev = 0i64
+    let mut h = Header(
+        kind: OtherPage,
+        plain: 0,
+        stored: 0,
+        values: 0,
+        nulls: None,
+        encoding: 0,
+        def_encoding: 3,
+        def_bytes: 0,
+        rep_bytes: 0,
+        compressed: true,
+    )
+    let mut seen_type = false
+    loop {
+        let (id, kind) = read_field(b, mut at, mut prev)?
+        if kind == T_STOP {
+            break
+        }
+        match id {
+            1 if kind == T_I32 => {
+                seen_type = true
+                h.kind = match read_count(b, mut at)? {
+                    0 => DataV1,
+                    2 => Dict,
+                    3 => DataV2,
+                    _ => OtherPage,
+                }
+            },
+            2 if kind == T_I32 => {
+                h.plain = read_count(b, mut at)?
+            },
+            3 if kind == T_I32 => {
+                h.stored = read_count(b, mut at)?
+            },
+            5 if kind == T_STRUCT => {
+                let mut p = 0i64
+                loop {
+                    let (field, t) = read_field(b, mut at, mut p)?
+                    if t == T_STOP {
+                        break
+                    }
+                    match field {
+                        1 if t == T_I32 => {
+                            h.values = read_count(b, mut at)?
+                        },
+                        2 if t == T_I32 => {
+                            h.encoding = read_count(b, mut at)?
+                        },
+                        3 if t == T_I32 => {
+                            h.def_encoding = read_count(b, mut at)?
+                        },
+                        _ => skip(b, mut at, t, false, 2)?,
+                    }
+                }
+            },
+            7 if kind == T_STRUCT => {
+                let mut p = 0i64
+                loop {
+                    let (field, t) = read_field(b, mut at, mut p)?
+                    if t == T_STOP {
+                        break
+                    }
+                    match field {
+                        1 if t == T_I32 => {
+                            h.values = read_count(b, mut at)?
+                        },
+                        2 if t == T_I32 => {
+                            h.encoding = read_count(b, mut at)?
+                        },
+                        _ => skip(b, mut at, t, false, 2)?,
+                    }
+                }
+            },
+            8 if kind == T_STRUCT => {
+                let mut p = 0i64
+                loop {
+                    let (field, t) = read_field(b, mut at, mut p)?
+                    if t == T_STOP {
+                        break
+                    }
+                    match field {
+                        1 if t == T_I32 => {
+                            h.values = read_count(b, mut at)?
+                        },
+                        2 if t == T_I32 => {
+                            h.nulls = Some(read_count(b, mut at)?)
+                        },
+                        4 if t == T_I32 => {
+                            h.encoding = read_count(b, mut at)?
+                        },
+                        5 if t == T_I32 => {
+                            h.def_bytes = read_count(b, mut at)?
+                        },
+                        6 if t == T_I32 => {
+                            h.rep_bytes = read_count(b, mut at)?
+                        },
+                        7 if t == T_TRUE || t == T_FALSE => {
+                            h.compressed = field_bool(t)?
+                        },
+                        _ => skip(b, mut at, t, false, 2)?,
+                    }
+                }
+            },
+            _ => skip(b, mut at, kind, false, 1)?,
+        }
+    }
+    if !seen_type {
+        return Error(corrupt("page header without a type"))
+    }
+    Ok(take h)
+}
+
+fn decompress(codec: u64, data: Bytes, plain: u64) -> Result[Bytes, Fault] {
+    let out = match codec {
+        0 => clone(data),
+        1 => snappy_decode(data, plain)?,
+        2 => {
+            let mut out: Bytes = list.with_capacity(plain)
+            match std.flate.decode(mut out, std.flate.Gzip, data, plain) {
+                Ok(()) => take out,
+                Error(_) => return Error(corrupt("gzip page")),
+            }
+        },
+        6 => {
+            let mut out: Bytes = list.with_capacity(plain)
+            match std.zstd.decode(mut out, data, plain, order.max(plain, 1 << 20)) {
+                Ok(()) => take out,
+                Error(_) => return Error(corrupt("zstd page")),
+            }
+        },
+        4 => return Error(Unsupported(string.from("BROTLI compression"))),
+        5 => return Error(Unsupported(string.from("LZ4 compression"))),
+        3 => return Error(Unsupported(string.from("LZO compression"))),
+        7 => return Error(Unsupported(string.from("LZ4_RAW compression"))),
+        _ => return Error(Unsupported(string.from("compression codec"))),
+    }
+    if list.len(out) != plain {
+        return Error(corrupt("page size differs from its header"))
+    }
+    Ok(take out)
+}
+
+// Decodes `count` values of the RLE/bit-packed hybrid in `b[at..end]`.
+fn hybrid_decode(
+    b: Bytes,
+    start: u64,
+    end: u64,
+    width: u64,
+    count: u64,
+) -> Result[List[u32], Fault] {
+    if width > 32 {
+        return Error(corrupt("bit width"))
+    }
+    let mut at = start
+    let mut out: List[u32] = list.with_capacity(count)
+    let value_bytes = (width + 7) / 8
+    while list.len(out) < count {
+        let mut header = 0u64
+        let mut shift = 0u64
+        loop {
+            if at >= end {
+                return Error(Truncated)
+            }
+            let x = b[at]
+            at += 1
+            if shift == 63 && x > 1 {
+                return Error(corrupt("varint overflow"))
+            }
+            header |= int.widen(x & 0x7f) << shift
+            if x & 0x80 == 0 {
+                break
+            }
+            shift += 7
+            if shift > 63 {
+                return Error(corrupt("varint overflow"))
+            }
+        }
+        let want = count - list.len(out)
+        if header & 1 == 0 {
+            let run = header >> 1
+            if run == 0 {
+                return Error(corrupt("empty RLE run"))
+            }
+            if value_bytes > end - at {
+                return Error(Truncated)
+            }
+            let mut v = 0u64
+            for i in 0u64 .. value_bytes {
+                v |= int.widen(b[at + i]) << (8 * i)
+            }
+            at += value_bytes
+            if width < 32 && v >> width != 0 {
+                return Error(corrupt("RLE value exceeds its bit width"))
+            }
+            let x: u32 = int.narrow(v)
+            for _ in 0u64 .. order.min(run, want) {
+                list.push(mut out, x)
+            }
+        } else {
+            let groups = header >> 1
+            if groups == 0 || groups > (end - at) {
+                return Error(Truncated)
+            }
+            let span = groups * width
+            if span > end - at {
+                return Error(Truncated)
+            }
+            let take_values = order.min(groups * 8, want)
+            let mask: u64 = if width == 0 {
+                0
+            } else {
+                (1u64 << width) - 1
+            }
+            for i in 0u64 .. take_values {
+                let bit = i * width
+                let mut word = 0u64
+                let first = bit / 8
+                let last = (bit + width + 7) / 8
+                for j in first .. last {
+                    word |= int.widen(b[at + j]) << (8 * (j - first))
+                }
+                let x: u32 = int.narrow((word >> (bit % 8)) & mask)
+                list.push(mut out, x)
+            }
+            at += span
+        }
+    }
+    Ok(take out)
+}
+
+fn word32(b: Bytes, at: u64, end: u64) -> Result[u32, Fault] {
+    if at > end || 4 > end - at {
+        return Error(Truncated)
+    }
+    Ok(list.word_le(b, at))
+}
+
+fn word64(b: Bytes, at: u64, end: u64) -> Result[u64, Fault] {
+    if at > end || 8 > end - at {
+        return Error(Truncated)
+    }
+    Ok(list.word_le(b, at))
+}
+
+fn out_of_width(name: String) -> Fault {
+    Corrupt(joined("value exceeds its declared width in ", name))
+}
+
+// Decodes `count` PLAIN values starting at `b[at..end]`.
+fn plain_values(
+    b: Bytes,
+    start: u64,
+    end: u64,
+    field: Field,
+    kind: Kind,
+    count: u64,
+    mut out: List[Cell],
+) -> Result[(), Fault] {
+    let mut at = start
+    match kind {
+        Bool => {
+            if (count + 7) / 8 > end - at {
+                return Error(Truncated)
+            }
+            for i in 0u64 .. count {
+                list.push(mut out, Flag((b[at + i / 8] >> int.narrow(i % 8)) & 1 == 1))
+            }
+            at += (count + 7) / 8
+        },
+        Int(bits) => if bits <= 32 {
+            for _ in 0u64 .. count {
+                let v = signed32(word32(b, at, end)?)
+                at += 4
+                let limit = 1i64 << int.widen(bits - 1)
+                if v < -limit || v >= limit {
+                    return Error(out_of_width(field.name))
+                }
+                list.push(mut out, Signed(v))
+            }
+        } else {
+            for _ in 0u64 .. count {
+                list.push(mut out, Signed(int.truncate(word64(b, at, end)?)))
+                at += 8
+            }
+        },
+        Micros => {
+            for _ in 0u64 .. count {
+                list.push(mut out, Signed(int.truncate(word64(b, at, end)?)))
+                at += 8
+            }
+        },
+        Uint(bits) => if bits <= 32 {
+            for _ in 0u64 .. count {
+                let v: u64 = int.widen(word32(b, at, end)?)
+                at += 4
+                if bits < 32 && v >> int.widen(bits) != 0 {
+                    return Error(out_of_width(field.name))
+                }
+                list.push(mut out, Unsigned(v))
+            }
+        } else {
+            for _ in 0u64 .. count {
+                list.push(mut out, Unsigned(word64(b, at, end)?))
+                at += 8
+            }
+        },
+        Float => {
+            for _ in 0u64 .. count {
+                list.push(mut out, Real(float.widen(float.from_bits32(word32(b, at, end)?))))
+                at += 4
+            }
+        },
+        Double => {
+            for _ in 0u64 .. count {
+                list.push(mut out, Real(float.from_bits64(word64(b, at, end)?)))
+                at += 8
+            }
+        },
+        Text => {
+            for _ in 0u64 .. count {
+                let n: u64 = int.widen(word32(b, at, end)?)
+                at += 4
+                if n > end - at {
+                    return Error(Truncated)
+                }
+                let raw: Bytes = clone(list.slice(b, at, at + n))
+                at += n
+                match string.from_utf8(take raw) {
+                    Ok(take s) => list.push(mut out, Chars(take s)),
+                    Error(_) => return Error(Corrupt(joined("invalid UTF-8 in ", field.name))),
+                }
+            }
+        },
+        Blob => {
+            for _ in 0u64 .. count {
+                let n: u64 = int.widen(word32(b, at, end)?)
+                at += 4
+                if n > end - at {
+                    return Error(Truncated)
+                }
+                list.push(mut out, Octets(clone(list.slice(b, at, at + n))))
+                at += n
+            }
+        },
+    }
+    Ok(())
+}
+
+// The smallest PLAIN encoding of one value, which bounds a declared count by
+// the bytes that must hold it.
+fn min_plain(kind: Kind) -> u64 {
+    match kind {
+        Bool => 0,
+        Int(bits) => if bits <= 32 {
+            4
+        } else {
+            8
+        },
+        Uint(bits) => if bits <= 32 {
+            4
+        } else {
+            8
+        },
+        Float => 4,
+        Double => 8,
+        Micros => 8,
+        Text => 4,
+        Blob => 4,
+    }
+}
+
+type ChunkState {
+    dictionary: Option[List[Cell]],
+    cells: List[Cell],
+}
+
+// Decodes one data page body (decompressed values, with V1 levels inline).
+fn data_page(
+    mut s: ChunkState,
+    field: Field,
+    kind: Kind,
+    h: Header,
+    levels: Bytes,
+    body: Bytes,
+) -> Result[(), Fault] {
+    let count = h.values
+    let present: List[u32] = if field.nullable {
+        if h.kind == DataV2 {
+            hybrid_decode(levels, 0u64, list.len(levels), 1, count)?
+        } else {
+            if h.def_encoding != 3 {
+                return Error(Unsupported(string.from("definition level encoding")))
+            }
+            let n: u64 = int.widen(word32(body, 0, list.len(body))?)
+            if n > list.len(body) - 4 {
+                return Error(Truncated)
+            }
+            hybrid_decode(body, 4u64, 4 + n, 1, count)?
+        }
+    } else {
+        list.new()
+    }
+    let start = if field.nullable && h.kind == DataV1 {
+        let n: u64 = int.widen(word32(body, 0, list.len(body))?)
+        4 + n
+    } else {
+        0
+    }
+    let mut set = count
+    if field.nullable {
+        set = 0
+        for p in present {
+            if p > 1 {
+                return Error(corrupt("definition level"))
+            }
+            set += int.widen(p)
+        }
+        if let Some(nulls) = h.nulls {
+            if nulls != count - set {
+                return Error(corrupt("page null count"))
+            }
+        }
+    } else if let Some(nulls) = h.nulls {
+        if nulls != 0 {
+            return Error(Corrupt(joined("nulls in required column ", field.name)))
+        }
+    }
+    let end = list.len(body)
+    let mut values: List[Cell] = list.with_capacity(set)
+    match h.encoding {
+        0 => {
+            if set * min_plain(kind) > end - start {
+                return Error(Truncated)
+            }
+            plain_values(body, start, end, field, kind, set, mut values)?
+        },
+        2 | 8 => {
+            let Some(dict) = s.dictionary else {
+                return Error(corrupt("dictionary-encoded page without a dictionary"))
+            }
+            if set > 0 {
+                if start >= end {
+                    return Error(Truncated)
+                }
+                let width: u64 = int.widen(body[start])
+                let ids = hybrid_decode(body, start + 1, end, width, set)?
+                for id in ids {
+                    let i: u64 = int.widen(id)
+                    if i >= list.len(dict) {
+                        return Error(corrupt("dictionary index"))
+                    }
+                    list.push(mut values, clone(dict[i]))
+                }
+            }
+        },
+        3 => {
+            if kind != Bool {
+                return Error(Unsupported(string.from("RLE values for a non-boolean column")))
+            }
+            let n: u64 = int.widen(word32(body, start, end)?)
+            if n > end - start - 4 {
+                return Error(Truncated)
+            }
+            let bits = hybrid_decode(body, start + 4, start + 4 + n, 1, set)?
+            for x in bits {
+                if x > 1 {
+                    return Error(corrupt("boolean RLE value"))
+                }
+                list.push(mut values, Flag(x == 1))
+            }
+        },
+        _ => return Error(Unsupported(string.from("value encoding"))),
+    }
+    if field.nullable {
+        let mut next = 0u64
+        for p in present {
+            if p == 1 {
+                list.push(mut s.cells, replace(mut values[next], Missing))
+                next += 1
+            } else {
+                list.push(mut s.cells, Missing)
+            }
+        }
+    } else {
+        for v in values {
+            list.push(mut s.cells, clone(v))
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a fetched column chunk into one cell per row. `budget` is the
+/// decompressed bytes this group may still spend; it shrinks by each page.
+fn decode_chunk(
+    chunk: Bytes,
+    field: Field,
+    kind: Kind,
+    info: ChunkInfo,
+    l: Limits,
+    mut budget: u64,
+) -> Result[List[Cell], Fault] {
+    let rows = info.values
+    let mut s = ChunkState(dictionary: None, cells: list.with_capacity(rows))
+    let mut at = 0u64
+    let end = list.len(chunk)
+    while list.len(s.cells) < rows {
+        if at >= end {
+            return Error(Truncated)
+        }
+        let h = parse_page_header(chunk, mut at)?
+        if h.plain > l.page_bytes {
+            return Error(Over("page_bytes"))
+        }
+        if h.plain > budget {
+            return Error(Over("group_bytes"))
+        }
+        if h.stored > end - at {
+            return Error(Truncated)
+        }
+        let stored: View[Bytes] = list.slice(chunk, at, at + h.stored)
+        at += h.stored
+        match h.kind {
+            OtherPage => continue,
+            Dict => {
+                if option.is_some(s.dictionary) || list.len(s.cells) != 0 {
+                    return Error(corrupt("misplaced dictionary page"))
+                }
+                if h.encoding != 0 && h.encoding != 2 {
+                    return Error(Unsupported(string.from("dictionary page encoding")))
+                }
+                budget -= h.plain
+                let body = decompress(info.codec, stored, h.plain)?
+                if h.values * min_plain(kind) > list.len(body)
+                    || (kind == Bool && h.values > list.len(body) * 8) {
+                    return Error(Truncated)
+                }
+                let mut dict: List[Cell] = list.with_capacity(h.values)
+                plain_values(body, 0u64, list.len(body), field, kind, h.values, mut dict)?
+                s.dictionary = Some(take dict)
+            },
+            DataV1 => {
+                if h.values > rows - list.len(s.cells) {
+                    return Error(corrupt("page value count"))
+                }
+                budget -= h.plain
+                let body = decompress(info.codec, stored, h.plain)?
+                data_page(mut s, field, kind, h, list.new(), body)?
+            },
+            DataV2 => {
+                if h.values > rows - list.len(s.cells) {
+                    return Error(corrupt("page value count"))
+                }
+                if h.rep_bytes != 0 {
+                    return Error(Unsupported(string.from("repetition levels")))
+                }
+                let lead = h.def_bytes
+                if lead > h.stored || lead > h.plain {
+                    return Error(corrupt("V2 level size"))
+                }
+                if !field.nullable && lead != 0 {
+                    return Error(corrupt("levels in a required column"))
+                }
+                budget -= h.plain
+                let levels: Bytes = clone(list.slice(stored, 0, lead))
+                let rest = list.slice(stored, lead, h.stored)
+                let body = if h.compressed {
+                    decompress(info.codec, rest, h.plain - lead)?
+                } else {
+                    if h.stored != h.plain {
+                        return Error(corrupt("page size differs from its header"))
+                    }
+                    clone(rest)
+                }
+                data_page(mut s, field, kind, h, levels, body)?
+            },
+        }
+    }
+    let ChunkState(dictionary: _, cells) = take s
+    Ok(take cells)
+}

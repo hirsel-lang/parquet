@@ -1,0 +1,789 @@
+// Codec layouts: the flat Parquet columns of a codec description, and the
+// shredding of a codec-encoded value into one cell per column.
+//
+// A record field is `path.name`, a tuple element `path.i`, a sum's chosen
+// variant name is Text at `path.$tag` with payloads at `path.Variant.j`, a
+// Result's tag at `path.$tag` with payloads at `path.Ok.0` and
+// `path.Error.0`. An Option of a scalar is a nullable column at the same path;
+// an Option of a composite adds a Bool `path.$present` (and an Option of an
+// Option nests its payload at `path.Some`). Bytes is Blob. Lists, maps and
+// recursive types are one JSON Text column. Unit is Text "null".
+//
+// The JSON form keeps every value exact: u64 and i64 are decimal strings,
+// NaN and infinities are "NaN", "Infinity" and "-Infinity", Bytes is base64,
+// Option is {"None":[]} or {"Some":[v]}, Result is {"Ok":[v]} or
+// {"Error":[v]}, a sum variant is {"Name":[payload...]}, a tuple is an
+// array, a map an array of [key, value] arrays and a record an object.
+
+/// One flat column of a codec layout: its column name, the Hirsel type text
+/// it came from, the encoding label (boolean, utf8, unsigned, signed, float,
+/// bytes, json, presence or tag), its Parquet kind and nullability.
+pub type Leaf: send {
+    path: String,
+    type_text: String,
+    encoding: String,
+    kind: Kind,
+    nullable: bool,
+}
+
+/// The flat columns of one or more versions of a value's codec description.
+/// A path whose kind differs between versions in a way no widening joins is
+/// split into `path@version` columns; a path missing from some version is
+/// nullable.
+pub type Layout: send {
+    root: String,
+    leaves: List[Leaf],
+    by_path: Map[String, u64],
+    versions: List[(u16, std.codec.Schema)],
+    defaults: Map[String, Bytes],
+}
+
+const JSON_DEPTH: u64 = 64
+
+type Visit = scoped fn(String, String, String, Kind, bool, Cell) -> Result[(), Fault]
+
+type Walk {
+    pos: u64,
+    active: List[u64],
+    defaults: Map[String, Bytes],
+}
+
+fn child(path: String, name: String) -> String {
+    if string.is_empty(path) {
+        clone(name)
+    } else {
+        "\(path).\(name)"
+    }
+}
+
+fn leaf_name(path: String) -> String {
+    if string.is_empty(path) {
+        "value"
+    } else {
+        clone(path)
+    }
+}
+
+fn bad() -> Fault {
+    Decode
+}
+
+fn type_text_at(s: std.codec.Schema, expr: Bytes, at: u64) -> String {
+    let mut text = string.new()
+    if let Error(_) = std.codec_source.type_text(s, expr, at, "", "", mut text) {
+        if expr[at] == 19 {
+            let nominal = std.codec.schema_path(s, std.codec.schema_word(expr, at + 1))
+            if let Ok(take name) = string.from_utf8(clone(nominal)) {
+                return take name
+            }
+        }
+        return "Bytes"
+    }
+    take text
+}
+
+fn display(s: std.codec.Schema, expr: Bytes, at: u64, nominal: Option[String]) -> String {
+    match nominal {
+        Some(n) => clone(n),
+        None => type_text_at(s, expr, at),
+    }
+}
+
+/// The column kind of a scalar codec opcode (0 unit through 13 String).
+fn scalar_kind(op: u8) -> (Kind, String) {
+    match op {
+        0 => (Text, "json"),
+        1 => (Bool, "boolean"),
+        2 => (Text, "utf8"),
+        13 => (Text, "utf8"),
+        3 => (Uint(8), "unsigned"),
+        4 => (Uint(16), "unsigned"),
+        5 => (Uint(32), "unsigned"),
+        6 => (Uint(64), "unsigned"),
+        7 => (Int(8), "signed"),
+        8 => (Int(16), "signed"),
+        9 => (Int(32), "signed"),
+        10 => (Int(64), "signed"),
+        11 => (Float, "float"),
+        _ => (Double, "float"),
+    }
+}
+
+fn atom(op: u8, raw: Bytes, mut pos: u64) -> Result[Cell, Fault] {
+    let cell = match op {
+        0 => Chars("null"),
+        1 => Flag(std.codec.take_bool(raw, mut pos) ?=> |_| bad()),
+        2 => {
+            let mut s = string.new()
+            string.push_char(mut s, std.codec.take_char(raw, mut pos) ?=> |_| bad())
+            Chars(take s)
+        },
+        3 => Unsigned(int.widen(std.codec.take_u8(raw, mut pos) ?=> |_| bad())),
+        4 => Unsigned(int.widen(std.codec.take_u16(raw, mut pos) ?=> |_| bad())),
+        5 => Unsigned(int.widen(std.codec.take_u32(raw, mut pos) ?=> |_| bad())),
+        6 => Unsigned(std.codec.take_u64(raw, mut pos) ?=> |_| bad()),
+        7 => Signed(int.widen(std.codec.take_i8(raw, mut pos) ?=> |_| bad())),
+        8 => Signed(int.widen(std.codec.take_i16(raw, mut pos) ?=> |_| bad())),
+        9 => Signed(int.widen(std.codec.take_i32(raw, mut pos) ?=> |_| bad())),
+        10 => Signed(std.codec.take_i64(raw, mut pos) ?=> |_| bad()),
+        11 => Real(float.widen(std.codec.take_f32(raw, mut pos) ?=> |_| bad())),
+        12 => Real(std.codec.take_f64(raw, mut pos) ?=> |_| bad()),
+        _ => Chars(std.codec.take_string(raw, mut pos) ?=> |_| bad()),
+    }
+    Ok(take cell)
+}
+
+fn jraw(mut out: std.json.Builder, text: String) -> Result[(), Fault] {
+    std.json.builder_raw(mut out, text) ?=> |_| bad()
+    Ok(())
+}
+
+fn jopen(mut out: std.json.Builder, name: String) {
+    std.json.builder_key(mut out, name)
+    std.json.begin_array(mut out)
+}
+
+type JsonFrame: key = JArray | JMap(bool) | JRecord | JParts
+
+fn json_atom(op: u8, raw: Bytes, mut pos: u64, mut out: std.json.Builder) -> Result[(), Fault] {
+    if op == 0 {
+        return jraw(mut out, "null")
+    }
+    match atom(op, raw, mut pos)? {
+        Flag(value) => jraw(
+            mut out,
+            if value {
+                "true"
+            } else {
+                "false"
+            },
+        )?,
+        Unsigned(value) => if op == 6 {
+            std.json.builder_string(mut out, "\(value)")
+        } else {
+            jraw(mut out, "\(value)")?
+        },
+        Signed(value) => if op == 10 {
+            std.json.builder_string(mut out, "\(value)")
+        } else {
+            jraw(mut out, "\(value)")?
+        },
+        Real(value) => if std.float.is_finite(value) {
+            let mut text = string.new()
+            std.float.push_json_f64(mut text, value)
+            jraw(mut out, text)?
+        } else if std.float.is_nan(value) {
+            std.json.builder_string(mut out, "NaN")
+        } else if (float.to_bits64(value) >> 63) != 0 {
+            std.json.builder_string(mut out, "-Infinity")
+        } else {
+            std.json.builder_string(mut out, "Infinity")
+        },
+        Chars(value) => std.json.builder_string(mut out, value),
+        _ => return Error(bad()),
+    }
+    Ok(())
+}
+
+fn entry_name(s: std.codec.Schema, def: u64, name_at: u64) -> Result[String, Fault] {
+    let body = std.codec.schema_definition(s, def)
+    let n = std.codec.schema_word(body, name_at)
+    match string.view_utf8(list.slice(body, name_at + 4, name_at + 4 + n)) {
+        Some(name) => Ok(clone(name)),
+        None => Error(bad()),
+    }
+}
+
+fn json_step(
+    s: std.codec.Schema,
+    raw: Bytes,
+    step: std.codec_walk.Step,
+    mut frames: List[JsonFrame],
+    mut depth: u64,
+    mut out: std.json.Builder,
+) -> Result[(), Fault] {
+    match step {
+        Close => {
+            let Some(open) = list.pop(mut frames) else {
+                return Error(bad())
+            }
+            depth -= 1
+            match open {
+                JArray => std.json.end_array(mut out),
+                JMap(false) => std.json.end_array(mut out),
+                JMap(true) => return Error(bad()),
+                JParts => {
+                    depth -= 1
+                    std.json.end_array(mut out)
+                    std.json.end_object(mut out)
+                },
+                JRecord => std.json.end_object(mut out),
+            }
+        },
+        Field(def, name_at) => {
+            std.json.builder_key(mut out, entry_name(s, def, name_at)?)
+            return Ok(())
+        },
+        _ => {
+            let n = list.len(frames)
+            if n != 0 {
+                if let JMap(has_key) = frames[n - 1] {
+                    if !has_key {
+                        if depth == JSON_DEPTH {
+                            return Error(Over("json depth"))
+                        }
+                        depth += 1
+                        std.json.begin_array(mut out)
+                    }
+                    frames[n - 1] = JMap(!has_key)
+                }
+            }
+            match step {
+                Scalar(op, from) => {
+                    let mut pos = from
+                    json_atom(op, raw, mut pos, mut out)?
+                },
+                Blob(lo, hi) => {
+                    let mut text = string.new()
+                    std.base64.encode(mut text, list.slice(raw, lo, hi))
+                    std.json.builder_string(mut out, text)
+                },
+                Absent => {
+                    std.json.begin_object(mut out)
+                    jopen(mut out, "None")
+                    std.json.end_array(mut out)
+                    std.json.end_object(mut out)
+                },
+                _ => {
+                    let opened = match step {
+                        Items(_) => JArray,
+                        Group(_) => JArray,
+                        Pairs(_) => JMap(false),
+                        Record(_, _) => JRecord,
+                        _ => JParts,
+                    }
+                    let opens = if opened == JParts {
+                        2u64
+                    } else {
+                        1u64
+                    }
+                    if depth + opens > JSON_DEPTH {
+                        return Error(Over("json depth"))
+                    }
+                    depth += opens
+                    match opened {
+                        JArray => std.json.begin_array(mut out),
+                        JMap(_) => std.json.begin_array(mut out),
+                        JRecord => std.json.begin_object(mut out),
+                        JParts => {
+                            std.json.begin_object(mut out)
+                            match step {
+                                Present => jopen(mut out, "Some"),
+                                Outcome(ok) => jopen(
+                                    mut out,
+                                    if ok {
+                                        "Ok"
+                                    } else {
+                                        "Error"
+                                    },
+                                ),
+                                Variant(
+                                    def,
+                                    name_at,
+                                    _,
+                                ) => jopen(mut out, entry_name(s, def, name_at)?),
+                                _ => return Error(bad()),
+                            }
+                        },
+                    }
+                    list.push(mut frames, opened)
+                    return Ok(())
+                },
+            }
+        },
+    }
+    if let Some(JMap(false)) = list.last(frames) {
+        depth -= 1
+        std.json.end_array(mut out)
+    }
+    Ok(())
+}
+
+/// The JSON text of one value of the type at `at` in `expr`, read from `raw`
+/// at `pos`, which advances past it.
+fn json_text(
+    s: std.codec.Schema,
+    expr: Bytes,
+    at: u64,
+    raw: Bytes,
+    mut pos: u64,
+) -> Result[String, Fault] {
+    let mut out = std.json.builder()
+    let mut frames: List[JsonFrame] = list.new()
+    let mut depth = 0u64
+    let walked = std.codec_walk.walk(
+        s,
+        expr,
+        at,
+        raw,
+        mut pos,
+        scoped fn(step: std.codec_walk.Step) -> Result[(), Fault] {
+            json_step(s, raw, step, mut frames, mut depth, mut out)
+        },
+    )
+    match walked {
+        Ok(()) => Ok(std.json.finish_builder(take out)),
+        Error(Malformed(_)) => Error(bad()),
+        Error(Stopped(take e)) => Error(take e),
+    }
+}
+
+fn json_leaf(
+    s: std.codec.Schema,
+    expr: Bytes,
+    at: u64,
+    shown: String,
+    raw: Option[Bytes],
+    mut w: Walk,
+    path: String,
+    optional: bool,
+    visit: Visit,
+) -> Result[(), Fault] {
+    let value = match raw {
+        None => Missing,
+        Some(body) => Chars(json_text(s, expr, at, body, mut w.pos)?),
+    }
+    visit(leaf_name(path), shown, "json", Text, optional, take value)
+}
+
+fn take_tag_of(raw: Option[Bytes], mut w: Walk, count: u32) -> Result[Option[u32], Fault] {
+    match raw {
+        None => Ok(None),
+        Some(body) => Ok(Some(std.codec.take_tag(body, mut w.pos, count) ?=> |_| bad())),
+    }
+}
+
+fn walk_expr(
+    s: std.codec.Schema,
+    expr: Bytes,
+    at: u64,
+    raw: Option[Bytes],
+    mut w: Walk,
+    path: String,
+    nominal: Option[String],
+    optional: bool,
+    visit: Visit,
+) -> Result[(), Fault] {
+    let op = expr[at]
+    let next = at + 1
+    if op <= 13 {
+        let (kind, encoding) = scalar_kind(op)
+        let value = match raw {
+            None => Missing,
+            Some(body) => atom(op, body, mut w.pos)?,
+        }
+        return visit(
+            leaf_name(path),
+            display(s, expr, at, nominal),
+            encoding,
+            kind,
+            optional,
+            take value,
+        )
+    }
+    if op == 14 && expr[next] == 3 {
+        let value = match raw {
+            None => Missing,
+            Some(body) => {
+                let width: u64 = int.widen(std.codec.take_u32(body, mut w.pos) ?=> |_| bad())
+                std.codec.need(body, w.pos, width) ?=> |_| bad()
+                let blob = Octets(clone(list.slice(body, w.pos, w.pos + width)))
+                w.pos += width
+                take blob
+            },
+        }
+        return visit(
+            leaf_name(path),
+            display(s, expr, at, nominal),
+            "bytes",
+            Blob,
+            optional,
+            take value,
+        )
+    }
+    if op == 14 || op == 15 {
+        return json_leaf(
+            s,
+            expr,
+            at,
+            display(s, expr, at, nominal),
+            raw,
+            mut w,
+            path,
+            optional,
+            visit,
+        )
+    }
+    if op == 16 {
+        let mut present = Missing
+        if let Some(body) = raw {
+            let tag = std.codec.take_tag(body, mut w.pos, 2) ?=> |_| bad()
+            if tag == 0 {
+                return Ok(())
+            }
+            present = Flag(true)
+        }
+        // A composite Option can be Some with every payload column null.
+        if expr[next] >= 16 {
+            visit(
+                child(path, "$present"),
+                display(s, expr, at, nominal),
+                "presence",
+                Bool,
+                true,
+                take present,
+            )?
+        }
+        let inner = if expr[next] == 16 {
+            child(path, "Some")
+        } else {
+            clone(path)
+        }
+        return walk_expr(s, expr, next, raw, mut w, inner, None, true, visit)
+    }
+    if op == 17 {
+        let tag = take_tag_of(raw, mut w, 2)?
+        let label = match tag {
+            None => Missing,
+            Some(0) => Chars("Ok"),
+            Some(_) => Chars("Error"),
+        }
+        visit(
+            child(path, "$tag"),
+            display(s, expr, at, nominal),
+            "tag",
+            Text,
+            optional,
+            take label,
+        )?
+        if tag != Some(1u32) {
+            walk_expr(s, expr, next, raw, mut w, child(path, "Ok.0"), None, true, visit)?
+        }
+        if tag != Some(0u32) {
+            walk_expr(
+                s,
+                expr,
+                std.codec.schema_next(expr, next),
+                raw,
+                mut w,
+                child(path, "Error.0"),
+                None,
+                true,
+                visit,
+            )?
+        }
+        return Ok(())
+    }
+    if op == 18 {
+        let n = std.codec.schema_word(expr, next)
+        let mut start = next + 4
+        for i in 0u64 .. n {
+            walk_expr(s, expr, start, raw, mut w, child(path, "\(i)"), None, optional, visit)?
+            start = std.codec.schema_next(expr, start)
+        }
+        return Ok(())
+    }
+    if op == 19 {
+        let id = std.codec.schema_word(expr, next)
+        let shown = display(s, expr, at, nominal)
+        if std.list.contains(w.active, id) {
+            return json_leaf(s, expr, at, shown, raw, mut w, path, optional, visit)
+        }
+        list.push(mut w.active, id)
+        walk_definition(s, id, shown, raw, mut w, path, optional, visit)?
+        let _ = list.pop(mut w.active)
+        return Ok(())
+    }
+    Error(bad())
+}
+
+fn walk_definition(
+    s: std.codec.Schema,
+    id: u64,
+    shown: String,
+    raw: Option[Bytes],
+    mut w: Walk,
+    path: String,
+    optional: bool,
+    visit: Visit,
+) -> Result[(), Fault] {
+    let def = std.codec.schema_definition(s, id)
+    if def[0] == 2 {
+        return walk_expr(s, def, 1, raw, mut w, path, Some(clone(shown)), optional, visit)
+    }
+    let n = std.codec.schema_word(def, 1)
+    let sum = def[0] == 1
+    let selected = if sum {
+        take_tag_of(raw, mut w, int.narrow(n))?
+    } else {
+        None
+    }
+    if sum && !option.is_some(raw) {
+        visit(child(path, "$tag"), clone(shown), "tag", Text, optional, Missing)?
+    }
+    let mut field = 5u64
+    for i in 0u64 .. n {
+        let live = def[field] == 0
+        let mut label = field + 1
+        let name = std.codec.take_string(def, mut label) ?=> |_| bad()
+        field = label
+        if !sum {
+            if live {
+                let p = child(path, name)
+                if !option.is_some(raw) {
+                    if let Some(d) = std.codec.schema_default(s, id, name) {
+                        let _ = map.insert(mut w.defaults, clone(p), clone(d))
+                    }
+                }
+                walk_expr(s, def, field, raw, mut w, p, None, optional, visit)?
+            }
+            field = std.codec.schema_next(def, field)
+            continue
+        }
+        let width = std.codec.schema_word(def, field)
+        field += 4
+        let picked = selected == Some(int.narrow(i))
+        if picked {
+            if !live {
+                return Error(bad())
+            }
+            visit(child(path, "$tag"), clone(shown), "tag", Text, optional, Chars(clone(name)))?
+        }
+        for j in 0u64 .. width {
+            if live && (selected == None || picked) {
+                walk_expr(
+                    s,
+                    def,
+                    field,
+                    raw,
+                    mut w,
+                    child(path, "\(name).\(j)"),
+                    None,
+                    true,
+                    visit,
+                )?
+            }
+            field = std.codec.schema_next(def, field)
+        }
+    }
+    Ok(())
+}
+
+fn walk_value(
+    s: std.codec.Schema,
+    root: String,
+    raw: Option[Bytes],
+    mut defaults: Map[String, Bytes],
+    visit: Visit,
+) -> Result[(), Fault] {
+    let mut w = Walk(pos: 0, active: list.new(), defaults: map.new())
+    walk_expr(s, std.codec.schema_root(s), 0, raw, mut w, root, None, false, visit)?
+    if let Some(body) = raw {
+        if w.pos != list.len(body) {
+            return Error(bad())
+        }
+    }
+    for (k, v) in w.defaults {
+        if !map.contains(defaults, k) {
+            let _ = map.insert(mut defaults, clone(k), clone(v))
+        }
+    }
+    Ok(())
+}
+
+// The kind both a and b widen into without loss, if any.
+fn join(a: Kind, b: Kind) -> Option[Kind] {
+    if a == b {
+        return Some(a)
+    }
+    match (a, b) {
+        (Int(x), Int(y)) => Some(Int(order.max(x, y))),
+        (Uint(x), Uint(y)) => Some(Uint(order.max(x, y))),
+        (Float, Double) => Some(Double),
+        (Double, Float) => Some(Double),
+        _ => None,
+    }
+}
+
+/// The layout of a value whose stored versions are `versions`, each a
+/// version number and its codec description, with column paths under
+/// `root` ("" names a record's fields directly). Versions merge by path: a
+/// path in every version keeps its kind joined by widening, a path missing
+/// from some version is nullable, and kinds no widening joins split into
+/// `path@version` columns.
+pub fn layout(versions: List[(u16, std.codec.Schema)], root: String) -> Result[Layout, Fault] {
+    if list.len(versions) == 0 {
+        return Error(Shape("a layout needs a codec description"))
+    }
+    let mut leaves: List[Leaf] = list.new()
+    let mut by_path: Map[String, u64] = map.new()
+    let mut appearances: Map[String, u64] = map.new()
+    let mut defaults: Map[String, Bytes] = map.new()
+    for (num, schema) in versions {
+        let mut seen: Map[String, bool] = map.new()
+        walk_value(
+            schema,
+            root,
+            None,
+            mut defaults,
+            scoped fn(
+                path: String,
+                shown: String,
+                encoding: String,
+                kind: Kind,
+                opt: bool,
+                _cell: Cell,
+            ) -> Result[(), Fault] {
+                let mut chosen: String = clone(path)
+                if let Some(idx) = map.get(by_path, chosen) {
+                    let i: u64 = clone(idx)
+                    match join(leaves[i].kind, kind) {
+                        Some(k) => {
+                            leaves[i].kind = k
+                            if opt {
+                                leaves[i].nullable = true
+                            }
+                        },
+                        None => {
+                            chosen = "\(path)@\(num)"
+                        },
+                    }
+                }
+                if !map.contains(by_path, chosen) {
+                    let _ = map.insert(mut by_path, clone(chosen), list.len(leaves))
+                    list.push(
+                        mut leaves,
+                        Leaf(
+                            path: clone(chosen),
+                            type_text: clone(shown),
+                            encoding: clone(encoding),
+                            kind,
+                            nullable: opt,
+                        ),
+                    )
+                }
+                if !map.contains(seen, chosen) {
+                    let _ = map.insert(mut seen, clone(chosen), true)
+                    let prev = match map.get(appearances, chosen) {
+                        Some(n) => clone(n),
+                        None => 0u64,
+                    }
+                    let _ = map.insert(mut appearances, take chosen, prev + 1)
+                }
+                Ok(())
+            },
+        )?
+    }
+    let count = list.len(versions)
+    for i in 0u64 .. list.len(leaves) {
+        let n = match map.get(appearances, leaves[i].path) {
+            Some(n) => clone(n),
+            None => 0u64,
+        }
+        if n < count {
+            leaves[i].nullable = true
+        }
+    }
+    Ok(Layout(
+        root: clone(root),
+        leaves: take leaves,
+        by_path: take by_path,
+        versions: clone(versions),
+        defaults: take defaults,
+    ))
+}
+
+/// The writer columns of a layout, in layout order.
+pub fn columns(l: Layout) -> List[Column] {
+    let mut out: List[Column] = list.with_capacity(list.len(l.leaves))
+    for leaf in l.leaves {
+        list.push(mut out, Column(name: clone(leaf.path), kind: leaf.kind, nullable: leaf.nullable))
+    }
+    take out
+}
+
+/// Shreds one codec-encoded value of version `version` into one cell per
+/// layout column; columns the value does not reach are Missing. Fails:
+/// Shape for an unknown version, Decode for bytes that are not a value of
+/// that version's description.
+pub fn shred(l: Layout, version: u16, raw: Bytes) -> Result[List[Cell], Fault] {
+    let mut found: Option[std.codec.Schema] = None
+    for (n, s) in l.versions {
+        if n == version {
+            found = Some(clone(s))
+        }
+    }
+    let Some(schema) = take found else {
+        return Error(Shape("no codec description for version \(version)"))
+    }
+    let width = list.len(l.leaves)
+    let mut cells: List[Cell] = list.with_capacity(width)
+    for _ in 0u64 .. width {
+        list.push(mut cells, Missing)
+    }
+    let mut ignored: Map[String, Bytes] = map.new()
+    walk_value(
+        schema,
+        l.root,
+        Some(clone(raw)),
+        mut ignored,
+        scoped fn(
+            path: String,
+            _shown: String,
+            _encoding: String,
+            kind: Kind,
+            _opt: bool,
+            cell: Cell,
+        ) -> Result[(), Fault] {
+            let mut slot: Option[u64] = None
+            if let Some(i) = map.get(l.by_path, path) {
+                let at: u64 = clone(i)
+                if join(l.leaves[at].kind, kind) == Some(l.leaves[at].kind) {
+                    slot = Some(at)
+                }
+            }
+            if slot == None {
+                if let Some(i) = map.get(l.by_path, "\(path)@\(version)") {
+                    slot = Some(clone(i))
+                }
+            }
+            let Some(at) = slot else {
+                return Error(bad())
+            }
+            cells[at] = clone(cell)
+            Ok(())
+        },
+    )?
+    Ok(take cells)
+}
+
+/// Pushes one row of cells, in layout order, to a writer over the layout's
+/// columns. A Real cell goes to a Float column as f32 (exact for values the
+/// layout produced from an f32).
+pub fn push_cells(mut w: Writer, cells: List[Cell]) {
+    for c in cells {
+        match c {
+            Missing => push_null(mut w),
+            Flag(x) => push_bool(mut w, x),
+            Signed(x) => push_i64(mut w, x),
+            Unsigned(x) => push_u64(mut w, x),
+            Real(x) => if next_kind(w) == Float {
+                push_f32(mut w, float.narrow(x))
+            } else {
+                push_f64(mut w, x)
+            },
+            Chars(x) => push_text(mut w, x),
+            Octets(x) => push_bytes(mut w, x),
+        }
+    }
+}

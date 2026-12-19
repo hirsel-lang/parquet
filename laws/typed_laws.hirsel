@@ -1,0 +1,509 @@
+// Typed table laws. A typed read must return exactly the values written (or,
+// under evolution, the values the law derives by hand from them), compared by
+// their std.codec bytes; a binding the rules refuse must fail with the
+// named fault before any value is produced.
+
+type Inner: codec {
+    label: String,
+    weight: f32,
+}
+
+type Figure: codec = Dot | Box(u16, u16) | Named(String, Option[i8])
+
+type Chain: codec {
+    value: u8,
+    label: Option[String],
+    next: List[Chain],
+}
+
+type Wide: codec {
+    id: u64,
+    small: u8,
+    neg: i32,
+    letter: char,
+    note: Option[String],
+    inner: Option[Inner],
+    deep: Option[Option[u32]],
+    figure: Figure,
+    outcome: Result[i64, String],
+    pair: (bool, Bytes),
+    tags: List[String],
+    counts: Map[String, u64],
+    nothing: (),
+    ratio: f64,
+    chain: Chain,
+}
+
+fn chain_of(depth: u64, base: u64) -> Chain {
+    let value: u8 = int.narrow(base % 256)
+    let label = if base % 2 == 0 {
+        None
+    } else {
+        Some("c\(base)")
+    }
+    if depth == 0 {
+        return Chain(value, label, next: list.new())
+    }
+    Chain(value, label, next: [chain_of(depth - 1, base + 1), chain_of(0, base + 2)])
+}
+
+fn wide(i: u64) -> Wide {
+    let mut tags: List[String] = list.new()
+    for k in 0u64 .. i % 4 {
+        list.push(
+            mut tags,
+            if k == 2 {
+                "q\"\\é\n"
+            } else {
+                "t\(k)"
+            },
+        )
+    }
+    let mut counts: Map[String, u64] = map.new()
+    for k in 0u64 .. i % 3 {
+        let _ = map.insert(
+            mut counts, "k\(k)",
+            if k == 1 {
+                0xffffffffffffffffu64
+            } else {
+                i + k
+            },
+        )
+    }
+    let neg: i64 = 0 - int.truncate(i * 31)
+    Wide(
+        id: if i == 3 {
+            0xffffffffffffffffu64
+        } else {
+            i * 7919
+        },
+        small: int.narrow(i % 256),
+        neg: if i == 4 {
+            -2147483648i32
+        } else {
+            int.narrow(neg)
+        },
+        letter: match i % 4 {
+            0 => 'a',
+            1 => 'é',
+            2 => '𝄞',
+            _ => '\u{0}',
+        },
+        note: if i % 3 == 0 {
+            None
+        } else if i % 5 == 1 {
+            Some("")
+        } else {
+            Some("note \(i)")
+        },
+        inner: match i % 4 {
+            0 => None,
+            1 => Some(Inner(label: "", weight: float.from_bits32(0u32))),
+            _ => Some(Inner(
+                label: "in\(i)",
+                weight: float.from_bits32(0x3fc00000u32 + int.narrow(i)),
+            )),
+        },
+        deep: match i % 3 {
+            0 => None,
+            1 => Some(None),
+            _ => Some(Some(int.narrow(i))),
+        },
+        figure: match i % 3 {
+            0 => Dot,
+            1 => Box(int.narrow(i % 65536), 7),
+            _ => Named(
+                "n\(i)",
+                if i % 2 == 0 {
+                    None
+                } else {
+                    Some(-5)
+                },
+            ),
+        },
+        outcome: if i == 2 {
+            Ok(-9223372036854775807i64 - 1)
+        } else if i % 2 == 0 {
+            Ok(neg)
+        } else {
+            Error("e\(i)")
+        },
+        pair: (
+            i % 2 == 0,
+            if i % 7 == 0 {
+                list.new()
+            } else {
+                [int.narrow(i % 256), 0u8, 255u8]
+            },
+        ),
+        tags: take tags,
+        counts: take counts,
+        nothing: (),
+        ratio: match i % 6 {
+            0 => float.from_bits64(0x7ff8000000000000u64),
+            1 => float.from_bits64(0x7ff0000000000000u64),
+            2 => float.from_bits64(0x8000000000000000u64),
+            _ => float.from_bits64(0x3ff0000000000000u64 + i),
+        },
+        chain: chain_of(i % 3, i),
+    )
+}
+
+fn same_values[T: codec](a: List[T], b: List[T]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    let c: std.codec.Codec[T] = std.codec.of()
+    for i in 0u64 .. list.len(a) {
+        let mut x: Bytes = list.new()
+        let mut y: Bytes = list.new()
+        if let Error(_) = std.codec.encode(c, mut x, a[i]) {
+            return false
+        }
+        if let Error(_) = std.codec.encode(c, mut y, b[i]) {
+            return false
+        }
+        if x != y {
+            return false
+        }
+    }
+    true
+}
+
+fn typed_file[T: codec](take values: List[T], compression: Compression, group_rows: u64) -> Bytes {
+    let mut t: Table[T] = result.unwrap(table(compression, group_rows))
+    for take v in take values {
+        if let Error(_) = append(mut t, v) {
+            fail("append")
+        }
+    }
+    table_finish(take t)
+}
+
+fn read_typed[T: codec](data: Bytes, mode: Evolution) -> Result[List[T], Fault] {
+    let f = whole(data)?
+    let r: Reader[T] = reader(f, mode)?
+    let p = plan(f, typed_query(r, None, None))?
+    let mut out: List[T] = list.new()
+    for n in 0u64 .. list.len(p.groups) {
+        let rows = read_rows(
+            r,
+            f,
+            p,
+            n,
+            scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+                slice_of(data, offset, length)
+            },
+            limits(),
+        )?
+        for take v in take rows {
+            list.push(mut out, take v)
+        }
+    }
+    Ok(take out)
+}
+
+fn wides(n: u64) -> List[Wide] {
+    let mut out: List[Wide] = list.new()
+    for i in 0u64 .. n {
+        list.push(mut out, wide(i))
+    }
+    take out
+}
+
+@test
+pub fn typed_values_read_back_as_written() -> Result[(), String] {
+    for (
+        rows,
+        compression,
+        group,
+    ) in [(300u64, Zstd(3), 64u64), (37u64, Uncompressed, 1000u64), (0u64, Uncompressed, 8u64)] {
+        let data = typed_file(wides(rows), compression, group)
+        let back: List[Wide] = read_typed(data, Exact) ?=> |_| "read \(rows)"
+        if !same_values(back, wides(rows)) {
+            return Error("values differ for \(rows) rows")
+        }
+    }
+    Ok(())
+}
+
+// A smaller declared type reads only its own columns: a typed projection.
+type Slim: codec {
+    id: u64,
+    note: Option[String],
+}
+
+@test
+pub fn a_smaller_declared_type_reads_only_its_columns() -> Result[(), String] {
+    let data = typed_file(wides(600), Zstd(3), 100)
+    let f = whole(data) ?=> |_| "open"
+    let r: Reader[Slim] = reader(f, Exact) ?=> |_| "bind"
+    // Rows 250..400 by id; ids are i * 7919 except row 3, whose u64 max keeps
+    // group 0's bounds over the range though no row of it matches.
+    let filter = And([Ge("id", Unsigned(250 * 7919)), Lt("id", Unsigned(400 * 7919))])
+    let p = plan(f, typed_query(r, None, Some(filter))) ?=> |_| "plan"
+    if p.groups != [0u64, 2u64, 3u64] {
+        return Error("kept groups")
+    }
+    let mut got: List[Slim] = list.new()
+    let mut fetched = 0u64
+    for n in 0u64 .. list.len(p.groups) {
+        let rows = read_rows(
+            r,
+            f,
+            p,
+            n,
+            scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+                fetched += length
+                slice_of(data, offset, length)
+            },
+            limits(),
+        )
+            ?=> |_| "read"
+        for take v in take rows {
+            list.push(mut got, take v)
+        }
+    }
+    let mut want: List[Slim] = list.new()
+    for i in 250u64 .. 400 {
+        let w = wide(i)
+        list.push(mut want, Slim(id: w.id, note: clone(w.note)))
+    }
+    if !same_values(got, want) {
+        return Error("projected values")
+    }
+    let id_at = field_index(f, "id") ?=> |_| "id column"
+    let note_at = field_index(f, "note") ?=> |_| "note column"
+    let mut expected = 0u64
+    for g in [0u64, 2u64, 3u64] {
+        expected += f.groups[g].chunks[id_at].length + f.groups[g].chunks[note_at].length
+    }
+    if fetched != expected {
+        return Error("fetched \(fetched) bytes, the two columns of three groups hold \(expected)")
+    }
+    // An untyped plan that lacks a bound column cannot make Slim values.
+    let partial = plan(f, Query(columns: Some(["id"]), groups: Some([0u64]), filter: None))
+        ?=> |_| "partial plan"
+    let b = read_group(
+        f,
+        partial,
+        0,
+        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+            slice_of(data, offset, length)
+        },
+        limits(),
+    )
+        ?=> |_| "partial read"
+    match decode_batch(r, b) {
+        Error(Partial(name)) if name == "note" => Ok(()),
+        _ => Error("a batch without note decoded as Slim"),
+    }
+}
+
+type Before: codec {
+    id: u32,
+    score: f32,
+    name: String,
+    maybe: Option[u16],
+    big: i64,
+}
+
+fn befores(n: u64, top: u64) -> List[Before] {
+    let mut out: List[Before] = list.new()
+    for i in 0u64 .. n {
+        list.push(
+            mut out,
+            Before(
+                id: int.narrow(
+                    if i == n - 1 {
+                        top
+                    } else {
+                        i * 3
+                    },
+                ),
+                score: float.from_bits32(0x40000000u32 + int.narrow(i)),
+                name: "name \(i)",
+                maybe: if i % 2 == 0 {
+                    None
+                } else {
+                    Some(int.narrow(i))
+                },
+                big: 0 - int.truncate(i * 1000000007),
+            ),
+        )
+    }
+    take out
+}
+
+type After: codec {
+    id: u64,
+    score: f64,
+    name: Bytes,
+    maybe: Option[u32],
+    big: i64,
+    added: Option[String],
+    flag: bool = true,
+    level: u8 = 7,
+}
+
+type NarrowId: codec {
+    id: u16,
+}
+
+type RequiredMaybe: codec {
+    maybe: u16,
+}
+
+type OptionalId: codec {
+    id: Option[u32],
+}
+
+type NeedsGone: codec {
+    id: u32,
+    gone: u8,
+}
+
+type NameAsNumber: codec {
+    name: u32,
+}
+
+fn refusal[T](
+    bound: Result[Reader[T], Fault],
+    want: scoped fn(Fault) -> bool,
+) -> Result[(), String] {
+    match bound {
+        Ok(_) => Error("bound"),
+        Error(e) => if want(e) {
+            Ok(())
+        } else {
+            Error("refused with the wrong fault")
+        },
+    }
+}
+
+@test
+pub fn evolution_widens_and_refuses_by_rule() -> Result[(), String] {
+    let old = befores(50, 147)
+    let data = typed_file(clone(old), Zstd(1), 16)
+    // Widen: every value widens exactly; the new fields take None or their defaults.
+    let after: List[After] = read_typed(data, Widen) ?=> |_| "widen"
+    let mut want: List[After] = list.new()
+    for b in old {
+        list.push(
+            mut want,
+            After(
+                id: int.widen(b.id),
+                score: float.widen(b.score),
+                name: clone(string.as_bytes(b.name)),
+                maybe: match b.maybe {
+                    Some(x) => Some(int.widen(x)),
+                    None => None,
+                },
+                big: b.big,
+                added: None,
+                flag: true,
+                level: 7,
+            ),
+        )
+    }
+    if !same_values(after, want) {
+        return Error("widened values")
+    }
+    let f = whole(data) ?=> |_| "open"
+    let bound_after: Result[Reader[After], Fault] = reader(f, Exact)
+    refusal(
+        bound_after,
+        scoped fn(e: Fault) -> bool {
+            match e {
+                Incompatible(_) => true,
+                _ => false,
+            }
+        },
+    )
+        ?=> |m| "exact after: \(m)"
+    let bound_narrowid: Result[Reader[NarrowId], Fault] = reader(f, Widen)
+    refusal(
+        bound_narrowid,
+        scoped fn(e: Fault) -> bool {
+            match e {
+                Narrowing(_) => true,
+                _ => false,
+            }
+        },
+    )
+        ?=> |m| "narrow id: \(m)"
+    let bound_needsgone: Result[Reader[NeedsGone], Fault] = reader(f, Checked)
+    refusal(
+        bound_needsgone,
+        scoped fn(e: Fault) -> bool {
+            match e {
+                MissingColumn(n) => n == "gone",
+                _ => false,
+            }
+        },
+    )
+        ?=> |m| "missing: \(m)"
+    let bound_nameasnumber: Result[Reader[NameAsNumber], Fault] = reader(f, Checked)
+    refusal(
+        bound_nameasnumber,
+        scoped fn(e: Fault) -> bool {
+            match e {
+                Incompatible(_) => true,
+                _ => false,
+            }
+        },
+    )
+        ?=> |m| "incompatible: \(m)"
+    let bound_requiredmaybe: Result[Reader[RequiredMaybe], Fault] = reader(f, Widen)
+    refusal(
+        bound_requiredmaybe,
+        scoped fn(e: Fault) -> bool {
+            match e {
+                Nullability(_) => true,
+                _ => false,
+            }
+        },
+    )
+        ?=> |m| "nullable into required: \(m)"
+    let bound_optionalid: Result[Reader[OptionalId], Fault] = reader(f, Exact)
+    refusal(
+        bound_optionalid,
+        scoped fn(e: Fault) -> bool {
+            match e {
+                Nullability(_) => true,
+                _ => false,
+            }
+        },
+    )
+        ?=> |m| "required into optional under exact: \(m)"
+    let optional: List[OptionalId] = read_typed(data, Widen) ?=> |_| "optional id"
+    let mut want_optional: List[OptionalId] = list.new()
+    for b in old {
+        list.push(mut want_optional, OptionalId(id: Some(b.id)))
+    }
+    if !same_values(optional, want_optional) {
+        return Error("required into optional")
+    }
+    // Checked narrowing: every id here fits u16, so the read succeeds...
+    let narrow: List[NarrowId] = read_typed(data, Checked) ?=> |_| "checked narrow"
+    let mut want_narrow: List[NarrowId] = list.new()
+    for b in old {
+        list.push(mut want_narrow, NarrowId(id: int.narrow(b.id)))
+    }
+    if !same_values(narrow, want_narrow) {
+        return Error("checked narrowing")
+    }
+    // ...and one id past u16 fails the read.
+    let wide_data = typed_file(befores(50, 65536), Uncompressed, 16)
+    let past: Result[List[NarrowId], Fault] = read_typed(wide_data, Checked)
+    match past {
+        Error(OutOfRange(n)) if n == "id" => (),
+        _ => return Error("an id past u16 read as u16"),
+    }
+    // A nullable column read as required fails on the first null.
+    let nulls: Result[List[RequiredMaybe], Fault] = read_typed(data, Checked)
+    match nulls {
+        Error(UnexpectedNull(n)) if n == "maybe" => Ok(()),
+        _ => Error("a null read as a required u16"),
+    }
+}

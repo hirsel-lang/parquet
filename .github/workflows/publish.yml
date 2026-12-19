@@ -1,0 +1,54 @@
+name: Publish to Hirsel registry
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require main
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "Publishing requires refs/heads/main." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@bc18c7becac5a04de9eb28b0ba5f44f36de7d43b
+      - name: Configure the preview registry
+        run: |
+          XDG_CONFIG_HOME="$RUNNER_TEMP/xdg-config"
+          mkdir -p "$XDG_CONFIG_HOME/hirsel"
+          cat > "$XDG_CONFIG_HOME/hirsel/config.hcfg" <<'HCFG'
+          user_v1.Config(
+              contexts: [],
+              routes: [
+                  Route(
+                      prefix: HostPrefix("hirsel.ai"),
+                      url: "https://pkg.hirsel.ai",
+                      release_key: "pkg.hirsel.ai/log+ee71224e+AQK3oOLh5Of7WBgCTTtOqAmo3l9ze3UvDU93B+IMUNLm",
+                      status_key: "pkg.hirsel.ai/status+a062169c+AQXYpltyNmd9BNMXU0j8/ZBVYdDsh9mL5FRNcfV+3L0d",
+                      legal_key: "rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA=",
+                      quorum: Preview,
+                  ),
+              ],
+          )
+          HCFG
+          printf 'XDG_CONFIG_HOME=%s\n' "$XDG_CONFIG_HOME" >> "$GITHUB_ENV"
+      - name: Verify the package
+        run: |
+          hirsel fmt --check .
+          hirsel check . --locked
+          hirsel test . --locked --rerun --test-timeout 300 -j 2
+          hirsel pack . --locked -o "$RUNNER_TEMP/parquet.hirselpkg"
+      - name: Publish the release
+        run: |
+          hirsel registry publish \
+            --oidc-subject subject.json \
+            --oidc-token-command ./oidc-token.sh \
+            --source-commit "$GITHUB_SHA"
