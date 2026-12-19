@@ -1,6 +1,6 @@
 # Hirsel parquet
 
-`hirsel.ai/parquet@1.0.0` reads and writes Apache Parquet files in pure Hirsel.
+`hirsel.ai/parquet@1.1.0` reads and writes Apache Parquet files in pure Hirsel.
 One `codec` declaration both writes a table and reads it back. Files from
 other writers are read through the same typed reader or as untyped cells. The
 package depends on toolchain `std@1` and `hirsel.ai/bitpack@1`. The
