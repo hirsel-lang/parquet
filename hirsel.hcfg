@@ -1,7 +1,7 @@
 pkg_v1.Package(
     name: "hirsel.ai/parquet",
     version: "1.1.0",
-    min_hirsel: "0.5.0",
+    min_hirsel: "0.5.1",
     description: Some("Typed Apache Parquet reading and writing derived from codec declarations."),
     topics: Some(["parquet", "columnar", "storage", "analytics", "codec"]),
     charge: ChargeV1,
