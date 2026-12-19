@@ -52,7 +52,7 @@ type Group {
     chunks: List[Chunk],
 }
 
-type ColData =
+type ColData: shareable + cross =
     ColBool(Bytes, Bytes, u64, u64)
     | ColFixed32(List[u32], Bytes, u64, u64)
     | ColFixed64(List[u64], Bytes, u64, u64)

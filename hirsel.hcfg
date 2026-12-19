@@ -17,6 +17,7 @@ pkg_v1.Package(
         ("layout.hirsel", "parquet"),
         ("assemble.hirsel", "parquet"),
         ("typed.hirsel", "parquet"),
+        ("parallel.hirsel", "parquet"),
     ],
     dependencies: [
         (
@@ -42,9 +43,10 @@ pkg_v1.Package(
             ("laws/reader_laws.hirsel", "parquet"),
             ("laws/typed_laws.hirsel", "parquet"),
             ("laws/format_laws.hirsel", "parquet"),
+            ("laws/parallel_laws.hirsel", "parquet"),
         ],
         root_limit: Some(268435456),
-        grants: [],
+        grants: [Tasks],
         runs: [],
     )),
 )

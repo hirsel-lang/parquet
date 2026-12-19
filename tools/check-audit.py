@@ -12,19 +12,41 @@ if set(packages) - {"hirsel.ai/parquet@1", "hirsel.ai/bitpack@1"}:
 if packages.get("hirsel.ai/bitpack@1", {"verdict": "pure"})["verdict"] != "pure":
     raise SystemExit("bitpack reached authority")
 package = packages["hirsel.ai/parquet@1"]
-# The only authority parquet can exercise is what a caller hands it: the
-# byte-range fetch closure and the codec functions of T.
-for export, carried in package.get("carried", {}).items():
-    if (set(carried["takes"]) | set(carried["returns"])) - {"function"}:
-        raise SystemExit(f"{export} carries more than function values: {carried}")
-if package["verdict"] not in ("pure", "conditional", []) or package.get("witness"):
-    raise SystemExit(f"package reached authority: {package['verdict']} {package.get('witness')}")
 
+# Single-threaded exports hold no authority of their own (only caller-supplied
+# function values). Opt-in `*_parallel` exports may carry and reach `Tasks` only.
+verdict = package["verdict"]
+if verdict not in ("pure", "conditional", [], ["Tasks"]):
+    raise SystemExit(f"package reached unexpected authority: {verdict} {package.get('witness')}")
+if set(package.get("witness", {})) - {"Tasks"}:
+    raise SystemExit(f"package witness includes non-Tasks authority: {package.get('witness')}")
+
+for export, carried in package.get("carried", {}).items():
+    allowed = {"function", "Tasks"} if export.endswith("_parallel") else {"function"}
+    extra = (set(carried["takes"]) | set(carried["returns"])) - allowed
+    if extra:
+        raise SystemExit(f"{export} carries unexpected authority {sorted(extra)}: {carried}")
+
+zero_auth = 0
+parallel_auth = 0
 for export, reach in package["reached"].items():
-    if reach["kinds"]:
-        raise SystemExit(f"{export} reached authority: {reach['kinds']}")
+    if export.endswith("_parallel"):
+        if set(reach["kinds"]) - {"Tasks"}:
+            raise SystemExit(f"{export} reached non-Tasks authority: {reach['kinds']}")
+        if reach["kinds"]:
+            parallel_auth += 1
+        else:
+            zero_auth += 1
+    else:
+        if reach["kinds"]:
+            raise SystemExit(f"single-threaded {export} reached authority: {reach['kinds']}")
+        zero_auth += 1
     if reach["unresolved"] is not None or reach["contained"] or reach["provided"]:
         raise SystemExit(f"unexpected authority shape in {export}: {reach}")
-if not package["reached"]:
-    raise SystemExit("the example reached no export")
-print(f"{len(package['reached'])} exports reach no authority of their own")
+
+if zero_auth == 0:
+    raise SystemExit("the example reached no zero-authority export")
+print(
+    f"{zero_auth} exports reach no authority of their own; "
+    f"{parallel_auth} opt-in parallel exports reach Tasks only"
+)

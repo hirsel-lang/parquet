@@ -89,42 +89,55 @@ fn comparable(kind: Kind, value: Cell) -> bool {
     }
 }
 
+fn check_pred_col(f: File, name: String, mut used: List[u64]) -> Result[u64, Fault] {
+    let i = column_of(f, name)?
+    let _ = readable(f, i)?
+    if !std.list.contains(used, i) {
+        list.push(mut used, i)
+    }
+    Ok(i)
+}
+
+fn check_pred_cmp(f: File, name: String, value: Cell, mut used: List[u64]) -> Result[(), Fault] {
+    let i = check_pred_col(f, name, mut used)?
+    let kind = readable(f, i)?
+    if !comparable(kind, value) {
+        return Error(Predicate("\(name): value does not compare with the column"))
+    }
+    Ok(())
+}
+
 fn check_pred(f: File, p: Pred, mut used: List[u64], depth: u64) -> Result[(), Fault] {
     if depth > 64 {
         return Error(Predicate(string.from("nesting")))
     }
-    let (name, value) = match p {
-        Eq(n, v) => (n, Some(v)),
-        Lt(n, v) => (n, Some(v)),
-        Le(n, v) => (n, Some(v)),
-        Gt(n, v) => (n, Some(v)),
-        Ge(n, v) => (n, Some(v)),
-        IsNull(n) => (n, None),
-        NotNull(n) => (n, None),
+    match p {
+        Eq(n, v) => check_pred_cmp(f, n, v, mut used),
+        Lt(n, v) => check_pred_cmp(f, n, v, mut used),
+        Le(n, v) => check_pred_cmp(f, n, v, mut used),
+        Gt(n, v) => check_pred_cmp(f, n, v, mut used),
+        Ge(n, v) => check_pred_cmp(f, n, v, mut used),
+        IsNull(n) => {
+            let _ = check_pred_col(f, n, mut used)?
+            Ok(())
+        },
+        NotNull(n) => {
+            let _ = check_pred_col(f, n, mut used)?
+            Ok(())
+        },
         And(ps) => {
             for q in ps {
                 check_pred(f, q, mut used, depth + 1)?
             }
-            return Ok(())
+            Ok(())
         },
         Or(ps) => {
             for q in ps {
                 check_pred(f, q, mut used, depth + 1)?
             }
-            return Ok(())
+            Ok(())
         },
     }
-    let i = column_of(f, name)?
-    let kind = readable(f, i)?
-    if let Some(v) = value {
-        if !comparable(kind, v) {
-            return Error(Predicate("\(name): value does not compare with the column"))
-        }
-    }
-    if !std.list.contains(used, i) {
-        list.push(mut used, i)
-    }
-    Ok(())
 }
 
 fn order_bytes(a: Bytes, b: Bytes) -> i8 {
@@ -248,13 +261,13 @@ fn may_match(f: File, group: u64, p: Pred) -> bool {
             }
             return false
         },
-        Eq(n, v) => (n, 0u8, Some(v)),
-        Lt(n, v) => (n, 1u8, Some(v)),
-        Le(n, v) => (n, 2u8, Some(v)),
-        Gt(n, v) => (n, 3u8, Some(v)),
-        Ge(n, v) => (n, 4u8, Some(v)),
-        IsNull(n) => (n, 5u8, None),
-        NotNull(n) => (n, 6u8, None),
+        Eq(n, v) => (clone(n), 0u8, Some(clone(v))),
+        Lt(n, v) => (clone(n), 1u8, Some(clone(v))),
+        Le(n, v) => (clone(n), 2u8, Some(clone(v))),
+        Gt(n, v) => (clone(n), 3u8, Some(clone(v))),
+        Ge(n, v) => (clone(n), 4u8, Some(clone(v))),
+        IsNull(n) => (clone(n), 5u8, None),
+        NotNull(n) => (clone(n), 6u8, None),
     }
     let Some(i) = field_index(f, name) else {
         return true
@@ -311,13 +324,13 @@ fn must_match(f: File, group: u64, p: Pred) -> bool {
             }
             return false
         },
-        Eq(n, v) => (n, 0u8, Some(v)),
-        Lt(n, v) => (n, 1u8, Some(v)),
-        Le(n, v) => (n, 2u8, Some(v)),
-        Gt(n, v) => (n, 3u8, Some(v)),
-        Ge(n, v) => (n, 4u8, Some(v)),
-        IsNull(n) => (n, 5u8, None),
-        NotNull(n) => (n, 6u8, None),
+        Eq(n, v) => (clone(n), 0u8, Some(clone(v))),
+        Lt(n, v) => (clone(n), 1u8, Some(clone(v))),
+        Le(n, v) => (clone(n), 2u8, Some(clone(v))),
+        Gt(n, v) => (clone(n), 3u8, Some(clone(v))),
+        Ge(n, v) => (clone(n), 4u8, Some(clone(v))),
+        IsNull(n) => (clone(n), 5u8, None),
+        NotNull(n) => (clone(n), 6u8, None),
     }
     let Some(i) = field_index(f, name) else {
         return false

@@ -3,8 +3,10 @@
 `hirsel.ai/parquet@1.0.0` reads and writes Apache Parquet files in pure Hirsel.
 One `codec` declaration both writes a table and reads it back. Files from
 other writers are read through the same typed reader or as untyped cells. The
-package depends on toolchain `std@1` and `hirsel.ai/bitpack@1`. It holds no
-authority: the caller supplies bytes to read and receives bytes to store.
+package depends on toolchain `std@1` and `hirsel.ai/bitpack@1`. The
+single-threaded API holds no authority: the caller supplies bytes to read and
+receives bytes to store. Opt-in multi-core row-group parallelism accepts an
+explicit `Tasks` capability (`*_parallel` functions).
 
 ```hirsel
 type Order: codec {
@@ -143,6 +145,40 @@ or allocated. An input that breaks one fails with `Over("<limit>")`.
 Truncated or malformed input fails with `Truncated`, `NotParquet` or
 `Corrupt`.
 
+## Parallel row groups
+
+The `*_parallel` functions accept an explicit `tasks: Tasks` capability and a
+`workers: u64` concurrency cap, fanning row-group work across multi-core helper
+units over bounded in-flight windows while keeping single-threaded exports
+zero-authority:
+
+- **Writing**:
+  - `write_groups_parallel[T, C](tasks, workers, groups, compression, group_rows, notes, take ctx, fill, emit)`
+    generates, shreds, encodes and compresses independent row groups in parallel
+    and emits complete Parquet bytes in deterministic group order (bit-for-bit
+    identical to single-threaded writes).
+  - `ParallelTable[T]` (`table_parallel`, `append_parallel`, `table_rows_parallel`,
+    `table_note_parallel`, `table_release_parallel`, `table_finish_parallel`) and
+    `ParallelWriter` (`writer_parallel`, `push_*_parallel`, `flush_group_parallel`,
+    `release_parallel`, `finish_parallel`) overlap streaming row ingestion with
+    parallel row-group encoding and compression.
+- **Reading**:
+  - `fold_rows_parallel[T, C, A](tasks, workers, r, f, p, fetch, l, take ctx, init, step)`
+    decompresses, decodes, filters, reassembles and folds surviving planned row
+    groups in parallel without materializing a `List[T]` in memory. `fetch`
+    accepts `FetchWaits` (so both in-memory `Fetch` closures and disk-backed
+    `std.file.read_at` readers stream directly without buffering the whole file).
+  - `read_rows_parallel` / `read_all_rows_parallel` decode planned row groups in
+    parallel and deliver typed rows in deterministic plan order.
+  - `read_groups_parallel` decodes planned row groups into untyped `Batch`es in
+    parallel in deterministic plan order.
+
+Passing `workers <= 1`, or having `<= 1` surviving row group, falls back
+directly to single-threaded execution without spawning worker units. Build
+parallel callers with `--set build.workers=N` (and an appropriate
+`build.root_limit` for concurrent row-group working sets) to enable multi-core
+unit execution.
+
 ## Runtime-described schemas
 
 A program that only has codec descriptions at run time, such as a store
@@ -193,4 +229,5 @@ The interop job checks both directions:
   fetches.
 
 `tools/check-packed` runs the consumer against the packed archive. It also
-checks that no reachable export holds authority.
+checks that every single-threaded export holds no authority and only the opt-in
+`*_parallel` exports reach `Tasks`.

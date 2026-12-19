@@ -775,7 +775,7 @@ fn less(kind: Kind, a: Value, b: Value) -> bool {
     }
     if let Binary(x) = a {
         if let Binary(y) = b {
-            return x < y
+            return list.compare_bytes(x, y) == Less
         }
     }
     false
