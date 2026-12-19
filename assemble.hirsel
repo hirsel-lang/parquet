@@ -749,3 +749,1009 @@ fn json_into(
     }
     Ok(())
 }
+
+// Precompiled flat assembly plan for records/newtypes/tuples of scalars,
+// Bytes, and Option[scalar/Bytes]. Eliminates per-row schema parsing, map
+// lookups, and Cell boxing on typed reads.
+type FastAssembleOp {
+    op: u8,
+    opt: bool,
+    leaf: u64,
+    exact: bool,
+    default_bytes: Bytes,
+    path: String,
+}
+
+fn has_bound_under_map(under: Map[String, bool], path: String) -> bool {
+    if string.is_empty(path) {
+        return map.len(under) != 0
+    }
+    map.contains(under, path)
+}
+
+fn kind_matches_op(op: u8, kind: Kind) -> bool {
+    match op {
+        1 => kind == Bool,
+        3 => kind == Uint(8),
+        4 => kind == Uint(16),
+        5 => kind == Uint(32),
+        6 => kind == Uint(64),
+        7 => kind == Int(8),
+        8 => kind == Int(16),
+        9 => kind == Int(32),
+        10 => kind == Int(64) || kind == Micros,
+        11 => kind == Float,
+        12 => kind == Double,
+        13 => kind == Text,
+        14 => kind == Blob || kind == Text,
+        _ => false,
+    }
+}
+
+fn compile_fast_assemble_leaf(
+    l: Layout,
+    op: u8,
+    opt: bool,
+    path: String,
+    names: List[Option[String]],
+    f: File,
+    mut ops: List[FastAssembleOp],
+) -> bool {
+    let name = leaf_name(path)
+    let Some(leaf_idx) = map.get(l.by_path, name) else {
+        return false
+    }
+    let idx = clone(leaf_idx)
+    match names[idx] {
+        None => {
+            if !opt {
+                return false
+            }
+            let mut zero: Bytes = list.with_capacity(4)
+            list.put_word_le(mut zero, 0u32)
+            list.push(
+                mut ops,
+                FastAssembleOp(
+                    op: 255u8,
+                    opt: false,
+                    leaf: 0u64,
+                    exact: true,
+                    default_bytes: take zero,
+                    path: clone(path),
+                ),
+            )
+            true
+        },
+        Some(col_name) => {
+            let Some(fi) = field_index(f, col_name) else {
+                return false
+            }
+            let Some(kind) = f.fields[fi].kind else {
+                return false
+            }
+            let exact = kind_matches_op(op, kind)
+            list.push(
+                mut ops,
+                FastAssembleOp(
+                    op: op,
+                    opt: opt,
+                    leaf: idx,
+                    exact: exact,
+                    default_bytes: list.new(),
+                    path: clone(path),
+                ),
+            )
+            true
+        },
+    }
+}
+
+fn compile_fast_assemble_expr(
+    l: Layout,
+    s: std.codec.Schema,
+    expr: Bytes,
+    at: u64,
+    path: String,
+    names: List[Option[String]],
+    under: Map[String, bool],
+    f: File,
+    mut active: List[u64],
+    mut ops: List[FastAssembleOp],
+) -> bool {
+    let op = expr[at]
+    let next = at + 1
+    if op <= 13 {
+        return compile_fast_assemble_leaf(l, op, false, path, names, f, mut ops)
+    }
+    if op == 14 && expr[next] == 3 {
+        return compile_fast_assemble_leaf(l, 14u8, false, path, names, f, mut ops)
+    }
+    if op == 16 {
+        let inner = expr[next]
+        if inner <= 13 {
+            return compile_fast_assemble_leaf(l, inner, true, path, names, f, mut ops)
+        }
+        if inner == 14 && expr[next + 1] == 3 {
+            return compile_fast_assemble_leaf(l, 14u8, true, path, names, f, mut ops)
+        }
+        return false
+    }
+    if op == 18 {
+        let n = std.codec.schema_word(expr, next)
+        let mut start = next + 4
+        for i in 0u64 .. n {
+            if !compile_fast_assemble_expr(
+                l,
+                s,
+                expr,
+                start,
+                child(path, "\(i)"),
+                names,
+                under,
+                f,
+                mut active,
+                mut ops,
+            ) {
+                return false
+            }
+            start = std.codec.schema_next(expr, start)
+        }
+        return true
+    }
+    if op == 19 {
+        let id = std.codec.schema_word(expr, next)
+        if std.list.contains(active, id) {
+            return false
+        }
+        let def = std.codec.schema_definition(s, id)
+        if def[0] == 2 {
+            list.push(mut active, id)
+            let ok = compile_fast_assemble_expr(
+                l,
+                s,
+                def,
+                1,
+                path,
+                names,
+                under,
+                f,
+                mut active,
+                mut ops,
+            )
+            let _ = list.pop(mut active)
+            return ok
+        }
+        if def[0] != 0 {
+            return false
+        }
+        list.push(mut active, id)
+        let n = std.codec.schema_word(def, 1)
+        let mut field = 5u64
+        for _ in 0u64 .. n {
+            let live = def[field] == 0
+            let mut label = field + 1
+            let Ok(name) = std.codec.take_string(def, mut label) else {
+                let _ = list.pop(mut active)
+                return false
+            }
+            field = label
+            if live {
+                let p = child(path, name)
+                match map.get(l.defaults, p) {
+                    Some(d) if !has_bound_under_map(under, p) => {
+                        list.push(
+                            mut ops,
+                            FastAssembleOp(
+                                op: 255u8,
+                                opt: false,
+                                leaf: 0u64,
+                                exact: true,
+                                default_bytes: clone(d),
+                                path: take p,
+                            ),
+                        )
+                    },
+                    _ => {
+                        if !compile_fast_assemble_expr(
+                            l,
+                            s,
+                            def,
+                            field,
+                            p,
+                            names,
+                            under,
+                            f,
+                            mut active,
+                            mut ops,
+                        ) {
+                            let _ = list.pop(mut active)
+                            return false
+                        }
+                    },
+                }
+            }
+            field = std.codec.schema_next(def, field)
+        }
+        let _ = list.pop(mut active)
+        return true
+    }
+    false
+}
+
+fn compile_fast_assemble(
+    s: std.codec.Schema,
+    l: Layout,
+    names: List[Option[String]],
+    under: Map[String, bool],
+    f: File,
+) -> Option[List[FastAssembleOp]] {
+    let root = std.codec.schema_root(s)
+    let mut active: List[u64] = list.new()
+    let mut ops: List[FastAssembleOp] = list.with_capacity(list.len(l.leaves))
+    if compile_fast_assemble_expr(l, s, root, 0, "", names, under, f, mut active, mut ops) {
+        Some(take ops)
+    } else {
+        None
+    }
+}
+
+fn colbuf_cell(col: ColBuf, r: u64) -> Cell {
+    match col {
+        BufRaw32(raw, valid, kind) => {
+            if list.len(valid) != 0 && valid[r] == 0 {
+                return Missing
+            }
+            let w: u32 = list.word_le(raw, r * 4)
+            match kind {
+                Int(_) => Signed(signed32(w)),
+                Uint(_) => Unsigned(int.widen(w)),
+                Float => Real(float.widen(float.from_bits32(w))),
+                _ => Missing,
+            }
+        },
+        BufRaw64(raw, valid, kind) => {
+            if list.len(valid) != 0 && valid[r] == 0 {
+                return Missing
+            }
+            let w: u64 = list.word_le(raw, r * 8)
+            match kind {
+                Int(_) | Micros => Signed(int.truncate(w)),
+                Uint(_) => Unsigned(w),
+                Double => Real(float.from_bits64(w)),
+                _ => Missing,
+            }
+        },
+        BufBool(raw, valid) => {
+            if list.len(valid) != 0 && valid[r] == 0 {
+                return Missing
+            }
+            Flag(raw[r] == 1)
+        },
+        BufVar(data, offsets, valid, is_text) => {
+            if list.len(valid) != 0 && valid[r] == 0 {
+                return Missing
+            }
+            let start = offsets[r] + 4
+            let end = offsets[r + 1]
+            let b: Bytes = clone(list.slice(data, start, end))
+            if is_text {
+                match string.from_utf8(take b) {
+                    Ok(take s) => Chars(take s),
+                    Error(_) => Missing,
+                }
+            } else {
+                Octets(take b)
+            }
+        },
+        BufDictVar(data, offsets, ids, is_text) => {
+            let id = ids[r]
+            if id == NULL_ID {
+                return Missing
+            }
+            let idx: u64 = int.widen(id)
+            let start = offsets[idx] + 4
+            let end = offsets[idx + 1]
+            let b: Bytes = clone(list.slice(data, start, end))
+            if is_text {
+                match string.from_utf8(take b) {
+                    Ok(take s) => Chars(take s),
+                    Error(_) => Missing,
+                }
+            } else {
+                Octets(take b)
+            }
+        },
+    }
+}
+
+// Per-group compiled assembly plan: hoists nullability, optionality, and type
+// checks out of the per-row inner loop into 1-byte opcodes.
+type GroupPlan {
+    opcodes: Bytes,
+    col_slots: List[u64],
+    fixed_row_bytes: u64,
+    fixed_base_bytes: u64,
+    all_fast: bool,
+    field_offsets: List[u64],
+}
+
+fn compile_group_plan(
+    ops: List[FastAssembleOp],
+    col_slots: List[u64],
+    cols: List[ColBuf],
+    col_nullable: List[bool],
+) -> GroupPlan {
+    let n = list.len(ops)
+    let mut opcodes: Bytes = list.with_capacity(n)
+    let mut field_offsets: List[u64] = list.with_capacity(n)
+    let mut offset = 0u64
+    let mut fixed_base = 0u64
+    let mut all_fixed = true
+    let mut all_fast = true
+    for j in 0u64 .. n {
+        let fop = ops[j]
+        list.push(mut field_offsets, offset)
+        if fop.op == 255 {
+            list.push(mut opcodes, 11u8)
+            let dlen = list.len(fop.default_bytes)
+            offset += dlen
+            fixed_base += dlen
+            continue
+        }
+        let slot = col_slots[j]
+        if !fop.exact {
+            list.push(mut opcodes, 12u8)
+            all_fixed = false
+            all_fast = false
+            continue
+        }
+        let col = cols[slot]
+        let nullable = col_nullable[slot]
+        if !fop.opt {
+            match col {
+                BufRaw64(_, valid, _) if list.len(valid) == 0 => {
+                    if fop.op == 12 {
+                        list.push(mut opcodes, 1u8)
+                    } else {
+                        list.push(mut opcodes, 0u8)
+                    }
+                    offset += 8
+                    fixed_base += 8
+                },
+                BufRaw32(_, valid, _) if list.len(valid) == 0 => {
+                    if fop.op == 3 || fop.op == 7 {
+                        list.push(mut opcodes, 8u8)
+                        offset += 1
+                        fixed_base += 1
+                    } else if fop.op == 4 || fop.op == 8 {
+                        list.push(mut opcodes, 9u8)
+                        offset += 2
+                        fixed_base += 2
+                    } else if fop.op == 11 {
+                        list.push(mut opcodes, 3u8)
+                        offset += 4
+                        fixed_base += 4
+                    } else {
+                        list.push(mut opcodes, 2u8)
+                        offset += 4
+                        fixed_base += 4
+                    }
+                },
+                BufBool(_, valid) if list.len(valid) == 0 => {
+                    list.push(mut opcodes, 10u8)
+                    offset += 1
+                    fixed_base += 1
+                },
+                BufDictVar(_, _, _, _) if !nullable => {
+                    list.push(mut opcodes, 4u8)
+                    all_fixed = false
+                },
+                BufVar(_, _, valid, _) if list.len(valid) == 0 => {
+                    list.push(mut opcodes, 6u8)
+                    all_fixed = false
+                },
+                _ => {
+                    list.push(mut opcodes, 12u8)
+                    all_fixed = false
+                    all_fast = false
+                },
+            }
+        } else {
+            all_fixed = false
+            match col {
+                BufDictVar(_, _, _, _) => {
+                    list.push(mut opcodes, 5u8)
+                    fixed_base += 4
+                },
+                BufVar(_, _, valid, _) if list.len(valid) != 0 => {
+                    list.push(mut opcodes, 7u8)
+                    fixed_base += 4
+                },
+                _ => {
+                    list.push(mut opcodes, 12u8)
+                    all_fast = false
+                },
+            }
+        }
+    }
+    let fixed_row_bytes = if all_fixed && offset > 0 {
+        offset
+    } else {
+        0u64
+    }
+    GroupPlan(
+        opcodes: take opcodes,
+        col_slots: clone(col_slots),
+        fixed_row_bytes,
+        fixed_base_bytes: fixed_base,
+        all_fast,
+        field_offsets: take field_offsets,
+    )
+}
+
+fn copy_bytes_into(mut dst: Bytes, dst_off: u64, src: Bytes, src_off: u64, len: u64) {
+    let mut off = 0u64
+    while off + 8 <= len {
+        let w: u64 = list.word_le(src, src_off + off)
+        list.set_word_le(mut dst, dst_off + off, w)
+        off += 8
+    }
+    if off + 4 <= len {
+        let w: u32 = list.word_le(src, src_off + off)
+        list.set_word_le(mut dst, dst_off + off, w)
+        off += 4
+    }
+    while off < len {
+        dst[dst_off + off] = src[src_off + off]
+        off += 1
+    }
+}
+
+// Column-at-a-time scatter for variable-width exact schemas into an L1-resident block.
+fn assemble_var_block(
+    plan: GroupPlan,
+    ops: List[FastAssembleOp],
+    cols: List[ColBuf],
+    base: u64,
+    cnt: u64,
+    mut cursors: List[u64],
+    mut buf: Bytes,
+) -> u64 {
+    let n = list.len(plan.opcodes)
+    let base_bytes = plan.fixed_base_bytes
+    for k in 0u64 .. cnt {
+        cursors[k] = base_bytes
+    }
+    for j in 0u64 .. n {
+        let oc = plan.opcodes[j]
+        if oc == 4 {
+            if let BufDictVar(_, offsets, ids, _) = cols[plan.col_slots[j]] {
+                for k in 0u64 .. cnt {
+                    let idx: u64 = int.widen(ids[base + k])
+                    cursors[k] += offsets[idx + 1] - offsets[idx]
+                }
+            }
+        } else if oc == 5 {
+            if let BufDictVar(_, offsets, ids, _) = cols[plan.col_slots[j]] {
+                for k in 0u64 .. cnt {
+                    let id = ids[base + k]
+                    if id != NULL_ID {
+                        let idx: u64 = int.widen(id)
+                        cursors[k] += offsets[idx + 1] - offsets[idx]
+                    }
+                }
+            }
+        } else if oc == 6 {
+            if let BufVar(_, offsets, _, _) = cols[plan.col_slots[j]] {
+                for k in 0u64 .. cnt {
+                    let r = base + k
+                    cursors[k] += offsets[r + 1] - offsets[r]
+                }
+            }
+        } else if oc == 7 {
+            if let BufVar(_, offsets, valid, _) = cols[plan.col_slots[j]] {
+                for k in 0u64 .. cnt {
+                    let r = base + k
+                    if valid[r] != 0 {
+                        cursors[k] += offsets[r + 1] - offsets[r]
+                    }
+                }
+            }
+        }
+    }
+    let mut total = 0u64
+    for k in 0u64 .. cnt {
+        let sz = cursors[k]
+        cursors[k] = total
+        total += sz
+    }
+    list.clear(mut buf)
+    list.fill(mut buf, total, 0u8)
+    for j in 0u64 .. n {
+        let oc = plan.opcodes[j]
+        if oc == 11 {
+            let def = ops[j].default_bytes
+            let dlen = list.len(def)
+            for k in 0u64 .. cnt {
+                let c = cursors[k]
+                copy_bytes_into(mut buf, c, def, 0, dlen)
+                cursors[k] = c + dlen
+            }
+            continue
+        }
+        let col = cols[plan.col_slots[j]]
+        match oc {
+            0 => if let BufRaw64(raw, _, _) = col {
+                let mut sp = base * 8
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    let w: u64 = list.word_le(raw, sp)
+                    list.set_word_le(mut buf, c, w)
+                    cursors[k] = c + 8
+                    sp += 8
+                }
+            },
+            1 => if let BufRaw64(raw, _, _) = col {
+                let mut sp = base * 8
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    let mut w: u64 = list.word_le(raw, sp)
+                    if (w & 0x7ff0000000000000u64) == 0x7ff0000000000000u64
+                        && (w & 0x000fffffffffffffu64) != 0u64 {
+                        w = 0x7ff8000000000000u64
+                    }
+                    list.set_word_le(mut buf, c, w)
+                    cursors[k] = c + 8
+                    sp += 8
+                }
+            },
+            2 => if let BufRaw32(raw, _, _) = col {
+                let mut sp = base * 4
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    let w: u32 = list.word_le(raw, sp)
+                    list.set_word_le(mut buf, c, w)
+                    cursors[k] = c + 4
+                    sp += 4
+                }
+            },
+            3 => if let BufRaw32(raw, _, _) = col {
+                let mut sp = base * 4
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    let mut w: u32 = list.word_le(raw, sp)
+                    if (w & 0x7f800000u32) == 0x7f800000u32 && (w & 0x007fffffu32) != 0u32 {
+                        w = 0x7fc00000u32
+                    }
+                    list.set_word_le(mut buf, c, w)
+                    cursors[k] = c + 4
+                    sp += 4
+                }
+            },
+            4 => if let BufDictVar(data, offsets, ids, _) = col {
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    let idx: u64 = int.widen(ids[base + k])
+                    let lo = offsets[idx]
+                    let len = offsets[idx + 1] - lo
+                    copy_bytes_into(mut buf, c, data, lo, len)
+                    cursors[k] = c + len
+                }
+            },
+            5 => if let BufDictVar(data, offsets, ids, _) = col {
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    let id = ids[base + k]
+                    if id == NULL_ID {
+                        // buf is already zero-filled, so 0u32 tag is already written!
+                        cursors[k] = c + 4
+                    } else {
+                        list.set_word_le(mut buf, c, 1u32)
+                        let idx: u64 = int.widen(id)
+                        let lo = offsets[idx]
+                        let len = offsets[idx + 1] - lo
+                        copy_bytes_into(mut buf, c + 4, data, lo, len)
+                        cursors[k] = c + 4 + len
+                    }
+                }
+            },
+            6 => if let BufVar(data, offsets, _, _) = col {
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    let r = base + k
+                    let lo = offsets[r]
+                    let len = offsets[r + 1] - lo
+                    copy_bytes_into(mut buf, c, data, lo, len)
+                    cursors[k] = c + len
+                }
+            },
+            7 => if let BufVar(data, offsets, valid, _) = col {
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    let r = base + k
+                    if valid[r] == 0 {
+                        cursors[k] = c + 4
+                    } else {
+                        list.set_word_le(mut buf, c, 1u32)
+                        let lo = offsets[r]
+                        let len = offsets[r + 1] - lo
+                        copy_bytes_into(mut buf, c + 4, data, lo, len)
+                        cursors[k] = c + 4 + len
+                    }
+                }
+            },
+            8 => if let BufRaw32(raw, _, _) = col {
+                let mut sp = base * 4
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    buf[c] = raw[sp]
+                    cursors[k] = c + 1
+                    sp += 4
+                }
+            },
+            9 => if let BufRaw32(raw, _, _) = col {
+                let mut sp = base * 4
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    buf[c] = raw[sp]
+                    buf[c + 1] = raw[sp + 1]
+                    cursors[k] = c + 2
+                    sp += 4
+                }
+            },
+            10 => if let BufBool(raw, _) = col {
+                let mut sp = base
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    buf[c] = raw[sp]
+                    cursors[k] = c + 1
+                    sp += 1
+                }
+            },
+            _ => (),
+        }
+    }
+    total
+}
+
+// Column-at-a-time scatter for fixed-width schemas into an L1-resident block.
+fn assemble_fixed_block(
+    plan: GroupPlan,
+    ops: List[FastAssembleOp],
+    cols: List[ColBuf],
+    base: u64,
+    cnt: u64,
+    mut buf: Bytes,
+) {
+    let stride = plan.fixed_row_bytes
+    let n = list.len(plan.opcodes)
+    for j in 0u64 .. n {
+        let oc = plan.opcodes[j]
+        let off = plan.field_offsets[j]
+        if oc == 11 {
+            let def = ops[j].default_bytes
+            let dlen = list.len(def)
+            let mut dst = off
+            for _ in 0u64 .. cnt {
+                for b in 0u64 .. dlen {
+                    buf[dst + b] = def[b]
+                }
+                dst += stride
+            }
+            continue
+        }
+        let col = cols[plan.col_slots[j]]
+        match oc {
+            0 => if let BufRaw64(raw, _, _) = col {
+                let mut sp = base * 8
+                let mut dst = off
+                for _ in 0u64 .. cnt {
+                    let w: u64 = list.word_le(raw, sp)
+                    list.set_word_le(mut buf, dst, w)
+                    sp += 8
+                    dst += stride
+                }
+            },
+            1 => if let BufRaw64(raw, _, _) = col {
+                let mut sp = base * 8
+                let mut dst = off
+                for _ in 0u64 .. cnt {
+                    let mut w: u64 = list.word_le(raw, sp)
+                    if (w & 0x7ff0000000000000u64) == 0x7ff0000000000000u64
+                        && (w & 0x000fffffffffffffu64) != 0u64 {
+                        w = 0x7ff8000000000000u64
+                    }
+                    list.set_word_le(mut buf, dst, w)
+                    sp += 8
+                    dst += stride
+                }
+            },
+            2 => if let BufRaw32(raw, _, _) = col {
+                let mut sp = base * 4
+                let mut dst = off
+                for _ in 0u64 .. cnt {
+                    let w: u32 = list.word_le(raw, sp)
+                    list.set_word_le(mut buf, dst, w)
+                    sp += 4
+                    dst += stride
+                }
+            },
+            3 => if let BufRaw32(raw, _, _) = col {
+                let mut sp = base * 4
+                let mut dst = off
+                for _ in 0u64 .. cnt {
+                    let mut w: u32 = list.word_le(raw, sp)
+                    if (w & 0x7f800000u32) == 0x7f800000u32 && (w & 0x007fffffu32) != 0u32 {
+                        w = 0x7fc00000u32
+                    }
+                    list.set_word_le(mut buf, dst, w)
+                    sp += 4
+                    dst += stride
+                }
+            },
+            8 => if let BufRaw32(raw, _, _) = col {
+                let mut sp = base * 4
+                let mut dst = off
+                for _ in 0u64 .. cnt {
+                    buf[dst] = raw[sp]
+                    sp += 4
+                    dst += stride
+                }
+            },
+            9 => if let BufRaw32(raw, _, _) = col {
+                let mut sp = base * 4
+                let mut dst = off
+                for _ in 0u64 .. cnt {
+                    buf[dst] = raw[sp]
+                    buf[dst + 1] = raw[sp + 1]
+                    sp += 4
+                    dst += stride
+                }
+            },
+            10 => if let BufBool(raw, _) = col {
+                let mut sp = base
+                let mut dst = off
+                for _ in 0u64 .. cnt {
+                    buf[dst] = raw[sp]
+                    sp += 1
+                    dst += stride
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+fn assemble_op_general(
+    fop: FastAssembleOp,
+    col: ColBuf,
+    r: u64,
+    mut out: Bytes,
+) -> Result[(), Fault] {
+    if fop.exact {
+        match col {
+            BufRaw64(raw, valid, _) => {
+                if list.len(valid) != 0 && valid[r] == 0 {
+                    if fop.opt {
+                        list.put_word_le(mut out, 0u32)
+                        return Ok(())
+                    }
+                    return Error(null_at(fop.path))
+                }
+                if fop.opt {
+                    list.put_word_le(mut out, 1u32)
+                }
+                let mut w: u64 = list.word_le(raw, r * 8)
+                if fop.op == 12
+                    && (w & 0x7ff0000000000000u64) == 0x7ff0000000000000u64
+                    && (w & 0x000fffffffffffffu64) != 0u64 {
+                    w = 0x7ff8000000000000u64
+                }
+                list.put_word_le(mut out, w)
+            },
+            BufRaw32(raw, valid, _) => {
+                if list.len(valid) != 0 && valid[r] == 0 {
+                    if fop.opt {
+                        list.put_word_le(mut out, 0u32)
+                        return Ok(())
+                    }
+                    return Error(null_at(fop.path))
+                }
+                if fop.opt {
+                    list.put_word_le(mut out, 1u32)
+                }
+                let p = r * 4
+                if fop.op == 3 || fop.op == 7 {
+                    list.push(mut out, raw[p])
+                } else if fop.op == 4 || fop.op == 8 {
+                    list.push(mut out, raw[p])
+                    list.push(mut out, raw[p + 1])
+                } else {
+                    let mut w: u32 = list.word_le(raw, p)
+                    if fop.op == 11
+                        && (w & 0x7f800000u32) == 0x7f800000u32
+                        && (w & 0x007fffffu32) != 0u32 {
+                        w = 0x7fc00000u32
+                    }
+                    list.put_word_le(mut out, w)
+                }
+            },
+            BufDictVar(data, offsets, ids, _) => {
+                let id = ids[r]
+                if id == NULL_ID {
+                    if fop.opt {
+                        list.put_word_le(mut out, 0u32)
+                        return Ok(())
+                    }
+                    return Error(null_at(fop.path))
+                }
+                if fop.opt {
+                    list.put_word_le(mut out, 1u32)
+                }
+                let idx: u64 = int.widen(id)
+                list.append(mut out, list.slice(data, offsets[idx], offsets[idx + 1]))
+            },
+            BufVar(data, offsets, valid, _) => {
+                if list.len(valid) != 0 && valid[r] == 0 {
+                    if fop.opt {
+                        list.put_word_le(mut out, 0u32)
+                        return Ok(())
+                    }
+                    return Error(null_at(fop.path))
+                }
+                if fop.opt {
+                    list.put_word_le(mut out, 1u32)
+                }
+                list.append(mut out, list.slice(data, offsets[r], offsets[r + 1]))
+            },
+            BufBool(raw, valid) => {
+                if list.len(valid) != 0 && valid[r] == 0 {
+                    if fop.opt {
+                        list.put_word_le(mut out, 0u32)
+                        return Ok(())
+                    }
+                    return Error(null_at(fop.path))
+                }
+                if fop.opt {
+                    list.put_word_le(mut out, 1u32)
+                }
+                list.push(mut out, raw[r])
+            },
+        }
+        return Ok(())
+    }
+    if fop.opt {
+        if buf_is_null(col, r) {
+            list.put_word_le(mut out, 0u32)
+            return Ok(())
+        }
+        list.put_word_le(mut out, 1u32)
+    }
+    let c = colbuf_cell(col, r)
+    if fop.op == 14 {
+        match c {
+            Octets(b) => std.codec.put_bytes(mut out, b) ?=> |_| range_at(fop.path),
+            Chars(t) => std.codec.put_bytes(mut out, string.as_bytes(t)) ?=> |_| range_at(fop.path),
+            Missing => return Error(null_at(fop.path)),
+            _ => return Error(Incompatible(leaf_name(fop.path))),
+        }
+    } else {
+        put_scalar(fop.op, c, fop.path, mut out)?
+    }
+    Ok(())
+}
+
+fn assemble_row_plan(
+    plan: GroupPlan,
+    ops: List[FastAssembleOp],
+    cols: List[ColBuf],
+    r: u64,
+    mut out: Bytes,
+) -> Result[(), Fault] {
+    let n = list.len(plan.opcodes)
+    for j in 0u64 .. n {
+        let oc = plan.opcodes[j]
+        match oc {
+            0 => if let BufRaw64(raw, _, _) = cols[plan.col_slots[j]] {
+                let w: u64 = list.word_le(raw, r * 8)
+                list.put_word_le(mut out, w)
+            },
+            1 => if let BufRaw64(raw, _, _) = cols[plan.col_slots[j]] {
+                let mut w: u64 = list.word_le(raw, r * 8)
+                if (w & 0x7ff0000000000000u64) == 0x7ff0000000000000u64
+                    && (w & 0x000fffffffffffffu64) != 0u64 {
+                    w = 0x7ff8000000000000u64
+                }
+                list.put_word_le(mut out, w)
+            },
+            2 => if let BufRaw32(raw, _, _) = cols[plan.col_slots[j]] {
+                let w: u32 = list.word_le(raw, r * 4)
+                list.put_word_le(mut out, w)
+            },
+            3 => if let BufRaw32(raw, _, _) = cols[plan.col_slots[j]] {
+                let mut w: u32 = list.word_le(raw, r * 4)
+                if (w & 0x7f800000u32) == 0x7f800000u32 && (w & 0x007fffffu32) != 0u32 {
+                    w = 0x7fc00000u32
+                }
+                list.put_word_le(mut out, w)
+            },
+            4 => if let BufDictVar(data, offsets, ids, _) = cols[plan.col_slots[j]] {
+                let idx: u64 = int.widen(ids[r])
+                list.append(mut out, list.slice(data, offsets[idx], offsets[idx + 1]))
+            },
+            5 => if let BufDictVar(data, offsets, ids, _) = cols[plan.col_slots[j]] {
+                let id = ids[r]
+                if id == NULL_ID {
+                    list.put_word_le(mut out, 0u32)
+                } else {
+                    list.put_word_le(mut out, 1u32)
+                    let idx: u64 = int.widen(id)
+                    list.append(mut out, list.slice(data, offsets[idx], offsets[idx + 1]))
+                }
+            },
+            6 => if let BufVar(data, offsets, _, _) = cols[plan.col_slots[j]] {
+                list.append(mut out, list.slice(data, offsets[r], offsets[r + 1]))
+            },
+            7 => if let BufVar(data, offsets, valid, _) = cols[plan.col_slots[j]] {
+                if valid[r] == 0 {
+                    list.put_word_le(mut out, 0u32)
+                } else {
+                    list.put_word_le(mut out, 1u32)
+                    list.append(mut out, list.slice(data, offsets[r], offsets[r + 1]))
+                }
+            },
+            8 => if let BufRaw32(raw, _, _) = cols[plan.col_slots[j]] {
+                list.push(mut out, raw[r * 4])
+            },
+            9 => if let BufRaw32(raw, _, _) = cols[plan.col_slots[j]] {
+                let p = r * 4
+                list.push(mut out, raw[p])
+                list.push(mut out, raw[p + 1])
+            },
+            10 => if let BufBool(raw, _) = cols[plan.col_slots[j]] {
+                list.push(mut out, raw[r])
+            },
+            11 => list.append(mut out, ops[j].default_bytes),
+            _ => assemble_op_general(ops[j], cols[plan.col_slots[j]], r, mut out)?,
+        }
+    }
+    Ok(())
+}
+
+fn assemble_row_from_batch(
+    ops: List[FastAssembleOp],
+    col_slots: List[u64],
+    cols: List[List[Cell]],
+    r: u64,
+    mut out: Bytes,
+) -> Result[(), Fault] {
+    let n = list.len(ops)
+    for j in 0u64 .. n {
+        let fop = ops[j]
+        if fop.op == 255 {
+            list.append(mut out, fop.default_bytes)
+            continue
+        }
+        let c = cols[col_slots[j]][r]
+        if fop.opt {
+            if is_missing(c) {
+                list.put_word_le(mut out, 0u32)
+                continue
+            }
+            list.put_word_le(mut out, 1u32)
+        }
+        if fop.op == 14 {
+            match c {
+                Octets(b) => std.codec.put_bytes(mut out, b) ?=> |_| range_at(fop.path),
+                Chars(
+                    t,
+                ) => std.codec.put_bytes(mut out, string.as_bytes(t)) ?=> |_| range_at(fop.path),
+                Missing => return Error(null_at(fop.path)),
+                _ => return Error(Incompatible(leaf_name(fop.path))),
+            }
+        } else {
+            put_scalar(fop.op, c, fop.path, mut out)?
+        }
+    }
+    Ok(())
+}

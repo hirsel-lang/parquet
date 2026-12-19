@@ -89,6 +89,19 @@ fn display(s: std.codec.Schema, expr: Bytes, at: u64, nominal: Option[String]) -
     }
 }
 
+fn display_for(
+    s: std.codec.Schema,
+    expr: Bytes,
+    at: u64,
+    nominal: Option[String],
+    raw: Option[Bytes],
+) -> String {
+    if option.is_some(raw) {
+        return string.new()
+    }
+    display(s, expr, at, nominal)
+}
+
 /// The column kind of a scalar codec opcode (0 unit through 13 String).
 fn scalar_kind(op: u8) -> (Kind, String) {
     match op {
@@ -384,7 +397,7 @@ fn walk_expr(
         }
         return visit(
             leaf_name(path),
-            display(s, expr, at, nominal),
+            display_for(s, expr, at, nominal, raw),
             encoding,
             kind,
             optional,
@@ -404,7 +417,7 @@ fn walk_expr(
         }
         return visit(
             leaf_name(path),
-            display(s, expr, at, nominal),
+            display_for(s, expr, at, nominal, raw),
             "bytes",
             Blob,
             optional,
@@ -416,7 +429,7 @@ fn walk_expr(
             s,
             expr,
             at,
-            display(s, expr, at, nominal),
+            display_for(s, expr, at, nominal, raw),
             raw,
             mut w,
             path,
@@ -437,7 +450,7 @@ fn walk_expr(
         if expr[next] >= 16 {
             visit(
                 child(path, "$present"),
-                display(s, expr, at, nominal),
+                display_for(s, expr, at, nominal, raw),
                 "presence",
                 Bool,
                 true,
@@ -460,7 +473,7 @@ fn walk_expr(
         }
         visit(
             child(path, "$tag"),
-            display(s, expr, at, nominal),
+            display_for(s, expr, at, nominal, raw),
             "tag",
             Text,
             optional,
@@ -495,7 +508,7 @@ fn walk_expr(
     }
     if op == 19 {
         let id = std.codec.schema_word(expr, next)
-        let shown = display(s, expr, at, nominal)
+        let shown = display_for(s, expr, at, nominal, raw)
         if std.list.contains(w.active, id) {
             return json_leaf(s, expr, at, shown, raw, mut w, path, optional, visit)
         }
@@ -786,4 +799,266 @@ pub fn push_cells(mut w: Writer, cells: List[Cell]) {
             Octets(x) => push_bytes(mut w, x),
         }
     }
+}
+
+type FastShredOp {
+    op: u8,
+    opt: bool,
+    col: u64,
+    nullable: bool,
+}
+
+fn compile_shred_expr(
+    s: std.codec.Schema,
+    expr: Bytes,
+    at: u64,
+    l: Layout,
+    path: String,
+    optional: bool,
+    mut active: List[u64],
+    mut ops: List[FastShredOp],
+) -> bool {
+    let op = expr[at]
+    let next = at + 1
+    if op <= 13 {
+        let Some(idx) = map.get(l.by_path, leaf_name(path)) else {
+            return false
+        }
+        let col: u64 = clone(idx)
+        list.push(mut ops, FastShredOp(op, opt: optional, col, nullable: l.leaves[col].nullable))
+        return true
+    }
+    if op == 14 && expr[next] == 3 {
+        let Some(idx) = map.get(l.by_path, leaf_name(path)) else {
+            return false
+        }
+        let col: u64 = clone(idx)
+        list.push(
+            mut ops,
+            FastShredOp(op: 14, opt: optional, col, nullable: l.leaves[col].nullable),
+        )
+        return true
+    }
+    if op == 16 && !optional {
+        let inner = expr[next]
+        if inner <= 13 || (inner == 14 && expr[next + 1] == 3) {
+            return compile_shred_expr(s, expr, next, l, path, true, mut active, mut ops)
+        }
+        return false
+    }
+    if op == 18 && !optional {
+        let n = std.codec.schema_word(expr, next)
+        let mut start = next + 4
+        for i in 0u64 .. n {
+            if !compile_shred_expr(
+                s,
+                expr,
+                start,
+                l,
+                child(path, "\(i)"),
+                false,
+                mut active,
+                mut ops,
+            ) {
+                return false
+            }
+            start = std.codec.schema_next(expr, start)
+        }
+        return true
+    }
+    if op == 19 && !optional {
+        let id = std.codec.schema_word(expr, next)
+        if std.list.contains(active, id) {
+            return false
+        }
+        let def = std.codec.schema_definition(s, id)
+        if def[0] == 1 {
+            return false
+        }
+        list.push(mut active, id)
+        let ok = if def[0] == 2 {
+            compile_shred_expr(s, def, 1, l, path, false, mut active, mut ops)
+        } else {
+            let n = std.codec.schema_word(def, 1)
+            let mut field = 5u64
+            let mut all_ok = true
+            for _ in 0u64 .. n {
+                let live = def[field] == 0
+                let mut label = field + 1
+                let Ok(name) = std.codec.take_string(def, mut label) else {
+                    all_ok = false
+                    break
+                }
+                field = label
+                if live {
+                    if !compile_shred_expr(
+                        s,
+                        def,
+                        field,
+                        l,
+                        child(path, name),
+                        false,
+                        mut active,
+                        mut ops,
+                    ) {
+                        all_ok = false
+                        break
+                    }
+                }
+                field = std.codec.schema_next(def, field)
+            }
+            all_ok
+        }
+        let _ = list.pop(mut active)
+        return ok
+    }
+    false
+}
+
+fn compile_fast_shred(s: std.codec.Schema, l: Layout) -> Option[List[FastShredOp]] {
+    let mut ops: List[FastShredOp] = list.with_capacity(list.len(l.leaves))
+    let mut active: List[u64] = list.new()
+    if !compile_shred_expr(s, std.codec.schema_root(s), 0, l, l.root, false, mut active, mut ops) {
+        return None
+    }
+    if list.len(ops) != list.len(l.leaves) {
+        return None
+    }
+    Some(take ops)
+}
+
+fn fast_shred_push(mut w: Writer, ops: List[FastShredOp], raw: Bytes) -> Result[(), Fault] {
+    if w.cursor != 0 {
+        fail("fast_shred_push inside a row")
+    }
+    let end = list.len(raw)
+    let mut pos = 0u64
+    let mut added_bytes = 0u64
+    for f in ops {
+        if f.opt {
+            if pos + 4 > end {
+                return Error(Decode)
+            }
+            let tag: u32 = list.word_le(raw, pos)
+            pos += 4
+            if tag == 0 {
+                col_push_null(mut w.cols[f.col])
+                added_bytes += 1
+                continue
+            }
+            if tag != 1 {
+                return Error(Decode)
+            }
+        }
+        match f.op {
+            0 => {
+                col_push_var(mut w.cols[f.col], f.nullable, b"null")
+                added_bytes += 8
+            },
+            1 => {
+                if pos >= end {
+                    return Error(Decode)
+                }
+                let b = raw[pos]
+                if b > 1 {
+                    return Error(Decode)
+                }
+                pos += 1
+                col_push_bool(mut w.cols[f.col], f.nullable, b == 1)
+                added_bytes += 1
+            },
+            2 => {
+                let ch = std.codec.take_char(raw, mut pos) ?=> |_| Decode
+                let mut s = string.new()
+                string.push_char(mut s, ch)
+                let bs = string.as_bytes(s)
+                col_push_var(mut w.cols[f.col], f.nullable, bs)
+                added_bytes += list.len(bs) + 4
+            },
+            3 => {
+                if pos >= end {
+                    return Error(Decode)
+                }
+                let v: u32 = int.widen(raw[pos])
+                pos += 1
+                col_push_32(mut w.cols[f.col], f.nullable, v)
+                added_bytes += 4
+            },
+            4 => {
+                if pos + 2 > end {
+                    return Error(Decode)
+                }
+                let v: u16 = list.word_le(raw, pos)
+                pos += 2
+                col_push_32(mut w.cols[f.col], f.nullable, int.widen(v))
+                added_bytes += 4
+            },
+            5 | 9 | 11 => {
+                if pos + 4 > end {
+                    return Error(Decode)
+                }
+                let v: u32 = list.word_le(raw, pos)
+                pos += 4
+                col_push_32(mut w.cols[f.col], f.nullable, v)
+                added_bytes += 4
+            },
+            6 | 10 | 12 => {
+                if pos + 8 > end {
+                    return Error(Decode)
+                }
+                let v: u64 = list.word_le(raw, pos)
+                pos += 8
+                col_push_64(mut w.cols[f.col], f.nullable, v)
+                added_bytes += 8
+            },
+            7 => {
+                if pos >= end {
+                    return Error(Decode)
+                }
+                let v8: i8 = int.truncate(raw[pos])
+                pos += 1
+                let v32: i32 = int.widen(v8)
+                col_push_32(mut w.cols[f.col], f.nullable, int.truncate(v32))
+                added_bytes += 4
+            },
+            8 => {
+                if pos + 2 > end {
+                    return Error(Decode)
+                }
+                let w16: u16 = list.word_le(raw, pos)
+                let v16: i16 = int.truncate(w16)
+                pos += 2
+                let v32: i32 = int.widen(v16)
+                col_push_32(mut w.cols[f.col], f.nullable, int.truncate(v32))
+                added_bytes += 4
+            },
+            _ => {
+                if pos + 4 > end {
+                    return Error(Decode)
+                }
+                let n32: u32 = list.word_le(raw, pos)
+                let n: u64 = int.widen(n32)
+                pos += 4
+                if n > end - pos {
+                    return Error(Decode)
+                }
+                if n > 0x7fffff00 {
+                    fail("Parquet byte value exceeds V1 page size")
+                }
+                col_push_var(mut w.cols[f.col], f.nullable, list.slice(raw, pos, pos + n))
+                pos += n
+                added_bytes += n + 4
+            },
+        }
+    }
+    if pos != end {
+        return Error(Decode)
+    }
+    w.pending_bytes += added_bytes
+    w.pending_rows += 1
+    w.total_rows += 1
+    if w.pending_rows == w.group_rows {
+        finish_group(mut w)
+    }
+    Ok(())
 }

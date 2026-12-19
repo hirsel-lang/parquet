@@ -52,19 +52,72 @@ type Group {
     chunks: List[Chunk],
 }
 
+type ColData =
+    ColBool(Bytes, Bytes, u64, u64)
+    | ColFixed32(List[u32], Bytes, u64, u64)
+    | ColFixed64(List[u64], Bytes, u64, u64)
+    | ColVar(Bytes, List[u64], Bytes, u64, u64)
+
 pub opaque type Writer {
     columns: List[Column],
     compression: PageCompression,
     group_rows: u64,
-    pending: List[List[Value]],
+    cols: List[ColData],
     cursor: u64,
     pending_rows: u64,
     pending_bytes: u64,
     total_rows: u64,
     flushed: u64,
     out: Bytes,
+    page_buf: Bytes,
+    zstd_buf: Bytes,
     groups: List[Group],
     notes: List[Note],
+}
+
+fn new_col_data(kind: Kind) -> ColData {
+    match kind {
+        Bool => ColBool(list.new(), list.new(), 0, 0),
+        Int(bits) if bits <= 32 => ColFixed32(list.new(), list.new(), 0, 0),
+        Uint(bits) if bits <= 32 => ColFixed32(list.new(), list.new(), 0, 0),
+        Float => ColFixed32(list.new(), list.new(), 0, 0),
+        Text | Blob => {
+            let mut offsets: List[u64] = list.with_capacity(64)
+            list.push(mut offsets, 0u64)
+            ColVar(list.new(), take offsets, list.new(), 0, 0)
+        },
+        _ => ColFixed64(list.new(), list.new(), 0, 0),
+    }
+}
+
+fn reset_col_data(mut c: ColData) {
+    match c {
+        ColBool(mut vals, mut valid, mut nulls, mut rows) => {
+            list.truncate(mut vals, 0)
+            list.truncate(mut valid, 0)
+            nulls = 0
+            rows = 0
+        },
+        ColFixed32(mut words, mut valid, mut nulls, mut rows) => {
+            list.truncate(mut words, 0)
+            list.truncate(mut valid, 0)
+            nulls = 0
+            rows = 0
+        },
+        ColFixed64(mut words, mut valid, mut nulls, mut rows) => {
+            list.truncate(mut words, 0)
+            list.truncate(mut valid, 0)
+            nulls = 0
+            rows = 0
+        },
+        ColVar(mut data, mut offsets, mut valid, mut nulls, mut rows) => {
+            list.truncate(mut data, 0)
+            list.truncate(mut offsets, 1)
+            list.truncate(mut valid, 0)
+            nulls = 0
+            rows = 0
+        },
+    }
 }
 
 fn valid_width(bits: u8) -> bool {
@@ -98,7 +151,7 @@ pub fn writer(
         },
     }
     let mut names: Map[String, bool] = map.new()
-    let mut pending: List[List[Value]] = list.with_capacity(count)
+    let mut cols: List[ColData] = list.with_capacity(count)
     for col in columns {
         if map.contains(names, col.name) {
             return Error(DuplicateName(clone(col.name)))
@@ -109,19 +162,21 @@ pub fn writer(
             _ => (),
         }
         let _ = map.insert(mut names, clone(col.name), true)
-        list.push(mut pending, list.new())
+        list.push(mut cols, new_col_data(col.kind))
     }
     Ok(Writer(
         columns: take columns,
         compression: take compression,
         group_rows,
-        pending: take pending,
+        cols: take cols,
         cursor: 0,
         pending_rows: 0,
         pending_bytes: 0,
         total_rows: 0,
         flushed: 0,
         out: b"PAR1",
+        page_buf: list.new(),
+        zstd_buf: list.new(),
         groups: list.new(),
         notes: list.new(),
     ))
@@ -163,8 +218,7 @@ pub fn flush_group(mut w: Writer) {
     finish_group(mut w)
 }
 
-fn push(mut w: Writer, take v: Value, n: u64) {
-    list.push(mut w.pending[w.cursor], take v)
+fn advance_cursor(mut w: Writer, n: u64) {
     w.pending_bytes += n
     w.cursor += 1
     if w.cursor == list.len(w.columns) {
@@ -177,26 +231,105 @@ fn push(mut w: Writer, take v: Value, n: u64) {
     }
 }
 
+fn col_push_bool(mut c: ColData, nullable: bool, v: bool) {
+    match c {
+        ColBool(mut vals, mut valid, _, mut rows) => {
+            if nullable {
+                list.push(mut valid, 1u8)
+            }
+            list.push(
+                mut vals,
+                if v {
+                    1u8
+                } else {
+                    0u8
+                },
+            )
+            rows += 1
+        },
+        _ => fail("column kind mismatch"),
+    }
+}
+
+fn col_push_32(mut c: ColData, nullable: bool, word: u32) {
+    match c {
+        ColFixed32(mut words, mut valid, _, mut rows) => {
+            if nullable {
+                list.push(mut valid, 1u8)
+            }
+            list.push(mut words, word)
+            rows += 1
+        },
+        _ => fail("column kind mismatch"),
+    }
+}
+
+fn col_push_64(mut c: ColData, nullable: bool, word: u64) {
+    match c {
+        ColFixed64(mut words, mut valid, _, mut rows) => {
+            if nullable {
+                list.push(mut valid, 1u8)
+            }
+            list.push(mut words, word)
+            rows += 1
+        },
+        _ => fail("column kind mismatch"),
+    }
+}
+
+fn col_push_var(mut c: ColData, nullable: bool, v: Bytes) {
+    match c {
+        ColVar(mut data, mut offsets, mut valid, _, mut rows) => {
+            if nullable {
+                list.push(mut valid, 1u8)
+            }
+            list.append(mut data, v)
+            list.push(mut offsets, list.len(data))
+            rows += 1
+        },
+        _ => fail("column kind mismatch"),
+    }
+}
+
+fn col_push_null(mut c: ColData) {
+    match c {
+        ColBool(_, mut valid, mut nulls, mut rows) => {
+            list.push(mut valid, 0u8)
+            nulls += 1
+            rows += 1
+        },
+        ColFixed32(_, mut valid, mut nulls, mut rows) => {
+            list.push(mut valid, 0u8)
+            nulls += 1
+            rows += 1
+        },
+        ColFixed64(_, mut valid, mut nulls, mut rows) => {
+            list.push(mut valid, 0u8)
+            nulls += 1
+            rows += 1
+        },
+        ColVar(_, _, mut valid, mut nulls, mut rows) => {
+            list.push(mut valid, 0u8)
+            nulls += 1
+            rows += 1
+        },
+    }
+}
+
 /// The kind of the column the next value fills.
 pub fn next_kind(w: Writer) -> Kind {
     w.columns[w.cursor].kind
 }
 
 pub fn push_bool(mut w: Writer, v: bool) {
-    if w.columns[w.cursor].kind != Bool {
+    let idx = w.cursor
+    let kind = w.columns[idx].kind
+    let nullable = w.columns[idx].nullable
+    if kind != Bool {
         fail("push_bool requires BOOLEAN")
     }
-    push(
-        mut w,
-        Bits(
-            if v {
-                1
-            } else {
-                0
-            },
-        ),
-        1,
-    )
+    col_push_bool(mut w.cols[idx], nullable, v)
+    advance_cursor(mut w, 1)
 }
 
 fn signed_fits(v: i64, bits: u8) -> bool {
@@ -215,58 +348,82 @@ fn unsigned_fits(v: u64, bits: u8) -> bool {
 /// Appends a signed integer to an `Int` or `Micros` column. Fails when the
 /// value does not fit the column's width.
 pub fn push_i64(mut w: Writer, v: i64) {
-    let size = match w.columns[w.cursor].kind {
+    let idx = w.cursor
+    let kind = w.columns[idx].kind
+    let nullable = w.columns[idx].nullable
+    let bits_val: u64 = int.truncate(v)
+    let size = match kind {
         Int(bits) => {
             if !signed_fits(v, bits) {
                 fail("push_i64 value exceeds the column width")
             }
             if bits <= 32 {
+                col_push_32(mut w.cols[idx], nullable, int.truncate(bits_val))
                 4u64
             } else {
+                col_push_64(mut w.cols[idx], nullable, bits_val)
                 8u64
             }
         },
-        Micros => 8u64,
+        Micros => {
+            col_push_64(mut w.cols[idx], nullable, bits_val)
+            8u64
+        },
         _ => fail("push_i64 requires a signed integer column"),
     }
-    push(mut w, Bits(int.truncate(v)), size)
+    advance_cursor(mut w, size)
 }
 
 /// Appends an unsigned integer to a `Uint` column. Fails when the value does
 /// not fit the column's width.
 pub fn push_u64(mut w: Writer, v: u64) {
-    let size = match w.columns[w.cursor].kind {
+    let idx = w.cursor
+    let kind = w.columns[idx].kind
+    let nullable = w.columns[idx].nullable
+    let size = match kind {
         Uint(bits) => {
             if !unsigned_fits(v, bits) {
                 fail("push_u64 value exceeds the column width")
             }
             if bits <= 32 {
+                col_push_32(mut w.cols[idx], nullable, int.truncate(v))
                 4u64
             } else {
+                col_push_64(mut w.cols[idx], nullable, v)
                 8u64
             }
         },
         _ => fail("push_u64 requires an unsigned integer column"),
     }
-    push(mut w, Bits(v), size)
+    advance_cursor(mut w, size)
 }
 
 pub fn push_f32(mut w: Writer, v: f32) {
-    if w.columns[w.cursor].kind != Float {
+    let idx = w.cursor
+    let kind = w.columns[idx].kind
+    let nullable = w.columns[idx].nullable
+    if kind != Float {
         fail("push_f32 requires FLOAT")
     }
-    push(mut w, Bits(int.widen(float.to_bits32(v))), 4)
+    col_push_32(mut w.cols[idx], nullable, float.to_bits32(v))
+    advance_cursor(mut w, 4)
 }
 
 pub fn push_f64(mut w: Writer, v: f64) {
-    if w.columns[w.cursor].kind != Double {
+    let idx = w.cursor
+    let kind = w.columns[idx].kind
+    let nullable = w.columns[idx].nullable
+    if kind != Double {
         fail("push_f64 requires DOUBLE")
     }
-    push(mut w, Bits(float.to_bits64(v)), 8)
+    col_push_64(mut w.cols[idx], nullable, float.to_bits64(v))
+    advance_cursor(mut w, 8)
 }
 
 pub fn push_bytes(mut w: Writer, v: Bytes) {
-    let kind = w.columns[w.cursor].kind
+    let idx = w.cursor
+    let kind = w.columns[idx].kind
+    let nullable = w.columns[idx].nullable
     if kind != Text && kind != Blob {
         fail("push_bytes requires BYTE_ARRAY")
     }
@@ -274,21 +431,33 @@ pub fn push_bytes(mut w: Writer, v: Bytes) {
     if n > 0x7fffff00 {
         fail("Parquet byte value exceeds V1 page size")
     }
-    push(mut w, Binary(clone(v)), n + 4)
+    col_push_var(mut w.cols[idx], nullable, v)
+    advance_cursor(mut w, n + 4)
 }
 
 pub fn push_text(mut w: Writer, v: String) {
-    if w.columns[w.cursor].kind != Text {
+    let idx = w.cursor
+    let kind = w.columns[idx].kind
+    let nullable = w.columns[idx].nullable
+    if kind != Text {
         fail("push_text requires a UTF-8 column")
     }
-    push_bytes(mut w, string.as_bytes(v))
+    let raw = string.as_bytes(v)
+    let n = list.len(raw)
+    if n > 0x7fffff00 {
+        fail("Parquet byte value exceeds V1 page size")
+    }
+    col_push_var(mut w.cols[idx], nullable, raw)
+    advance_cursor(mut w, n + 4)
 }
 
 pub fn push_null(mut w: Writer) {
-    if !w.columns[w.cursor].nullable {
+    let idx = w.cursor
+    if !w.columns[idx].nullable {
         fail("push_null requires an optional column")
     }
-    push(mut w, Null, 1)
+    col_push_null(mut w.cols[idx])
+    advance_cursor(mut w, 1)
 }
 
 fn finish_group(mut w: Writer) {
@@ -298,9 +467,17 @@ fn finish_group(mut w: Writer) {
     let n = list.len(w.columns)
     let mut chunks: List[Chunk] = list.with_capacity(n)
     for i in 0u64 .. n {
-        let chunk = write_chunk(mut w.out, w.flushed, w.columns[i], w.pending[i], mut w.compression)
+        let chunk = write_chunk_col(
+            mut w.out,
+            w.flushed,
+            w.columns[i],
+            w.cols[i],
+            mut w.compression,
+            mut w.page_buf,
+            mut w.zstd_buf,
+        )
         list.push(mut chunks, take chunk)
-        list.truncate(mut w.pending[i], 0)
+        reset_col_data(mut w.cols[i])
     }
     list.push(mut w.groups, Group(rows: w.pending_rows, chunks: take chunks))
     w.pending_rows = 0

@@ -24,6 +24,7 @@ pub opaque type Table[T] {
     layout: Layout,
     writer: Writer,
     scratch: Bytes,
+    fast_shred: Option[List[FastShredOp]],
 }
 
 /// A reader of T values bound to one file's columns.
@@ -33,6 +34,7 @@ pub opaque type Reader[T] {
     layout: Layout,
     names: List[Option[String]],
     under: Map[String, bool],
+    fast_assemble: Option[List[FastAssembleOp]],
 }
 
 fn layout_of[T](c: std.codec.Codec[T]) -> Result[Layout, Fault] {
@@ -45,8 +47,15 @@ fn layout_of[T](c: std.codec.Codec[T]) -> Result[Layout, Fault] {
 pub fn table[T: codec](compression: Compression, group_rows: u64) -> Result[Table[T], Fault] {
     let c: std.codec.Codec[T] = std.codec.of()
     let l = layout_of(c)?
+    let fast_shred = compile_fast_shred(l.versions[0].1, l)
     let w = writer(columns(l), compression, group_rows) ?=> |e| Rejected(e)
-    Ok(Table(codec: c, layout: take l, writer: take w, scratch: list.new()))
+    Ok(Table(
+        codec: c,
+        layout: take l,
+        writer: take w,
+        scratch: list.with_capacity(128),
+        fast_shred: take fast_shred,
+    ))
 }
 
 /// The layout a table of T writes and a reader of T binds.
@@ -59,6 +68,9 @@ pub fn table_layout[T: codec]() -> Result[Layout, Fault] {
 pub fn append[T](mut t: Table[T], x: T) -> Result[(), Fault] {
     list.clear(mut t.scratch)
     std.codec.encode(t.codec, mut t.scratch, x) ?=> |_| Over("value too large to encode")
+    if let Some(ops) = t.fast_shred {
+        return fast_shred_push(mut t.writer, ops, t.scratch)
+    }
     let cells = shred(t.layout, 0, t.scratch)?
     push_cells(mut t.writer, cells)
     Ok(())
@@ -86,7 +98,7 @@ pub fn table_release[T](mut t: Table[T]) -> Bytes {
 
 /// Completes the file; see `finish`.
 pub fn table_finish[T](take t: Table[T]) -> Bytes {
-    let Table(codec: _, layout: _, writer, scratch: _) = take t
+    let Table(codec: _, layout: _, writer, scratch: _, fast_shred: _) = take t
     finish(take writer)
 }
 
@@ -198,7 +210,15 @@ pub fn reader[T: codec](f: File, mode: Evolution) -> Result[Reader[T], Fault] {
         list.push(mut names, Some(clone(field.name)))
         mark_under(mut under, leaf.path)
     }
-    Ok(Reader(codec: c, schema: take schema, layout: take l, names: take names, under: take under))
+    let fast_assemble = compile_fast_assemble(schema, l, names, under, f)
+    Ok(Reader(
+        codec: c,
+        schema: take schema,
+        layout: take l,
+        names: take names,
+        under: take under,
+        fast_assemble: take fast_assemble,
+    ))
 }
 
 /// The file columns a reader decodes, in layout order.
@@ -216,6 +236,21 @@ pub fn bound_columns[T](r: Reader[T]) -> List[String] {
 /// every group) with an optional row filter.
 pub fn typed_query[T](r: Reader[T], groups: Option[List[u64]], filter: Option[Pred]) -> Query {
     Query(columns: Some(bound_columns(r)), groups: clone(groups), filter: clone(filter))
+}
+
+fn resolve_op_slots(ops: List[FastAssembleOp], slots: List[Option[u64]]) -> Option[List[u64]] {
+    let mut out: List[u64] = list.with_capacity(list.len(ops))
+    for fop in ops {
+        if fop.op == 255 {
+            list.push(mut out, 0u64)
+        } else {
+            let Some(k) = slots[fop.leaf] else {
+                return None
+            }
+            list.push(mut out, k)
+        }
+    }
+    Some(take out)
 }
 
 /// The T values of a batch read through `typed_query(r, ...)`. Fails Partial
@@ -242,6 +277,18 @@ pub fn decode_batch[T](r: Reader[T], b: Batch) -> Result[List[T], Fault] {
             return Error(Shape("\(name) holds \(list.len(b.columns[k])) values for \(b.rows) rows"))
         }
         list.push(mut slots, Some(k))
+    }
+    if let Some(ops) = r.fast_assemble {
+        if let Some(col_slots) = resolve_op_slots(ops, slots) {
+            let mut out: List[T] = list.with_capacity(b.rows)
+            let mut raw: Bytes = list.with_capacity(128)
+            for i in 0u64 .. b.rows {
+                list.clear(mut raw)
+                assemble_row_from_batch(ops, col_slots, b.columns, i, mut raw)?
+                list.push(mut out, std.codec.decode(r.codec, raw) ?=> |_| Decode)
+            }
+            return Ok(take out)
+        }
     }
     let mut out: List[T] = list.with_capacity(b.rows)
     let mut row = Row(cells: list.with_capacity(width), under: clone(r.under))
@@ -273,6 +320,154 @@ pub fn read_rows[T](
     fetch: Fetch,
     l: Limits,
 ) -> Result[List[T], Fault] {
+    if let Some(ops) = r.fast_assemble {
+        if n >= list.len(p.groups) {
+            return Error(Shape("plan group \(n) is past the plan's \(list.len(p.groups))"))
+        }
+        let index = p.groups[n]
+        let g = f.groups[index]
+        let mut budget = l.group_bytes
+        let width = list.len(p.decode)
+        let mut decoded: List[ColBuf] = list.with_capacity(width)
+        let mut names: List[String] = list.with_capacity(width)
+        let mut col_nullable: List[bool] = list.with_capacity(width)
+        for i in p.decode {
+            let info = g.chunks[i]
+            if info.length > l.chunk_bytes {
+                return Error(Over("chunk_bytes"))
+            }
+            let kind = readable(f, i)?
+            let raw = fetch_exact(fetch, info.offset, info.length)?
+            list.push(mut decoded, decode_chunk_buf(raw, f.fields[i], kind, info, l, mut budget)?)
+            list.push(mut names, clone(f.fields[i].name))
+            list.push(mut col_nullable, f.fields[i].nullable)
+        }
+        let projected = list.len(p.columns)
+        let mut slots: List[Option[u64]] = list.with_capacity(list.len(r.names))
+        for rn in r.names {
+            let Some(name) = rn else {
+                list.push(mut slots, None)
+                continue
+            }
+            let mut found: Option[u64] = None
+            for k in 0u64 .. projected {
+                if f.fields[p.columns[k]].name == name {
+                    found = Some(k)
+                }
+            }
+            let Some(k) = found else {
+                return Error(Partial(clone(name)))
+            }
+            let col_values = g.chunks[p.columns[k]].values
+            if col_values != g.rows {
+                return Error(Shape("\(name) holds \(col_values) values for \(g.rows) rows"))
+            }
+            list.push(mut slots, Some(k))
+        }
+        if let Some(col_slots) = resolve_op_slots(ops, slots) {
+            let plan = compile_group_plan(ops, col_slots, decoded, col_nullable)
+            let all_pass = match p.filter {
+                None => true,
+                Some(filter) => must_match(f, index, filter),
+            }
+            if all_pass {
+                let mut out: List[T] = list.with_capacity(g.rows)
+                if plan.fixed_row_bytes > 0 {
+                    let block = 1024u64
+                    let stride = plan.fixed_row_bytes
+                    let mut batch_raw: Bytes = list.with_capacity(block * stride)
+                    list.fill(mut batch_raw, block * stride, 0u8)
+                    let mut base = 0u64
+                    while base < g.rows {
+                        let cnt = order.min(block, g.rows - base)
+                        assemble_fixed_block(plan, ops, decoded, base, cnt, mut batch_raw)
+                        let mut at = 0u64
+                        for _ in 0u64 .. cnt {
+                            list.push(
+                                mut out,
+                                std.codec.take_with(batch_raw, mut at, r.codec) ?=> |_| Decode,
+                            )
+                        }
+                        if at != cnt * stride {
+                            return Error(Decode)
+                        }
+                        base += cnt
+                    }
+                    return Ok(take out)
+                }
+                let block = 256u64
+                if plan.all_fast {
+                    let mut cursors: List[u64] = list.with_capacity(block)
+                    list.fill(mut cursors, block, 0u64)
+                    let mut batch_raw: Bytes = list.with_capacity(block * 96)
+                    let mut base = 0u64
+                    while base < g.rows {
+                        let cnt = order.min(block, g.rows - base)
+                        let total = assemble_var_block(
+                            plan,
+                            ops,
+                            decoded,
+                            base,
+                            cnt,
+                            mut cursors,
+                            mut batch_raw,
+                        )
+                        let mut at = 0u64
+                        for _ in 0u64 .. cnt {
+                            list.push(
+                                mut out,
+                                std.codec.take_with(batch_raw, mut at, r.codec) ?=> |_| Decode,
+                            )
+                        }
+                        if at != total {
+                            return Error(Decode)
+                        }
+                        base += cnt
+                    }
+                    return Ok(take out)
+                }
+                let mut batch_raw: Bytes = list.with_capacity(block * 96)
+                let mut base = 0u64
+                while base < g.rows {
+                    let cnt = order.min(block, g.rows - base)
+                    list.clear(mut batch_raw)
+                    for row_i in base .. base + cnt {
+                        assemble_row_plan(plan, ops, decoded, row_i, mut batch_raw)?
+                    }
+                    let mut at = 0u64
+                    for _ in 0u64 .. cnt {
+                        list.push(
+                            mut out,
+                            std.codec.take_with(batch_raw, mut at, r.codec) ?=> |_| Decode,
+                        )
+                    }
+                    if at != list.len(batch_raw) {
+                        return Error(Decode)
+                    }
+                    base += cnt
+                }
+                return Ok(take out)
+            }
+            let Some(filter) = p.filter else {
+                return Error(Decode)
+            }
+            let cp = compile_pred(filter, names)
+            let mut out: List[T] = list.new()
+            let mut raw: Bytes = list.with_capacity(128)
+            for row_i in 0u64 .. g.rows {
+                if holds_bufs(cp, decoded, row_i) {
+                    list.clear(mut raw)
+                    assemble_row_plan(plan, ops, decoded, row_i, mut raw)?
+                    let mut at = 0u64
+                    list.push(mut out, std.codec.take_with(raw, mut at, r.codec) ?=> |_| Decode)
+                    if at != list.len(raw) {
+                        return Error(Decode)
+                    }
+                }
+            }
+            return Ok(take out)
+        }
+    }
     let b = read_group(f, p, n, fetch, l)?
     decode_batch(r, b)
 }
