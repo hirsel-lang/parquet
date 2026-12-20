@@ -44,6 +44,7 @@ pkg_v1.Package(
             ("laws/typed_laws.hirsel", "parquet"),
             ("laws/format_laws.hirsel", "parquet"),
             ("laws/parallel_laws.hirsel", "parquet"),
+            ("laws/columnar_laws.hirsel", "parquet"),
         ],
         root_limit: Some(268435456),
         grants: [Tasks],

@@ -14,6 +14,11 @@ const PAR_CONN_BYTES: u64 = 65536
 
 const PAR_NONE_SLOT: u64 = 0xffffffffffffffffu64
 
+// Batch consecutive ready row groups up to 4 MiB before calling `emit()`
+// while workers are still active so small groups don't stall coordinator
+// dispatch behind per-group disk writes.
+const PAR_EMIT_COALESCE_BYTES: u64 = 4194304
+
 type FaultMsg: shareable + cross {
     tag: u8,
     text: String,
@@ -432,12 +437,19 @@ fn gen_write_worker[T: codec, C: shareable + cross](take init: GenWriteInit[T, C
     }
     // Clear the initial PAR1 magic; coordinator writes the single file header.
     list.clear(mut tbl.writer.out)
+    let mut prev_out_len = 0u64
     loop {
         let g = match conn.receive(rx) {
             Ok(idx) => idx,
             Error(_) => break,
         }
         list.clear(mut tbl.writer.out)
+        if prev_out_len > list.capacity(tbl.writer.out) {
+            list.reserve(mut tbl.writer.out, prev_out_len)
+        }
+        if g == 0 {
+            list.append(mut tbl.writer.out, b"PAR1")
+        }
         list.clear(mut tbl.writer.groups)
         tbl.writer.flushed = 0
         tbl.writer.total_rows = 0
@@ -457,6 +469,7 @@ fn gen_write_worker[T: codec, C: shareable + cross](take init: GenWriteInit[T, C
         match filled {
             Ok(()) => {
                 flush_group(mut tbl.writer)
+                prev_out_len = list.len(tbl.writer.out)
                 let out_bytes = replace(mut tbl.writer.out, list.new())
                 let enc = pack_encoded_groups(take out_bytes, tbl.writer.groups)
                 list.clear(mut tbl.writer.groups)
@@ -500,8 +513,6 @@ fn write_groups_serial[T: codec, C: shareable + cross](
     for (k, v) in notes {
         table_note(mut t, clone(k), clone(v))
     }
-    let head = table_release(mut t)
-    emit(head)?
     for g in 0u64 .. groups {
         fill(
             g,
@@ -511,9 +522,11 @@ fn write_groups_serial[T: codec, C: shareable + cross](
             },
         )?
         flush_group(mut t.writer)
-        let chunk = table_release(mut t)
-        if list.len(chunk) > 0 {
-            emit(chunk)?
+        if g + 1 < groups {
+            let chunk = table_release(mut t)
+            if list.len(chunk) > 0 {
+                emit(chunk)?
+            }
         }
     }
     let total = table_rows(t)
@@ -572,6 +585,7 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
     let mut total_rows = 0u64
     let mut failed: Option[Fault] = None
     let mut fell_back_serial = false
+    let mut footer_emitted = false
     {
         {
             let rtx = take res_tx
@@ -619,8 +633,8 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
             for _ in 0u64 .. groups {
                 list.push(mut ready, None)
             }
-            let mut header_emitted = false
-            let mut flushed = 4u64
+            let mut emit_buf: Bytes = list.new()
+            let mut flushed = 0u64
             let mut next_send = 0u64
             let mut next_emit = 0u64
             let mut in_flight = 0u64
@@ -695,50 +709,122 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
                         Error(_) => break,
                     }
                 }
-                while next_emit < groups {
-                    if first_err_idx <= next_emit {
-                        failed = replace(mut first_err, None)
-                        break
-                    }
-                    let Some(take sh) = replace(mut ready[next_emit], None) else {
-                        break
-                    }
-                    next_emit += 1
-                    // Dispatch idle workers before emit() so disk I/O overlaps with encoding.
-                    while list.len(idle) > 0
-                        && next_send < groups
-                        && next_send < first_err_idx
-                        && (next_send - next_emit) < window {
-                        let w = option.unwrap(list.pop(mut idle))
-                        let Some(wtx) = txs[w] else {
-                            failed = Some(Decode)
+                if first_err_idx <= next_emit {
+                    failed = replace(mut first_err, None)
+                    break
+                }
+                if option.is_some(ready[next_emit]) {
+                    let mut run_end = next_emit
+                    let mut run_bytes = 0u64
+                    while run_end < groups && run_end < first_err_idx {
+                        let Some(ref_sh) = ready[run_end] else {
                             break
                         }
-                        if let Error(_) = conn.send(wtx, next_send) {
-                            failed = Some(Decode)
+                        run_bytes += list.len(ref_sh.bytes)
+                        run_end += 1
+                    }
+                    let run_count = run_end - next_emit
+                    let is_final = run_end == groups && first_err_idx == groups
+                    let need_emit = is_final
+                        || in_flight == 0
+                        || run_bytes >= PAR_EMIT_COALESCE_BYTES
+                        || ((next_send - next_emit) >= window && list.len(idle) > 0)
+                        || (run_end == first_err_idx && option.is_some(first_err))
+                    if !need_emit {
+                        ()
+                    } else if run_count == 1 && !is_final {
+                        let sh = option.unwrap(replace(mut ready[next_emit], None))
+                        next_emit += 1
+                        // Dispatch idle workers before emit() so disk I/O overlaps with encoding.
+                        while list.len(idle) > 0
+                            && next_send < groups
+                            && next_send < first_err_idx
+                            && (next_send - next_emit) < window {
+                            let w = option.unwrap(list.pop(mut idle))
+                            let Some(wtx) = txs[w] else {
+                                failed = Some(Decode)
+                                break
+                            }
+                            if let Error(_) = conn.send(wtx, next_send) {
+                                failed = Some(Decode)
+                                break
+                            }
+                            next_send += 1
+                            in_flight += 1
+                        }
+                        if option.is_some(failed) {
                             break
                         }
-                        next_send += 1
-                        in_flight += 1
-                    }
-                    if option.is_some(failed) {
-                        break
-                    }
-                    if !header_emitted {
-                        header_emitted = true
-                        if let Error(take f) = emit(b"PAR1") {
-                            failed = Some(take f)
+                        total_rows += unpack_encoded_groups(sh, num_cols, flushed, mut all_groups)
+                        if list.len(sh.bytes) > 0 {
+                            flushed += list.len(sh.bytes)
+                            if let Error(take f) = emit(sh.bytes) {
+                                failed = Some(take f)
+                                break
+                            }
+                        }
+                    } else {
+                        list.clear(mut emit_buf)
+                        if run_bytes > list.capacity(emit_buf) {
+                            list.reserve(mut emit_buf, run_bytes)
+                        }
+                        while next_emit < run_end {
+                            let sh = option.unwrap(replace(mut ready[next_emit], None))
+                            next_emit += 1
+                            total_rows += unpack_encoded_groups(
+                                sh,
+                                num_cols,
+                                flushed,
+                                mut all_groups,
+                            )
+                            if list.len(sh.bytes) > 0 {
+                                flushed += list.len(sh.bytes)
+                                list.append(mut emit_buf, sh.bytes)
+                            }
+                        }
+                        // Dispatch idle workers before coalesced emit().
+                        while list.len(idle) > 0
+                            && next_send < groups
+                            && next_send < first_err_idx
+                            && (next_send - next_emit) < window {
+                            let w = option.unwrap(list.pop(mut idle))
+                            let Some(wtx) = txs[w] else {
+                                failed = Some(Decode)
+                                break
+                            }
+                            if let Error(_) = conn.send(wtx, next_send) {
+                                failed = Some(Decode)
+                                break
+                            }
+                            next_send += 1
+                            in_flight += 1
+                        }
+                        if option.is_some(failed) {
                             break
                         }
-                    }
-                    total_rows += unpack_encoded_groups(sh, num_cols, flushed, mut all_groups)
-                    if list.len(sh.bytes) > 0 {
-                        flushed += list.len(sh.bytes)
-                        if let Error(take f) = emit(sh.bytes) {
-                            failed = Some(take f)
-                            break
+                        if is_final {
+                            let tail = build_footer_tail(
+                                cols,
+                                all_groups,
+                                compression_codec_id(compression),
+                                total_rows,
+                                make_notes_list(notes),
+                            )
+                            list.append(mut emit_buf, tail)
+                            footer_emitted = true
+                        }
+                        if list.len(emit_buf) > 0 {
+                            if let Error(take f) = emit(emit_buf) {
+                                failed = Some(take f)
+                                break
+                            }
                         }
                     }
+                }
+            }
+            if option.is_none(failed) {
+                if let Some(take f) = take first_err {
+                    failed = Some(take f)
                 }
             }
         }
@@ -761,14 +847,16 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
     if let Some(take f) = take failed {
         return Error(take f)
     }
-    let tail = build_footer_tail(
-        cols,
-        all_groups,
-        compression_codec_id(compression),
-        total_rows,
-        make_notes_list(notes),
-    )
-    emit(tail)?
+    if !footer_emitted {
+        let tail = build_footer_tail(
+            cols,
+            all_groups,
+            compression_codec_id(compression),
+            total_rows,
+            make_notes_list(notes),
+        )
+        emit(tail)?
+    }
     Ok(total_rows)
 }
 
@@ -1277,7 +1365,8 @@ fn submit_group_parallel(mut w: ParallelWriter) waits {
     }
     let active = list.len(w.txs)
     for c in 0u64 .. num_cols {
-        let moved = replace(mut w.cols[c], new_col_data(w.columns[c].kind))
+        let next_col = new_col_data_like(w.columns[c].kind, w.columns[c].nullable, w.cols[c])
+        let moved = replace(mut w.cols[c], take next_col)
         let sh = shared.new(take moved)
         let wid = w.rr
         w.rr = (w.rr + 1) % active
@@ -2445,9 +2534,10 @@ fn fold_group_local[T, C, A](
         let Some(cp) = meta.pred else {
             return Error(Decode)
         }
+        let mask = eval_pred_mask(cp, decoded, grp.rows)
         let mut raw: Bytes = list.with_capacity(128)
         for row_i in 0u64 .. grp.rows {
-            if holds_bufs(cp, decoded, row_i) {
+            if mask[row_i] != 0 {
                 list.clear(mut raw)
                 assemble_row_plan(gplan, ops, decoded, row_i, mut raw)?
                 let mut at = 0u64
@@ -3604,4 +3694,1289 @@ pub fn read_groups_parallel(
         return Error(take flt)
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Parallel zero-copy columnar write: write_column_groups_parallel
+// ---------------------------------------------------------------------------
+
+type ColGroupWriteInit[C: shareable + cross]: cross {
+    worker_id: u64,
+    schema: Shared[ColSchemaPack],
+    ctx: Shared[C],
+    fill: fn(u64, C, scoped fn(List[ColumnInput]) -> Result[(), Fault]) -> Result[(), Fault],
+    tx: Client[GenWriteRes],
+}
+
+fn col_group_write_worker[C: shareable + cross](take init: ColGroupWriteInit[C]) waits {
+    let ColGroupWriteInit(worker_id, schema, ctx, fill, tx) = take init
+    let Ok((take wtx, take rx)) = conn.new::[u64](1, bytes 1024) else {
+        return
+    }
+    if let Error(_) = conn.send(tx, GenWriteReady(worker_id, take wtx)) {
+        return
+    }
+    let columns = unpack_col_schema(schema)
+    let comp = unpack_compression(schema.compression)
+    let mut w = match writer(take columns, comp, 1u64) {
+        Ok(take wr) => take wr,
+        Error(e) => {
+            let msg = pack_fault(Rejected(e))
+            loop {
+                match conn.receive(rx) {
+                    Ok(g) => {
+                        let _ = conn.send(tx, GenWriteErr(worker_id, g, clone(msg)))
+                    },
+                    Error(_) => break,
+                }
+            }
+            return
+        },
+    }
+    list.clear(mut w.out)
+    let mut prev_out_len = 0u64
+    loop {
+        let g = match conn.receive(rx) {
+            Ok(idx) => idx,
+            Error(_) => break,
+        }
+        list.clear(mut w.out)
+        if prev_out_len > list.capacity(w.out) {
+            list.reserve(mut w.out, prev_out_len)
+        }
+        if g == 0 {
+            list.append(mut w.out, b"PAR1")
+        }
+        list.clear(mut w.groups)
+        w.flushed = 0
+        w.total_rows = 0
+        w.pending_rows = 0
+        w.pending_bytes = 0
+        w.cursor = 0
+        let filled = fill(
+            g,
+            ctx,
+            scoped fn(cols: List[ColumnInput]) -> Result[(), Fault] {
+                push_column_group(mut w, cols)
+            },
+        )
+        match filled {
+            Ok(()) => {
+                prev_out_len = list.len(w.out)
+                let out_bytes = replace(mut w.out, list.new())
+                let enc = pack_encoded_groups(take out_bytes, w.groups)
+                list.clear(mut w.groups)
+                let sh = shared.new(take enc)
+                if let Error(_) = conn.send(tx, GenWriteOk(worker_id, g, take sh)) {
+                    break
+                }
+            },
+            Error(take f) => {
+                let _ = conn.send(tx, GenWriteErr(worker_id, g, pack_fault(take f)))
+            },
+        }
+    }
+}
+
+fn write_column_groups_serial[C: shareable + cross](
+    columns: List[Column],
+    groups: u64,
+    compression: Compression,
+    notes: List[(String, String)],
+    ctx: C,
+    fill: fn(u64, C, scoped fn(List[ColumnInput]) -> Result[(), Fault]) -> Result[(), Fault],
+    emit: scoped fn(Bytes) -> Result[(), Fault] waits,
+) -> Result[u64, Fault] waits {
+    let mut w = writer(clone(columns), compression, 1u64) ?=> |e| Rejected(e)
+    for (k, v) in notes {
+        note(mut w, clone(k), clone(v))
+    }
+    for g in 0u64 .. groups {
+        fill(
+            g,
+            ctx,
+            scoped fn(cols: List[ColumnInput]) -> Result[(), Fault] {
+                push_column_group(mut w, cols)
+            },
+        )?
+        if g + 1 < groups {
+            let chunk = release(mut w)
+            if list.len(chunk) > 0 {
+                emit(chunk)?
+            }
+        }
+    }
+    let total = rows(w)
+    let tail = finish(take w)
+    emit(tail)?
+    Ok(total)
+}
+
+/// Writes `groups` independent columnar row groups in parallel across up to
+/// `workers` units, emitting file bytes in strict deterministic order
+/// `0 .. groups` (100% bit-for-bit identical to single-threaded `Writer` /
+/// `push_column_group` and `Table[T]` writes).
+///
+/// Each worker calls `fill(group_index, ctx, write)` where `write` borrows the
+/// caller's `List[ColumnInput]` without copying — supporting both zero-copy
+/// writes from in-RAM columnar tables and parallel columnar generation.
+pub fn write_column_groups_parallel[C: shareable + cross](
+    tasks: Tasks,
+    workers: u64,
+    columns: List[Column],
+    groups: u64,
+    compression: Compression,
+    notes: List[(String, String)],
+    take ctx: C,
+    fill: fn(u64, C, scoped fn(List[ColumnInput]) -> Result[(), Fault]) -> Result[(), Fault],
+    emit: scoped fn(Bytes) -> Result[(), Fault] waits,
+) -> Result[u64, Fault] waits {
+    let count = list.len(columns)
+    if count == 0 {
+        return Error(Rejected(NoColumns))
+    }
+    validate_compression(compression)?
+    let mut names: Map[String, bool] = map.new()
+    for col in columns {
+        if map.contains(names, col.name) {
+            return Error(Rejected(DuplicateName(clone(col.name))))
+        }
+        match col.kind {
+            Int(bits) if !valid_width(bits) => return Error(Rejected(Width(clone(col.name)))),
+            Uint(bits) if !valid_width(bits) => return Error(Rejected(Width(clone(col.name)))),
+            _ => (),
+        }
+        let _ = map.insert(mut names, clone(col.name), true)
+    }
+    let desired_workers = order.min(workers, groups)
+    let (plan_workers, worker_budget) = choose_pool_plan(desired_workers)
+    if plan_workers <= 1 || groups <= 1 {
+        return write_column_groups_serial(columns, groups, compression, notes, ctx, fill, emit)
+    }
+    let Ok(
+        (take res_tx, take res_rx),
+    ) = conn.new::[GenWriteRes](plan_workers * 2 + 2, bytes PAR_CONN_BYTES) else {
+        return write_column_groups_serial(columns, groups, compression, notes, ctx, fill, emit)
+    }
+    let schema_sh = shared.new(pack_col_schema(columns, compression))
+    let shared_ctx = shared.new(take ctx)
+    let worker_fn: fn(
+        take ColGroupWriteInit[C],
+    ) -> () waits = fn(take init: ColGroupWriteInit[C]) -> () waits {
+        col_group_write_worker::[C](take init)
+    }
+    let mut handles: List[Task[()]] = list.with_capacity(plan_workers)
+    let mut all_groups: List[Group] = list.with_capacity(groups)
+    let mut total_rows = 0u64
+    let mut failed: Option[Fault] = None
+    let mut fell_back_serial = false
+    let mut footer_emitted = false
+    {
+        {
+            let rtx = take res_tx
+            let mut budget = worker_budget
+            for w in 0u64 .. plan_workers {
+                let init = ColGroupWriteInit(
+                    worker_id: w,
+                    schema: shared.share(schema_sh),
+                    ctx: shared.share(shared_ctx),
+                    fill,
+                    tx: conn.client(rtx),
+                )
+                let rem = plan_workers - w
+                match spawn_worker_adaptive(tasks, rem, budget, take init, worker_fn) {
+                    Some((take h, used_budget)) => {
+                        budget = used_budget
+                        list.push(mut handles, take h)
+                    },
+                    None => break,
+                }
+            }
+        }
+        let spawned = list.len(handles)
+        let mut txs: List[Option[Client[u64]]] = list.with_capacity(spawned)
+        for _ in 0u64 .. spawned {
+            list.push(mut txs, None)
+        }
+        let mut idle: List[u64] = list.with_capacity(spawned)
+        for _ in 0u64 .. spawned {
+            match conn.receive(res_rx) {
+                Ok(GenWriteReady(w, take wtx)) => {
+                    txs[w] = Some(take wtx)
+                    list.push(mut idle, w)
+                },
+                _ => break,
+            }
+        }
+        let active = list.len(idle)
+        if active == 0 {
+            fell_back_serial = true
+        } else {
+            let window = order.min(active * 2, active + 8)
+            let mut ready: List[Option[Shared[EncodedGroups]]] = list.with_capacity(groups)
+            for _ in 0u64 .. groups {
+                list.push(mut ready, None)
+            }
+            let mut emit_buf: Bytes = list.new()
+            let mut flushed = 0u64
+            let mut next_send = 0u64
+            let mut next_emit = 0u64
+            let mut in_flight = 0u64
+            let mut first_err_idx = groups
+            let mut first_err: Option[Fault] = None
+            while !option.is_some(failed) && next_emit < groups {
+                if first_err_idx <= next_emit {
+                    failed = replace(mut first_err, None)
+                    break
+                }
+                while list.len(idle) > 0
+                    && next_send < groups
+                    && next_send < first_err_idx
+                    && (next_send - next_emit) < window {
+                    let w = option.unwrap(list.pop(mut idle))
+                    let Some(wtx) = txs[w] else {
+                        failed = Some(Decode)
+                        break
+                    }
+                    if let Error(_) = conn.send(wtx, next_send) {
+                        failed = Some(Decode)
+                        break
+                    }
+                    next_send += 1
+                    in_flight += 1
+                }
+                if option.is_some(failed) || in_flight == 0 {
+                    break
+                }
+                match conn.receive(res_rx) {
+                    Ok(GenWriteReady(w, take wtx)) => {
+                        txs[w] = Some(take wtx)
+                        list.push(mut idle, w)
+                    },
+                    Ok(GenWriteOk(w, g, take sh)) => {
+                        in_flight -= 1
+                        list.push(mut idle, w)
+                        ready[g] = Some(take sh)
+                    },
+                    Ok(GenWriteErr(w, g, take fm)) => {
+                        in_flight -= 1
+                        list.push(mut idle, w)
+                        if g < first_err_idx {
+                            first_err_idx = g
+                            first_err = Some(unpack_fault(take fm))
+                        }
+                    },
+                    Error(_) => {
+                        failed = Some(Decode)
+                        break
+                    },
+                }
+                loop {
+                    match conn.try_receive(res_rx) {
+                        Ok(GenWriteReady(w, take wtx)) => {
+                            txs[w] = Some(take wtx)
+                            list.push(mut idle, w)
+                        },
+                        Ok(GenWriteOk(w, g, take sh)) => {
+                            in_flight -= 1
+                            list.push(mut idle, w)
+                            ready[g] = Some(take sh)
+                        },
+                        Ok(GenWriteErr(w, g, take fm)) => {
+                            in_flight -= 1
+                            list.push(mut idle, w)
+                            if g < first_err_idx {
+                                first_err_idx = g
+                                first_err = Some(unpack_fault(take fm))
+                            }
+                        },
+                        Error(_) => break,
+                    }
+                }
+                if first_err_idx <= next_emit {
+                    failed = replace(mut first_err, None)
+                    break
+                }
+                if option.is_some(ready[next_emit]) {
+                    let mut run_end = next_emit
+                    let mut run_bytes = 0u64
+                    while run_end < groups && run_end < first_err_idx {
+                        let Some(ref_sh) = ready[run_end] else {
+                            break
+                        }
+                        run_bytes += list.len(ref_sh.bytes)
+                        run_end += 1
+                    }
+                    let run_count = run_end - next_emit
+                    let is_final = run_end == groups && first_err_idx == groups
+                    let need_emit = is_final
+                        || in_flight == 0
+                        || run_bytes >= PAR_EMIT_COALESCE_BYTES
+                        || ((next_send - next_emit) >= window && list.len(idle) > 0)
+                        || (run_end == first_err_idx && option.is_some(first_err))
+                    if !need_emit {
+                        ()
+                    } else if run_count == 1 && !is_final {
+                        let sh = option.unwrap(replace(mut ready[next_emit], None))
+                        next_emit += 1
+                        while list.len(idle) > 0
+                            && next_send < groups
+                            && next_send < first_err_idx
+                            && (next_send - next_emit) < window {
+                            let w = option.unwrap(list.pop(mut idle))
+                            let Some(wtx) = txs[w] else {
+                                failed = Some(Decode)
+                                break
+                            }
+                            if let Error(_) = conn.send(wtx, next_send) {
+                                failed = Some(Decode)
+                                break
+                            }
+                            next_send += 1
+                            in_flight += 1
+                        }
+                        if option.is_some(failed) {
+                            break
+                        }
+                        total_rows += unpack_encoded_groups(sh, count, flushed, mut all_groups)
+                        if list.len(sh.bytes) > 0 {
+                            flushed += list.len(sh.bytes)
+                            if let Error(take f) = emit(sh.bytes) {
+                                failed = Some(take f)
+                                break
+                            }
+                        }
+                    } else {
+                        list.clear(mut emit_buf)
+                        if run_bytes > list.capacity(emit_buf) {
+                            list.reserve(mut emit_buf, run_bytes)
+                        }
+                        while next_emit < run_end {
+                            let sh = option.unwrap(replace(mut ready[next_emit], None))
+                            next_emit += 1
+                            total_rows += unpack_encoded_groups(sh, count, flushed, mut all_groups)
+                            if list.len(sh.bytes) > 0 {
+                                flushed += list.len(sh.bytes)
+                                list.append(mut emit_buf, sh.bytes)
+                            }
+                        }
+                        while list.len(idle) > 0
+                            && next_send < groups
+                            && next_send < first_err_idx
+                            && (next_send - next_emit) < window {
+                            let w = option.unwrap(list.pop(mut idle))
+                            let Some(wtx) = txs[w] else {
+                                failed = Some(Decode)
+                                break
+                            }
+                            if let Error(_) = conn.send(wtx, next_send) {
+                                failed = Some(Decode)
+                                break
+                            }
+                            next_send += 1
+                            in_flight += 1
+                        }
+                        if option.is_some(failed) {
+                            break
+                        }
+                        if is_final {
+                            let tail = build_footer_tail(
+                                columns,
+                                all_groups,
+                                compression_codec_id(compression),
+                                total_rows,
+                                make_notes_list(notes),
+                            )
+                            list.append(mut emit_buf, tail)
+                            footer_emitted = true
+                        }
+                        if list.len(emit_buf) > 0 {
+                            if let Error(take f) = emit(emit_buf) {
+                                failed = Some(take f)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if option.is_none(failed) {
+                if let Some(take f) = take first_err {
+                    failed = Some(take f)
+                }
+            }
+        }
+        list.clear(mut txs)
+    }
+    for take h in take handles {
+        let _ = task.join(take h)
+    }
+    if fell_back_serial {
+        return write_column_groups_serial::[C](
+            columns,
+            groups,
+            compression,
+            notes,
+            shared_ctx,
+            fill,
+            emit,
+        )
+    }
+    if let Some(take f) = take failed {
+        return Error(take f)
+    }
+    if !footer_emitted {
+        let tail = build_footer_tail(
+            columns,
+            all_groups,
+            compression_codec_id(compression),
+            total_rows,
+            make_notes_list(notes),
+        )
+        emit(tail)?
+    }
+    Ok(total_rows)
+}
+
+// ---------------------------------------------------------------------------
+// Parallel zero-copy whole-table columnar write: write_columns_parallel
+// ---------------------------------------------------------------------------
+
+type ColSliceMsg: cross = ColSliceAdd(Shared[ColumnInput]) | ColSliceRun(u64)
+
+type ColSliceWriteInit: cross {
+    worker_id: u64,
+    schema: Shared[ColSchemaPack],
+    num_cols: u64,
+    total_rows: u64,
+    group_rows: u64,
+    tx: Client[ColSliceRes],
+}
+
+type ColSliceRes: cross =
+    ColSliceReady(u64, Client[ColSliceMsg])
+    | ColSliceOk(u64, u64, Shared[EncodedGroups])
+    | ColSliceErr(u64, u64, FaultMsg)
+
+fn col_slice_write_worker(take init: ColSliceWriteInit) waits {
+    let ColSliceWriteInit(worker_id, schema, num_cols, total_rows, group_rows, tx) = take init
+    let Ok(
+        (take wtx, take rx),
+    ) = conn.new::[ColSliceMsg](order.max(num_cols + 2, 4u64), bytes PAR_CONN_BYTES) else {
+        return
+    }
+    if let Error(_) = conn.send(tx, ColSliceReady(worker_id, take wtx)) {
+        return
+    }
+    let columns = unpack_col_schema(schema)
+    let comp = unpack_compression(schema.compression)
+    let mut page_comp = match comp {
+        Uncompressed => PlainPages,
+        Zstd(lv) => {
+            let checked = option.unwrap(std.zstd.checked_level(lv))
+            let profile = std.zstd.Profile(level: checked, window_log: 18, checksum: true)
+            let encoder = result.unwrap(std.zstd.try_encoder(profile, 0x7fffffff))
+            ZstdPages(take encoder)
+        },
+    }
+    let mut cols: List[Shared[ColumnInput]] = list.with_capacity(num_cols)
+    let mut page_buf: Bytes = list.new()
+    let mut zstd_buf: Bytes = list.new()
+    let mut out: Bytes = list.new()
+    let mut prev_out_len = 0u64
+    loop {
+        let g = match conn.receive(rx) {
+            Ok(ColSliceAdd(take csh)) => {
+                list.push(mut cols, take csh)
+                continue
+            },
+            Ok(ColSliceRun(idx)) => idx,
+            Error(_) => break,
+        }
+        let row_lo = g * group_rows
+        let row_hi = order.min(total_rows, row_lo + group_rows)
+        let mut nulls: List[u64] = list.with_capacity(num_cols)
+        let mut range_err: Option[Fault] = None
+        for i in 0u64 .. num_cols {
+            match validate_column_input_range(columns[i], cols[i], row_lo, row_hi) {
+                Ok(nu) => list.push(mut nulls, nu),
+                Error(take f) => {
+                    range_err = Some(take f)
+                    break
+                },
+            }
+        }
+        if let Some(take f) = take range_err {
+            let _ = conn.send(tx, ColSliceErr(worker_id, g, pack_fault(take f)))
+            continue
+        }
+        list.clear(mut out)
+        if prev_out_len > list.capacity(out) {
+            list.reserve(mut out, prev_out_len)
+        }
+        if g == 0 {
+            list.append(mut out, b"PAR1")
+        }
+        let mut chunks: List[Chunk] = list.with_capacity(num_cols)
+        for i in 0u64 .. num_cols {
+            let ck = write_chunk_input_range(
+                mut out,
+                0u64,
+                columns[i],
+                cols[i],
+                row_lo,
+                row_hi,
+                nulls[i],
+                mut page_comp,
+                mut page_buf,
+                mut zstd_buf,
+            )
+            list.push(mut chunks, take ck)
+        }
+        let mut grp_list: List[Group] = list.with_capacity(1)
+        list.push(mut grp_list, Group(rows: row_hi - row_lo, chunks: take chunks))
+        prev_out_len = list.len(out)
+        let out_bytes = replace(mut out, list.new())
+        let enc = pack_encoded_groups(take out_bytes, grp_list)
+        let sh = shared.new(take enc)
+        if let Error(_) = conn.send(tx, ColSliceOk(worker_id, g, take sh)) {
+            break
+        }
+    }
+}
+
+fn write_columns_serial_emit(
+    columns: List[Column],
+    compression: Compression,
+    group_rows: u64,
+    notes: List[(String, String)],
+    cols: List[ColumnInput],
+    total_rows: u64,
+    emit: scoped fn(Bytes) -> Result[(), Fault] waits,
+) -> Result[u64, Fault] waits {
+    let mut w = writer(clone(columns), compression, group_rows) ?=> |e| Rejected(e)
+    for (k, v) in notes {
+        note(mut w, clone(k), clone(v))
+    }
+    let n = list.len(columns)
+    let mut row_lo = 0u64
+    while row_lo < total_rows {
+        let row_hi = order.min(total_rows, row_lo + group_rows)
+        let nulls = validate_column_group_range(w.columns, cols, row_lo, row_hi)?
+        let mut chunks: List[Chunk] = list.with_capacity(n)
+        for i in 0u64 .. n {
+            let chunk = write_chunk_input_range(
+                mut w.out,
+                w.flushed,
+                w.columns[i],
+                cols[i],
+                row_lo,
+                row_hi,
+                nulls[i],
+                mut w.compression,
+                mut w.page_buf,
+                mut w.zstd_buf,
+            )
+            list.push(mut chunks, take chunk)
+        }
+        list.push(mut w.groups, Group(rows: row_hi - row_lo, chunks: take chunks))
+        w.total_rows += row_hi - row_lo
+        row_lo = row_hi
+        if row_lo < total_rows {
+            let chunk = release(mut w)
+            if list.len(chunk) > 0 {
+                emit(chunk)?
+            }
+        }
+    }
+    let tail = finish(take w)
+    emit(tail)?
+    Ok(total_rows)
+}
+
+fn write_columns_serial_shared_emit(
+    columns: List[Column],
+    compression: Compression,
+    group_rows: u64,
+    notes: List[(String, String)],
+    cols: List[Shared[ColumnInput]],
+    total_rows: u64,
+    emit: scoped fn(Bytes) -> Result[(), Fault] waits,
+) -> Result[u64, Fault] waits {
+    let mut w = writer(clone(columns), compression, group_rows) ?=> |e| Rejected(e)
+    for (k, v) in notes {
+        note(mut w, clone(k), clone(v))
+    }
+    let n = list.len(columns)
+    let mut row_lo = 0u64
+    while row_lo < total_rows {
+        let row_hi = order.min(total_rows, row_lo + group_rows)
+        let mut nulls: List[u64] = list.with_capacity(n)
+        for i in 0u64 .. n {
+            list.push(
+                mut nulls,
+                validate_column_input_range(w.columns[i], cols[i], row_lo, row_hi)?,
+            )
+        }
+        let mut chunks: List[Chunk] = list.with_capacity(n)
+        for i in 0u64 .. n {
+            let chunk = write_chunk_input_range(
+                mut w.out,
+                w.flushed,
+                w.columns[i],
+                cols[i],
+                row_lo,
+                row_hi,
+                nulls[i],
+                mut w.compression,
+                mut w.page_buf,
+                mut w.zstd_buf,
+            )
+            list.push(mut chunks, take chunk)
+        }
+        list.push(mut w.groups, Group(rows: row_hi - row_lo, chunks: take chunks))
+        w.total_rows += row_hi - row_lo
+        row_lo = row_hi
+        if row_lo < total_rows {
+            let chunk = release(mut w)
+            if list.len(chunk) > 0 {
+                emit(chunk)?
+            }
+        }
+    }
+    let tail = finish(take w)
+    emit(tail)?
+    Ok(total_rows)
+}
+
+/// Writes an in-RAM columnar table `cols` in parallel across up to `workers`
+/// units with zero copies of the input columns, slicing `0 .. total_rows` into
+/// deterministic row groups of `group_rows`. Output bytes are 100% bit-for-bit
+/// identical to `write_columns`, `write_groups_parallel`, and `Table[T]`.
+pub fn write_columns_parallel(
+    tasks: Tasks,
+    workers: u64,
+    columns: List[Column],
+    compression: Compression,
+    group_rows: u64,
+    notes: List[(String, String)],
+    take cols: List[ColumnInput],
+    emit: scoped fn(Bytes) -> Result[(), Fault] waits,
+) -> Result[u64, Fault] waits {
+    let count = list.len(columns)
+    if count == 0 {
+        return Error(Rejected(NoColumns))
+    }
+    if group_rows == 0 || group_rows > 0x7fffffff {
+        return Error(Rejected(GroupRows))
+    }
+    validate_compression(compression)?
+    let mut names: Map[String, bool] = map.new()
+    for col in columns {
+        if map.contains(names, col.name) {
+            return Error(Rejected(DuplicateName(clone(col.name))))
+        }
+        match col.kind {
+            Int(bits) if !valid_width(bits) => return Error(Rejected(Width(clone(col.name)))),
+            Uint(bits) if !valid_width(bits) => return Error(Rejected(Width(clone(col.name)))),
+            _ => (),
+        }
+        let _ = map.insert(mut names, clone(col.name), true)
+    }
+    let total_rows = validate_column_inputs_shape(columns, cols)?
+    let groups = if total_rows == 0 {
+        0u64
+    } else {
+        (total_rows + group_rows - 1) / group_rows
+    }
+    let desired_workers = order.min(workers, groups)
+    let (plan_workers, worker_budget) = choose_pool_plan(desired_workers)
+    if plan_workers <= 1 || groups <= 1 {
+        return write_columns_serial_emit(
+            columns,
+            compression,
+            group_rows,
+            notes,
+            cols,
+            total_rows,
+            emit,
+        )
+    }
+    let Ok(
+        (take res_tx, take res_rx),
+    ) = conn.new::[ColSliceRes](plan_workers * 2 + 2, bytes PAR_CONN_BYTES) else {
+        return write_columns_serial_emit(
+            columns,
+            compression,
+            group_rows,
+            notes,
+            cols,
+            total_rows,
+            emit,
+        )
+    }
+    let schema_sh = shared.new(pack_col_schema(columns, compression))
+    let mut col_shs: List[Shared[ColumnInput]] = list.with_capacity(count)
+    for take c in take cols {
+        list.push(mut col_shs, shared.new(take c))
+    }
+    let mut handles: List[Task[()]] = list.with_capacity(plan_workers)
+    let mut all_groups: List[Group] = list.with_capacity(groups)
+    let mut written_rows = 0u64
+    let mut failed: Option[Fault] = None
+    let mut fell_back_serial = false
+    let mut footer_emitted = false
+    {
+        {
+            let rtx = take res_tx
+            let mut budget = worker_budget
+            for w in 0u64 .. plan_workers {
+                let init = ColSliceWriteInit(
+                    worker_id: w,
+                    schema: shared.share(schema_sh),
+                    num_cols: count,
+                    total_rows,
+                    group_rows,
+                    tx: conn.client(rtx),
+                )
+                let rem = plan_workers - w
+                match spawn_worker_adaptive(tasks, rem, budget, take init, col_slice_write_worker) {
+                    Some((take h, used_budget)) => {
+                        budget = used_budget
+                        list.push(mut handles, take h)
+                    },
+                    None => break,
+                }
+            }
+        }
+        let spawned = list.len(handles)
+        let mut txs: List[Option[Client[ColSliceMsg]]] = list.with_capacity(spawned)
+        for _ in 0u64 .. spawned {
+            list.push(mut txs, None)
+        }
+        let mut idle: List[u64] = list.with_capacity(spawned)
+        for _ in 0u64 .. spawned {
+            match conn.receive(res_rx) {
+                Ok(ColSliceReady(w, take wtx)) => {
+                    let mut ok_init = true
+                    for i in 0u64 .. count {
+                        if let Error(_) = conn.send(wtx, ColSliceAdd(shared.share(col_shs[i]))) {
+                            ok_init = false
+                            break
+                        }
+                    }
+                    if ok_init {
+                        txs[w] = Some(take wtx)
+                        list.push(mut idle, w)
+                    }
+                },
+                _ => break,
+            }
+        }
+        let active = list.len(idle)
+        if active == 0 {
+            fell_back_serial = true
+        } else {
+            let window = order.min(active * 2, active + 8)
+            let mut ready: List[Option[Shared[EncodedGroups]]] = list.with_capacity(groups)
+            for _ in 0u64 .. groups {
+                list.push(mut ready, None)
+            }
+            let mut emit_buf: Bytes = list.new()
+            let mut flushed = 0u64
+            let mut next_send = 0u64
+            let mut next_emit = 0u64
+            let mut in_flight = 0u64
+            let mut first_err_idx = groups
+            let mut first_err: Option[Fault] = None
+            while !option.is_some(failed) && next_emit < groups {
+                if first_err_idx <= next_emit {
+                    failed = replace(mut first_err, None)
+                    break
+                }
+                while list.len(idle) > 0
+                    && next_send < groups
+                    && next_send < first_err_idx
+                    && (next_send - next_emit) < window {
+                    let w = option.unwrap(list.pop(mut idle))
+                    let Some(wtx) = txs[w] else {
+                        failed = Some(Decode)
+                        break
+                    }
+                    if let Error(_) = conn.send(wtx, ColSliceRun(next_send)) {
+                        failed = Some(Decode)
+                        break
+                    }
+                    next_send += 1
+                    in_flight += 1
+                }
+                if option.is_some(failed) || in_flight == 0 {
+                    break
+                }
+                match conn.receive(res_rx) {
+                    Ok(ColSliceReady(_, _)) => (),
+                    Ok(ColSliceOk(w, g, take sh)) => {
+                        in_flight -= 1
+                        list.push(mut idle, w)
+                        ready[g] = Some(take sh)
+                    },
+                    Ok(ColSliceErr(w, g, take fm)) => {
+                        in_flight -= 1
+                        list.push(mut idle, w)
+                        if g < first_err_idx {
+                            first_err_idx = g
+                            first_err = Some(unpack_fault(take fm))
+                        }
+                    },
+                    Error(_) => {
+                        failed = Some(Decode)
+                        break
+                    },
+                }
+                loop {
+                    match conn.try_receive(res_rx) {
+                        Ok(ColSliceReady(_, _)) => (),
+                        Ok(ColSliceOk(w, g, take sh)) => {
+                            in_flight -= 1
+                            list.push(mut idle, w)
+                            ready[g] = Some(take sh)
+                        },
+                        Ok(ColSliceErr(w, g, take fm)) => {
+                            in_flight -= 1
+                            list.push(mut idle, w)
+                            if g < first_err_idx {
+                                first_err_idx = g
+                                first_err = Some(unpack_fault(take fm))
+                            }
+                        },
+                        Error(_) => break,
+                    }
+                }
+                if first_err_idx <= next_emit {
+                    failed = replace(mut first_err, None)
+                    break
+                }
+                if option.is_some(ready[next_emit]) {
+                    let mut run_end = next_emit
+                    let mut run_bytes = 0u64
+                    while run_end < groups && run_end < first_err_idx {
+                        let Some(ref_sh) = ready[run_end] else {
+                            break
+                        }
+                        run_bytes += list.len(ref_sh.bytes)
+                        run_end += 1
+                    }
+                    let run_count = run_end - next_emit
+                    let is_final = run_end == groups && first_err_idx == groups
+                    let need_emit = is_final
+                        || in_flight == 0
+                        || run_bytes >= PAR_EMIT_COALESCE_BYTES
+                        || ((next_send - next_emit) >= window && list.len(idle) > 0)
+                        || (run_end == first_err_idx && option.is_some(first_err))
+                    if !need_emit {
+                        ()
+                    } else if run_count == 1 && !is_final {
+                        let sh = option.unwrap(replace(mut ready[next_emit], None))
+                        next_emit += 1
+                        while list.len(idle) > 0
+                            && next_send < groups
+                            && next_send < first_err_idx
+                            && (next_send - next_emit) < window {
+                            let w = option.unwrap(list.pop(mut idle))
+                            let Some(wtx) = txs[w] else {
+                                failed = Some(Decode)
+                                break
+                            }
+                            if let Error(_) = conn.send(wtx, ColSliceRun(next_send)) {
+                                failed = Some(Decode)
+                                break
+                            }
+                            next_send += 1
+                            in_flight += 1
+                        }
+                        if option.is_some(failed) {
+                            break
+                        }
+                        written_rows += unpack_encoded_groups(sh, count, flushed, mut all_groups)
+                        if list.len(sh.bytes) > 0 {
+                            flushed += list.len(sh.bytes)
+                            if let Error(take f) = emit(sh.bytes) {
+                                failed = Some(take f)
+                                break
+                            }
+                        }
+                    } else {
+                        list.clear(mut emit_buf)
+                        if run_bytes > list.capacity(emit_buf) {
+                            list.reserve(mut emit_buf, run_bytes)
+                        }
+                        while next_emit < run_end {
+                            let sh = option.unwrap(replace(mut ready[next_emit], None))
+                            next_emit += 1
+                            written_rows += unpack_encoded_groups(
+                                sh,
+                                count,
+                                flushed,
+                                mut all_groups,
+                            )
+                            if list.len(sh.bytes) > 0 {
+                                flushed += list.len(sh.bytes)
+                                list.append(mut emit_buf, sh.bytes)
+                            }
+                        }
+                        while list.len(idle) > 0
+                            && next_send < groups
+                            && next_send < first_err_idx
+                            && (next_send - next_emit) < window {
+                            let w = option.unwrap(list.pop(mut idle))
+                            let Some(wtx) = txs[w] else {
+                                failed = Some(Decode)
+                                break
+                            }
+                            if let Error(_) = conn.send(wtx, ColSliceRun(next_send)) {
+                                failed = Some(Decode)
+                                break
+                            }
+                            next_send += 1
+                            in_flight += 1
+                        }
+                        if option.is_some(failed) {
+                            break
+                        }
+                        if is_final {
+                            let tail = build_footer_tail(
+                                columns,
+                                all_groups,
+                                compression_codec_id(compression),
+                                written_rows,
+                                make_notes_list(notes),
+                            )
+                            list.append(mut emit_buf, tail)
+                            footer_emitted = true
+                        }
+                        if list.len(emit_buf) > 0 {
+                            if let Error(take f) = emit(emit_buf) {
+                                failed = Some(take f)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if option.is_none(failed) {
+                if let Some(take f) = take first_err {
+                    failed = Some(take f)
+                }
+            }
+        }
+        list.clear(mut txs)
+    }
+    for take h in take handles {
+        let _ = task.join(take h)
+    }
+    if fell_back_serial {
+        return write_columns_serial_shared_emit(
+            columns,
+            compression,
+            group_rows,
+            notes,
+            col_shs,
+            total_rows,
+            emit,
+        )
+    }
+    if let Some(take f) = take failed {
+        return Error(take f)
+    }
+    if !footer_emitted {
+        let tail = build_footer_tail(
+            columns,
+            all_groups,
+            compression_codec_id(compression),
+            written_rows,
+            make_notes_list(notes),
+        )
+        emit(tail)?
+    }
+    Ok(written_rows)
+}
+
+// ---------------------------------------------------------------------------
+// Parallel zero-copy columnar fold: fold_column_groups_parallel
+// ---------------------------------------------------------------------------
+
+type ColFoldInit[C: shareable + cross, A: cross]: cross {
+    worker_id: u64,
+    meta: Shared[ReadMeta],
+    ctx: Shared[C],
+    fold: fn(ColumnGroup, C) -> A,
+    tx: Client[FoldRes[A]],
+}
+
+fn col_fold_group_local[C, A](
+    meta: UnpackedReadMeta,
+    grp: GroupRawChunks,
+    ctx: C,
+    fold: fn(ColumnGroup, C) -> A,
+) -> Result[A, Fault] {
+    let decoded = decode_group_colbufs(meta, grp)?
+    let cg = make_column_group(
+        grp.group_idx,
+        grp.rows,
+        grp.all_pass,
+        meta.proj_count,
+        meta.fields,
+        take decoded,
+        meta.pred,
+    )?
+    Ok(fold(cg, ctx))
+}
+
+fn col_fold_worker[C: shareable + cross, A: cross](take init: ColFoldInit[C, A]) waits {
+    let ColFoldInit(worker_id, meta: meta_sh, ctx: ctx_sh, fold: fold_fn, tx) = take init
+    let Ok((take wtx, take rx)) = conn.new::[Shared[GroupRawChunks]](1, bytes PAR_CONN_BYTES) else {
+        return
+    }
+    if let Error(_) = conn.send(tx, FoldReady(worker_id, take wtx)) {
+        return
+    }
+    let meta = unpack_read_meta(meta_sh)
+    loop {
+        let gsh = match conn.receive(rx) {
+            Ok(take g) => take g,
+            Error(_) => break,
+        }
+        let pidx = gsh.plan_idx
+        match col_fold_group_local::[C, A](meta, gsh, ctx_sh, fold_fn) {
+            Ok(take acc) => {
+                if let Error(_) = conn.send(tx, FoldOk(worker_id, pidx, take acc)) {
+                    break
+                }
+            },
+            Error(take f) => {
+                if let Error(_) = conn.send(tx, FoldErr(worker_id, pidx, pack_fault(take f))) {
+                    break
+                }
+            },
+        }
+    }
+}
+
+fn fold_column_groups_serial[C, A](
+    f: File,
+    p: Plan,
+    meta: ReadMeta,
+    fetch: FetchWaits,
+    l: Limits,
+    ctx: C,
+    fold: fn(ColumnGroup, C) -> A,
+) -> Result[List[A], Fault] waits {
+    let ng = list.len(p.groups)
+    let umeta = unpack_read_meta(meta)
+    let empty_slots: List[u64] = list.new()
+    let mut out: List[A] = list.with_capacity(ng)
+    for n in 0u64 .. ng {
+        let grp = fetch_group_raw(f, p, n, fetch, l, false, empty_slots)?
+        let acc = col_fold_group_local::[C, A](umeta, grp, ctx, fold)?
+        list.push(mut out, take acc)
+    }
+    Ok(take out)
+}
+
+/// Decodes and folds surviving planned row groups in native columnar layout in
+/// parallel across up to `workers` units, returning one accumulator per group
+/// in deterministic plan order with zero row reassembly or per-row String
+/// allocation.
+pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
+    tasks: Tasks,
+    workers: u64,
+    f: File,
+    p: Plan,
+    fetch: FetchWaits,
+    l: Limits,
+    take ctx: C,
+    fold: fn(ColumnGroup, C) -> A,
+) -> Result[List[A], Fault] waits {
+    let ng = list.len(p.groups)
+    if ng == 0 {
+        return Ok(list.new())
+    }
+    let meta = build_read_meta_untyped(f, p, l)?
+    let desired = order.min(workers, ng)
+    let (plan_workers, worker_budget) = choose_pool_plan(desired)
+    if plan_workers <= 1 || ng <= 1 {
+        return fold_column_groups_serial::[C, A](f, p, meta, fetch, l, ctx, fold)
+    }
+    let Ok(
+        (take res_tx, take res_rx),
+    ) = conn.new::[FoldRes[A]](plan_workers * 2 + 2, bytes PAR_CONN_BYTES) else {
+        return fold_column_groups_serial::[C, A](f, p, meta, fetch, l, ctx, fold)
+    }
+    let meta_sh = shared.new(take meta)
+    let ctx_sh = shared.new(take ctx)
+    let worker_fn: fn(
+        take ColFoldInit[C, A],
+    ) -> () waits = fn(take winit: ColFoldInit[C, A]) -> () waits {
+        col_fold_worker::[C, A](take winit)
+    }
+    let mut handles: List[Task[()]] = list.with_capacity(plan_workers)
+    let mut results: List[Option[A]] = list.with_capacity(ng)
+    let mut first_err: Option[Fault] = None
+    let mut fell_back_serial = false
+    let empty_slots: List[u64] = list.new()
+    {
+        {
+            let rtx = take res_tx
+            let mut budget = worker_budget
+            for w in 0u64 .. plan_workers {
+                let winit = ColFoldInit(
+                    worker_id: w,
+                    meta: shared.share(meta_sh),
+                    ctx: shared.share(ctx_sh),
+                    fold,
+                    tx: conn.client(rtx),
+                )
+                let rem = plan_workers - w
+                match spawn_worker_adaptive(tasks, rem, budget, take winit, worker_fn) {
+                    Some((take h, used_budget)) => {
+                        budget = used_budget
+                        list.push(mut handles, take h)
+                    },
+                    None => break,
+                }
+            }
+        }
+        let spawned = list.len(handles)
+        let mut txs: List[Option[Client[Shared[GroupRawChunks]]]] = list.with_capacity(spawned)
+        for _ in 0u64 .. spawned {
+            list.push(mut txs, None)
+        }
+        let mut idle: List[u64] = list.with_capacity(spawned)
+        for _ in 0u64 .. spawned {
+            match conn.receive(res_rx) {
+                Ok(FoldReady(w, take wtx)) => {
+                    txs[w] = Some(take wtx)
+                    list.push(mut idle, w)
+                },
+                _ => break,
+            }
+        }
+        let active = list.len(idle)
+        if active == 0 {
+            fell_back_serial = true
+        } else {
+            for _ in 0u64 .. ng {
+                list.push(mut results, None)
+            }
+            let mut next_send = 0u64
+            let mut in_flight = 0u64
+            let mut completed = 0u64
+            let mut first_err_idx = ng
+            while completed < ng {
+                while list.len(idle) > 0 && next_send < ng && next_send < first_err_idx {
+                    let w = option.unwrap(list.pop(mut idle))
+                    let Some(wtx) = txs[w] else {
+                        if next_send < first_err_idx {
+                            first_err_idx = next_send
+                            first_err = Some(Decode)
+                        }
+                        break
+                    }
+                    match fetch_group_raw(f, p, next_send, fetch, l, false, empty_slots) {
+                        Ok(take grp) => {
+                            let gsh = shared.new(take grp)
+                            if let Error(_) = conn.send(wtx, take gsh) {
+                                if next_send < first_err_idx {
+                                    first_err_idx = next_send
+                                    first_err = Some(Decode)
+                                }
+                                break
+                            }
+                            next_send += 1
+                            in_flight += 1
+                        },
+                        Error(take flt) => {
+                            if next_send < first_err_idx {
+                                first_err_idx = next_send
+                                first_err = Some(take flt)
+                            }
+                            list.push(mut idle, w)
+                            break
+                        },
+                    }
+                }
+                if in_flight == 0 {
+                    break
+                }
+                match conn.receive(res_rx) {
+                    Ok(FoldReady(w, take wtx)) => {
+                        txs[w] = Some(take wtx)
+                        list.push(mut idle, w)
+                    },
+                    Ok(FoldOk(w, pidx, take acc)) => {
+                        in_flight -= 1
+                        completed += 1
+                        list.push(mut idle, w)
+                        results[pidx] = Some(take acc)
+                    },
+                    Ok(FoldErr(w, pidx, take fm)) => {
+                        in_flight -= 1
+                        completed += 1
+                        list.push(mut idle, w)
+                        if pidx < first_err_idx {
+                            first_err_idx = pidx
+                            first_err = Some(unpack_fault(take fm))
+                        }
+                    },
+                    Error(_) => {
+                        if !option.is_some(first_err) {
+                            first_err = Some(Decode)
+                        }
+                        break
+                    },
+                }
+                loop {
+                    match conn.try_receive(res_rx) {
+                        Ok(FoldReady(w, take wtx)) => {
+                            txs[w] = Some(take wtx)
+                            list.push(mut idle, w)
+                        },
+                        Ok(FoldOk(w, pidx, take acc)) => {
+                            in_flight -= 1
+                            completed += 1
+                            list.push(mut idle, w)
+                            results[pidx] = Some(take acc)
+                        },
+                        Ok(FoldErr(w, pidx, take fm)) => {
+                            in_flight -= 1
+                            completed += 1
+                            list.push(mut idle, w)
+                            if pidx < first_err_idx {
+                                first_err_idx = pidx
+                                first_err = Some(unpack_fault(take fm))
+                            }
+                        },
+                        Error(_) => break,
+                    }
+                }
+            }
+        }
+        list.clear(mut txs)
+    }
+    for take h in take handles {
+        let _ = task.join(take h)
+    }
+    if fell_back_serial {
+        return fold_column_groups_serial::[C, A](f, p, meta_sh, fetch, l, ctx_sh, fold)
+    }
+    if let Some(take flt) = take first_err {
+        return Error(take flt)
+    }
+    let mut out: List[A] = list.with_capacity(ng)
+    for idx in 0u64 .. ng {
+        let Some(take acc) = replace(mut results[idx], None) else {
+            return Error(Decode)
+        }
+        list.push(mut out, take acc)
+    }
+    Ok(take out)
 }

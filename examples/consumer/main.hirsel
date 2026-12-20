@@ -101,6 +101,59 @@ fn run() -> Result[(), u8] {
     if count != 100 || total != 284850 {
         return Error(14)
     }
+
+    // Exercise the zero-authority columnar write and read path.
+    let col_schema: List[
+        parquet.Column,
+    ] = [
+        parquet.Column(name: "id", kind: Uint(64), nullable: false),
+        parquet.Column(name: "amount", kind: Uint(32), nullable: false),
+    ]
+    let mut ids: List[u64] = list.with_capacity(100)
+    let mut amts: List[u32] = list.with_capacity(100)
+    for i in 0u64 .. 100 {
+        list.push(mut ids, i)
+        list.push(mut amts, int.narrow(i * 3))
+    }
+    let col_bytes = parquet.write_columns(
+        col_schema,
+        Zstd(3),
+        50,
+        list.new(),
+        [parquet.Uint64Col(take ids, list.new()), parquet.Uint32Col(take amts, list.new())],
+    )
+        ?=> |_| 15
+    let cfetch = scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+        parquet.slice_of(col_bytes, offset, length)
+    }
+    let cf = parquet.open(list.len(col_bytes), cfetch, parquet.limits()) ?=> |_| 16
+    let cp = parquet.plan(cf, parquet.everything()) ?=> |_| 17
+    let parts = parquet.fold_column_groups(
+        cf,
+        cp,
+        cfetch,
+        parquet.limits(),
+        0u64,
+        fn(g: parquet.ColumnGroup, _ctx: u64) -> u64 {
+            let n = parquet.group_rows(g)
+            let raw = parquet.col_raw_bytes(g, 1)
+            let mut sum = 0u64
+            for r in 0u64 .. n {
+                let a: u32 = list.word_le(raw, r * 4)
+                sum += int.widen(a)
+            }
+            sum
+        },
+    )
+        ?=> |_| 18
+    let mut col_sum = 0u64
+    for s in parts {
+        col_sum += s
+    }
+    // 3 * (0 + ... + 99) = 3 * 4950 = 14850.
+    if col_sum != 14850 {
+        return Error(19)
+    }
     Ok(())
 }
 

@@ -58,6 +58,33 @@ type ColData: shareable + cross =
     | ColFixed64(List[u64], Bytes, u64, u64)
     | ColVar(Bytes, List[u64], Bytes, u64, u64)
 
+/// One column's values in native columnar layout for zero-copy batch or table
+/// writing.
+///
+/// - Value lists (`BoolCol`, `Int*Col`, `Uint*Col`, `Float*Col`) hold one
+///   element per row (`len == rows`); entries at null positions are ignored.
+/// - `TextCol(data, offsets, valid)` and `BlobCol(data, offsets, valid)` hold
+///   concatenated UTF-8 text or raw bytes plus `offsets` of length `rows + 1`
+///   where row `r` spans `data[offsets[r] .. offsets[r + 1]]` (non-decreasing,
+///   within `data`, and at UTF-8 character boundaries for `TextCol`).
+/// - `valid` is either empty (meaning all rows are present, valid for both
+///   required and nullable columns) or length `rows` with `0u8` (null) /
+///   `1u8` (present) for nullable columns.
+pub type ColumnInput: shareable + send + cross =
+    BoolCol(Bytes, Bytes)
+    | Int8Col(List[i8], Bytes)
+    | Int16Col(List[i16], Bytes)
+    | Int32Col(List[i32], Bytes)
+    | Int64Col(List[i64], Bytes)
+    | Uint8Col(List[u8], Bytes)
+    | Uint16Col(List[u16], Bytes)
+    | Uint32Col(List[u32], Bytes)
+    | Uint64Col(List[u64], Bytes)
+    | Float32Col(List[f32], Bytes)
+    | Float64Col(List[f64], Bytes)
+    | TextCol(String, List[u64], Bytes)
+    | BlobCol(Bytes, List[u64], Bytes)
+
 pub opaque type Writer {
     columns: List[Column],
     compression: PageCompression,
@@ -87,6 +114,66 @@ fn new_col_data(kind: Kind) -> ColData {
             ColVar(list.new(), take offsets, list.new(), 0, 0)
         },
         _ => ColFixed64(list.new(), list.new(), 0, 0),
+    }
+}
+
+fn new_col_data_like(kind: Kind, nullable: bool, prev: ColData) -> ColData {
+    match prev {
+        ColBool(vals, valid, _, _) => ColBool(
+            list.with_capacity(list.len(vals)),
+            if nullable {
+                list.with_capacity(list.len(valid))
+            } else {
+                list.new()
+            },
+            0,
+            0,
+        ),
+        ColFixed32(
+            words,
+            valid,
+            _,
+            _,
+        ) => ColFixed32(
+            list.with_capacity(list.len(words)),
+            if nullable {
+                list.with_capacity(list.len(valid))
+            } else {
+                list.new()
+            },
+            0,
+            0,
+        ),
+        ColFixed64(
+            words,
+            valid,
+            _,
+            _,
+        ) => ColFixed64(
+            list.with_capacity(list.len(words)),
+            if nullable {
+                list.with_capacity(list.len(valid))
+            } else {
+                list.new()
+            },
+            0,
+            0,
+        ),
+        ColVar(data, offsets, valid, _, _) => {
+            let mut offs: List[u64] = list.with_capacity(list.len(offsets))
+            list.push(mut offs, 0u64)
+            ColVar(
+                list.with_capacity(list.len(data)),
+                take offs,
+                if nullable {
+                    list.with_capacity(list.len(valid))
+                } else {
+                    list.new()
+                },
+                0,
+                0,
+            )
+        },
     }
 }
 
@@ -482,6 +569,394 @@ fn finish_group(mut w: Writer) {
     list.push(mut w.groups, Group(rows: w.pending_rows, chunks: take chunks))
     w.pending_rows = 0
     w.pending_bytes = 0
+}
+
+fn count_and_check_valid_range(
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    name: String,
+) -> Result[u64, Fault] {
+    let mut non_nulls = 0u64
+    let mut i = row_lo
+    while i + 8 <= row_hi {
+        let w: u64 = list.word_le(valid, i)
+        if (w & 0xfefefefefefefefeu64) != 0 {
+            return Error(Shape("\(name): validity byte must be 0 or 1"))
+        }
+        non_nulls += int.widen(int.count_ones(w))
+        i += 8
+    }
+    while i < row_hi {
+        let b = valid[i]
+        if b > 1 {
+            return Error(Shape("\(name): validity byte must be 0 or 1"))
+        }
+        non_nulls += int.widen(b)
+        i += 1
+    }
+    Ok(non_nulls)
+}
+
+fn check_valid_shape(column: Column, rows: u64, valid: Bytes) -> Result[(), Fault] {
+    let vlen = list.len(valid)
+    if vlen == 0 {
+        return Ok(())
+    }
+    if !column.nullable {
+        return Error(Shape("\(column.name): required column must pass empty valid"))
+    }
+    if vlen != rows {
+        return Error(Shape("\(column.name): valid length \(vlen) differs from row count \(rows)"))
+    }
+    Ok(())
+}
+
+// Fast O(1) schema and length check across all columns in a table or group.
+fn validate_column_input_shape(column: Column, input: ColumnInput) -> Result[u64, Fault] {
+    match input {
+        BoolCol(vals, valid) => {
+            if column.kind != Bool {
+                return Error(Shape("\(column.name): BoolCol requires Bool column"))
+            }
+            let rows = list.len(vals)
+            check_valid_shape(column, rows, valid)?
+            Ok(rows)
+        },
+        Int8Col(vals, valid) => {
+            if column.kind != Int(8) {
+                return Error(Shape("\(column.name): Int8Col requires Int(8) column"))
+            }
+            let rows = list.len(vals)
+            check_valid_shape(column, rows, valid)?
+            Ok(rows)
+        },
+        Int16Col(vals, valid) => {
+            if column.kind != Int(16) {
+                return Error(Shape("\(column.name): Int16Col requires Int(16) column"))
+            }
+            let rows = list.len(vals)
+            check_valid_shape(column, rows, valid)?
+            Ok(rows)
+        },
+        Int32Col(vals, valid) => {
+            if column.kind != Int(32) {
+                return Error(Shape("\(column.name): Int32Col requires Int(32) column"))
+            }
+            let rows = list.len(vals)
+            check_valid_shape(column, rows, valid)?
+            Ok(rows)
+        },
+        Int64Col(vals, valid) => {
+            match column.kind {
+                Int(64) | Micros => (),
+                _ => return Error(Shape(
+                    "\(column.name): Int64Col requires Int(64) or Micros column",
+                )),
+            }
+            let rows = list.len(vals)
+            check_valid_shape(column, rows, valid)?
+            Ok(rows)
+        },
+        Uint8Col(vals, valid) => {
+            if column.kind != Uint(8) {
+                return Error(Shape("\(column.name): Uint8Col requires Uint(8) column"))
+            }
+            let rows = list.len(vals)
+            check_valid_shape(column, rows, valid)?
+            Ok(rows)
+        },
+        Uint16Col(vals, valid) => {
+            if column.kind != Uint(16) {
+                return Error(Shape("\(column.name): Uint16Col requires Uint(16) column"))
+            }
+            let rows = list.len(vals)
+            check_valid_shape(column, rows, valid)?
+            Ok(rows)
+        },
+        Uint32Col(vals, valid) => {
+            if column.kind != Uint(32) {
+                return Error(Shape("\(column.name): Uint32Col requires Uint(32) column"))
+            }
+            let rows = list.len(vals)
+            check_valid_shape(column, rows, valid)?
+            Ok(rows)
+        },
+        Uint64Col(vals, valid) => {
+            if column.kind != Uint(64) {
+                return Error(Shape("\(column.name): Uint64Col requires Uint(64) column"))
+            }
+            let rows = list.len(vals)
+            check_valid_shape(column, rows, valid)?
+            Ok(rows)
+        },
+        Float32Col(vals, valid) => {
+            if column.kind != Float {
+                return Error(Shape("\(column.name): Float32Col requires Float column"))
+            }
+            let rows = list.len(vals)
+            check_valid_shape(column, rows, valid)?
+            Ok(rows)
+        },
+        Float64Col(vals, valid) => {
+            if column.kind != Double {
+                return Error(Shape("\(column.name): Float64Col requires Double column"))
+            }
+            let rows = list.len(vals)
+            check_valid_shape(column, rows, valid)?
+            Ok(rows)
+        },
+        TextCol(text, offsets, valid) => {
+            if column.kind != Text {
+                return Error(Shape("\(column.name): TextCol requires Text column"))
+            }
+            let olen = list.len(offsets)
+            if olen == 0 {
+                return Error(Shape("\(column.name): TextCol offsets must have length rows + 1"))
+            }
+            let dlen = list.len(string.as_bytes(text))
+            if offsets[0] > dlen || offsets[olen - 1] > dlen {
+                return Error(Shape("\(column.name): TextCol offsets exceed data length"))
+            }
+            let rows = olen - 1
+            check_valid_shape(column, rows, valid)?
+            Ok(rows)
+        },
+        BlobCol(data, offsets, valid) => {
+            if column.kind != Blob {
+                return Error(Shape("\(column.name): BlobCol requires Blob column"))
+            }
+            let olen = list.len(offsets)
+            if olen == 0 {
+                return Error(Shape("\(column.name): BlobCol offsets must have length rows + 1"))
+            }
+            let dlen = list.len(data)
+            if offsets[0] > dlen || offsets[olen - 1] > dlen {
+                return Error(Shape("\(column.name): BlobCol offsets exceed data length"))
+            }
+            let rows = olen - 1
+            check_valid_shape(column, rows, valid)?
+            Ok(rows)
+        },
+    }
+}
+
+fn validate_column_inputs_shape(
+    columns: List[Column],
+    inputs: List[ColumnInput],
+) -> Result[u64, Fault] {
+    let n = list.len(columns)
+    if list.len(inputs) != n {
+        return Error(Shape("column count mismatch: expected \(n), got \(list.len(inputs))"))
+    }
+    let mut total_rows = 0u64
+    for i in 0u64 .. n {
+        let r = validate_column_input_shape(columns[i], inputs[i])?
+        if i == 0 {
+            total_rows = r
+        } else if r != total_rows {
+            return Error(Shape("\(columns[i].name): row count \(r) differs from \(total_rows)"))
+        }
+    }
+    Ok(total_rows)
+}
+
+// Validates row values/offsets/validity in [row_lo, row_hi) and returns null count.
+fn validate_column_input_range(
+    column: Column,
+    input: ColumnInput,
+    row_lo: u64,
+    row_hi: u64,
+) -> Result[u64, Fault] {
+    let rows = row_hi - row_lo
+    match input {
+        BoolCol(vals, valid) => {
+            let nulls = if list.len(valid) == 0 {
+                0u64
+            } else {
+                rows - count_and_check_valid_range(valid, row_lo, row_hi, column.name)?
+            }
+            if nulls == 0 {
+                let mut i = row_lo
+                while i + 8 <= row_hi {
+                    let w: u64 = list.word_le(vals, i)
+                    if (w & 0xfefefefefefefefeu64) != 0 {
+                        return Error(Shape("\(column.name): bool byte must be 0 or 1"))
+                    }
+                    i += 8
+                }
+                while i < row_hi {
+                    if vals[i] > 1 {
+                        return Error(Shape("\(column.name): bool byte must be 0 or 1"))
+                    }
+                    i += 1
+                }
+            } else {
+                for i in row_lo .. row_hi {
+                    if valid[i] == 1 && vals[i] > 1 {
+                        return Error(Shape("\(column.name): bool byte must be 0 or 1"))
+                    }
+                }
+            }
+            Ok(nulls)
+        },
+        Int8Col(_, valid)
+            | Int16Col(_, valid)
+            | Int32Col(_, valid)
+            | Int64Col(_, valid)
+            | Uint8Col(_, valid)
+            | Uint16Col(_, valid)
+            | Uint32Col(_, valid)
+            | Uint64Col(_, valid)
+            | Float32Col(_, valid)
+            | Float64Col(_, valid) => if list.len(valid) == 0 {
+            Ok(0u64)
+        } else {
+            Ok(rows - count_and_check_valid_range(valid, row_lo, row_hi, column.name)?)
+        },
+        TextCol(text, offsets, valid) => {
+            let raw = string.as_bytes(text)
+            let dlen = list.len(raw)
+            let nulls = if list.len(valid) == 0 {
+                0u64
+            } else {
+                rows - count_and_check_valid_range(valid, row_lo, row_hi, column.name)?
+            }
+            let mut prev = offsets[row_lo]
+            if prev > dlen || (prev < dlen && (raw[prev] & 0xc0) == 0x80) {
+                return Error(Shape("\(column.name): invalid TextCol start offset"))
+            }
+            for i in row_lo + 1 .. row_hi + 1 {
+                let cur = offsets[i]
+                if cur < prev || cur > dlen || cur - prev > 0x7fffff00 {
+                    return Error(Shape("\(column.name): invalid TextCol offset range"))
+                }
+                if cur < dlen && (raw[cur] & 0xc0) == 0x80 {
+                    return Error(Shape("\(column.name): TextCol offset splits UTF-8 sequence"))
+                }
+                prev = cur
+            }
+            Ok(nulls)
+        },
+        BlobCol(data, offsets, valid) => {
+            let dlen = list.len(data)
+            let nulls = if list.len(valid) == 0 {
+                0u64
+            } else {
+                rows - count_and_check_valid_range(valid, row_lo, row_hi, column.name)?
+            }
+            let mut prev = offsets[row_lo]
+            if prev > dlen {
+                return Error(Shape("\(column.name): invalid BlobCol start offset"))
+            }
+            for i in row_lo + 1 .. row_hi + 1 {
+                let cur = offsets[i]
+                if cur < prev || cur > dlen || cur - prev > 0x7fffff00 {
+                    return Error(Shape("\(column.name): invalid BlobCol offset range"))
+                }
+                prev = cur
+            }
+            Ok(nulls)
+        },
+    }
+}
+
+fn validate_column_group_range(
+    columns: List[Column],
+    inputs: List[ColumnInput],
+    row_lo: u64,
+    row_hi: u64,
+) -> Result[List[u64], Fault] {
+    let n = list.len(columns)
+    let mut nulls: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut nulls, validate_column_input_range(columns[i], inputs[i], row_lo, row_hi)?)
+    }
+    Ok(take nulls)
+}
+
+/// Encodes one complete columnar row group directly into `w` with zero
+/// per-row transposition. Flushes any open row-pushed group first. Produces
+/// 100% bit-for-bit identical Parquet bytes to pushing the same rows via
+/// `push_*` or `Table[T]`.
+pub fn push_column_group(mut w: Writer, cols: List[ColumnInput]) -> Result[(), Fault] {
+    if w.cursor != 0 {
+        return Error(Shape("push_column_group inside a row"))
+    }
+    let group_rows = validate_column_inputs_shape(w.columns, cols)?
+    if group_rows > 0x7fffffff {
+        return Error(Rejected(GroupRows))
+    }
+    if w.pending_rows > 0 {
+        finish_group(mut w)
+    }
+    if group_rows == 0 {
+        return Ok(())
+    }
+    let nulls = validate_column_group_range(w.columns, cols, 0, group_rows)?
+    let n = list.len(w.columns)
+    let mut chunks: List[Chunk] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let chunk = write_chunk_input_range(
+            mut w.out,
+            w.flushed,
+            w.columns[i],
+            cols[i],
+            0,
+            group_rows,
+            nulls[i],
+            mut w.compression,
+            mut w.page_buf,
+            mut w.zstd_buf,
+        )
+        list.push(mut chunks, take chunk)
+    }
+    list.push(mut w.groups, Group(rows: group_rows, chunks: take chunks))
+    w.total_rows += group_rows
+    Ok(())
+}
+
+/// Writes an in-RAM columnar table sliced into row groups of `group_rows`
+/// without copying input columns or materializing row structs. Output bytes
+/// are 100% bit-for-bit identical to `Table[T]` and `write_columns_parallel`.
+pub fn write_columns(
+    columns: List[Column],
+    compression: Compression,
+    group_rows: u64,
+    notes: List[(String, String)],
+    cols: List[ColumnInput],
+) -> Result[Bytes, Fault] {
+    let total_rows = validate_column_inputs_shape(columns, cols)?
+    let mut w = writer(clone(columns), compression, group_rows) ?=> |e| Rejected(e)
+    for (k, v) in notes {
+        note(mut w, clone(k), clone(v))
+    }
+    let n = list.len(columns)
+    let mut row_lo = 0u64
+    while row_lo < total_rows {
+        let row_hi = order.min(total_rows, row_lo + group_rows)
+        let nulls = validate_column_group_range(w.columns, cols, row_lo, row_hi)?
+        let mut chunks: List[Chunk] = list.with_capacity(n)
+        for i in 0u64 .. n {
+            let chunk = write_chunk_input_range(
+                mut w.out,
+                w.flushed,
+                w.columns[i],
+                cols[i],
+                row_lo,
+                row_hi,
+                nulls[i],
+                mut w.compression,
+                mut w.page_buf,
+                mut w.zstd_buf,
+            )
+            list.push(mut chunks, take chunk)
+        }
+        list.push(mut w.groups, Group(rows: row_hi - row_lo, chunks: take chunks))
+        w.total_rows += row_hi - row_lo
+        row_lo = row_hi
+    }
+    Ok(finish(take w))
 }
 
 /// Completes the file and returns its unreleased bytes: the whole file, or the

@@ -1,0 +1,962 @@
+// Columnar write (`ColumnInput`, `push_column_group`, `write_columns`,
+// `write_columns_parallel`, `write_column_groups_parallel`) and zero-copy
+// columnar read (`ColumnGroup`, `fold_column_groups`,
+// `fold_column_groups_parallel`) laws.
+
+fn col_all_types_schema() -> List[Column] {
+    [
+        Column(name: "b", kind: Bool, nullable: true),
+        Column(name: "i8", kind: Int(8), nullable: true),
+        Column(name: "i16", kind: Int(16), nullable: false),
+        Column(name: "i32", kind: Int(32), nullable: true),
+        Column(name: "i64", kind: Int(64), nullable: true),
+        Column(name: "u8", kind: Uint(8), nullable: false),
+        Column(name: "u16", kind: Uint(16), nullable: true),
+        Column(name: "u32", kind: Uint(32), nullable: false),
+        Column(name: "u64", kind: Uint(64), nullable: true),
+        Column(name: "f32", kind: Float, nullable: true),
+        Column(name: "f64", kind: Double, nullable: true),
+        Column(name: "ts", kind: Micros, nullable: false),
+        Column(name: "txt_dict", kind: Text, nullable: false),
+        Column(name: "txt_null", kind: Text, nullable: true),
+        Column(name: "txt_nonull", kind: Text, nullable: true),
+        Column(name: "bin_null", kind: Blob, nullable: true),
+    ]
+}
+
+fn build_all_types_row_bytes(
+    total_rows: u64,
+    group_rows: u64,
+    comp: Compression,
+    notes: List[(String, String)],
+) -> Result[Bytes, String] {
+    let mut w = writer(col_all_types_schema(), comp, group_rows) ?=> |_| "writer"
+    for (k, v) in notes {
+        note(mut w, clone(k), clone(v))
+    }
+    for i in 0u64 .. total_rows {
+        if i % 7 == 0 {
+            push_null(mut w)
+        } else {
+            push_bool(mut w, (i % 3) != 0)
+        }
+        if i % 9 == 0 {
+            push_null(mut w)
+        } else {
+            let v: i64 = int.truncate(i % 120) - 60i64
+            push_i64(mut w, v)
+        }
+        let v16: i64 = int.truncate(i * 5) - 500i64
+        push_i64(mut w, v16)
+        if i % 11 == 0 {
+            push_null(mut w)
+        } else {
+            let v32: i64 = int.truncate(i * 13) - 1000i64
+            push_i64(mut w, v32)
+        }
+        if i % 5 == 0 {
+            push_null(mut w)
+        } else {
+            let v64: i64 = int.truncate(i * 1000) - 50000i64
+            push_i64(mut w, v64)
+        }
+        push_u64(mut w, i % 251)
+        if i % 13 == 0 {
+            push_null(mut w)
+        } else {
+            push_u64(mut w, (i * 17) % 60000)
+        }
+        push_u64(mut w, i * 3 + 7)
+        if i % 6 == 0 {
+            push_null(mut w)
+        } else {
+            push_u64(mut w, i * 11 + 3)
+        }
+        if i % 8 == 0 {
+            push_null(mut w)
+        } else {
+            let vf32: f32 = float.narrow(float.from_int(i % 97) + 0.25)
+            push_f32(mut w, vf32)
+        }
+        if i % 4 == 0 {
+            push_null(mut w)
+        } else {
+            let vf64: f64 = float.from_int(i % 131) + 0.5
+            push_f64(mut w, vf64)
+        }
+        let ts: i64 = 1700000000000000i64 + int.truncate(i * 1000)
+        push_i64(mut w, ts)
+        push_text(mut w, "cust-\(i % 17)")
+        if i % 5 == 0 {
+            push_text(mut w, "note-\(i % 7)")
+        } else {
+            push_null(mut w)
+        }
+        push_text(mut w, "row-\(i)")
+        if i % 3 == 0 {
+            push_null(mut w)
+        } else {
+            let mut bb: Bytes = list.new()
+            list.push(mut bb, int.narrow(i % 256))
+            list.push(mut bb, int.narrow((i * 7) % 256))
+            list.push(mut bb, 0xabu8)
+            push_bytes(mut w, bb)
+        }
+    }
+    Ok(finish(take w))
+}
+
+fn build_all_types_columns_slice(start: u64, end: u64) -> List[ColumnInput] {
+    let n = end - start
+    let mut b_vals: Bytes = list.with_capacity(n)
+    let mut b_v: Bytes = list.with_capacity(n)
+    let mut i8_vals: List[i8] = list.with_capacity(n)
+    let mut i8_v: Bytes = list.with_capacity(n)
+    let mut i16_vals: List[i16] = list.with_capacity(n)
+    let mut i32_vals: List[i32] = list.with_capacity(n)
+    let mut i32_v: Bytes = list.with_capacity(n)
+    let mut i64_vals: List[i64] = list.with_capacity(n)
+    let mut i64_v: Bytes = list.with_capacity(n)
+    let mut u8_vals: Bytes = list.with_capacity(n)
+    let mut u16_vals: List[u16] = list.with_capacity(n)
+    let mut u16_v: Bytes = list.with_capacity(n)
+    let mut u32_vals: List[u32] = list.with_capacity(n)
+    let mut u64_vals: List[u64] = list.with_capacity(n)
+    let mut u64_v: Bytes = list.with_capacity(n)
+    let mut f32_vals: List[f32] = list.with_capacity(n)
+    let mut f32_v: Bytes = list.with_capacity(n)
+    let mut f64_vals: List[f64] = list.with_capacity(n)
+    let mut f64_v: Bytes = list.with_capacity(n)
+    let mut ts_vals: List[i64] = list.with_capacity(n)
+    let mut td_txt = string.new()
+    let mut td_off: List[u64] = list.with_capacity(n + 1)
+    list.push(mut td_off, 0u64)
+    let mut tn_txt = string.new()
+    let mut tn_off: List[u64] = list.with_capacity(n + 1)
+    list.push(mut tn_off, 0u64)
+    let mut tn_v: Bytes = list.with_capacity(n)
+    let mut tnn_txt = string.new()
+    let mut tnn_off: List[u64] = list.with_capacity(n + 1)
+    list.push(mut tnn_off, 0u64)
+    let mut bin_data: Bytes = list.new()
+    let mut bin_off: List[u64] = list.with_capacity(n + 1)
+    list.push(mut bin_off, 0u64)
+    let mut bin_v: Bytes = list.with_capacity(n)
+
+    for i in start .. end {
+        if i % 7 == 0 {
+            list.push(mut b_vals, 0u8)
+            list.push(mut b_v, 0u8)
+        } else {
+            list.push(
+                mut b_vals,
+                if (i % 3) != 0 {
+                    1u8
+                } else {
+                    0u8
+                },
+            )
+            list.push(mut b_v, 1u8)
+        }
+        if i % 9 == 0 {
+            list.push(mut i8_vals, 0i8)
+            list.push(mut i8_v, 0u8)
+        } else {
+            let v: i8 = int.truncate(i % 120) - 60i8
+            list.push(mut i8_vals, v)
+            list.push(mut i8_v, 1u8)
+        }
+        let v16: i16 = int.truncate(i * 5) - 500i16
+        list.push(mut i16_vals, v16)
+        if i % 11 == 0 {
+            list.push(mut i32_vals, 0i32)
+            list.push(mut i32_v, 0u8)
+        } else {
+            let v32: i32 = int.truncate(i * 13) - 1000i32
+            list.push(mut i32_vals, v32)
+            list.push(mut i32_v, 1u8)
+        }
+        if i % 5 == 0 {
+            list.push(mut i64_vals, 0i64)
+            list.push(mut i64_v, 0u8)
+        } else {
+            let v64: i64 = int.truncate(i * 1000) - 50000i64
+            list.push(mut i64_vals, v64)
+            list.push(mut i64_v, 1u8)
+        }
+        list.push(mut u8_vals, int.narrow(i % 251))
+        if i % 13 == 0 {
+            list.push(mut u16_vals, 0u16)
+            list.push(mut u16_v, 0u8)
+        } else {
+            list.push(mut u16_vals, int.narrow((i * 17) % 60000))
+            list.push(mut u16_v, 1u8)
+        }
+        list.push(mut u32_vals, int.narrow(i * 3 + 7))
+        if i % 6 == 0 {
+            list.push(mut u64_vals, 0u64)
+            list.push(mut u64_v, 0u8)
+        } else {
+            list.push(mut u64_vals, i * 11 + 3)
+            list.push(mut u64_v, 1u8)
+        }
+        if i % 8 == 0 {
+            list.push(mut f32_vals, 0.0f32)
+            list.push(mut f32_v, 0u8)
+        } else {
+            let vf32: f32 = float.narrow(float.from_int(i % 97) + 0.25)
+            list.push(mut f32_vals, vf32)
+            list.push(mut f32_v, 1u8)
+        }
+        if i % 4 == 0 {
+            list.push(mut f64_vals, 0.0f64)
+            list.push(mut f64_v, 0u8)
+        } else {
+            let vf64: f64 = float.from_int(i % 131) + 0.5
+            list.push(mut f64_vals, vf64)
+            list.push(mut f64_v, 1u8)
+        }
+        let ts: i64 = 1700000000000000i64 + int.truncate(i * 1000)
+        list.push(mut ts_vals, ts)
+        string.push(mut td_txt, "cust-\(i % 17)")
+        list.push(mut td_off, string.byte_len(td_txt))
+        if i % 5 == 0 {
+            string.push(mut tn_txt, "note-\(i % 7)")
+            list.push(mut tn_off, string.byte_len(tn_txt))
+            list.push(mut tn_v, 1u8)
+        } else {
+            list.push(mut tn_off, string.byte_len(tn_txt))
+            list.push(mut tn_v, 0u8)
+        }
+        string.push(mut tnn_txt, "row-\(i)")
+        list.push(mut tnn_off, string.byte_len(tnn_txt))
+        if i % 3 == 0 {
+            list.push(mut bin_off, list.len(bin_data))
+            list.push(mut bin_v, 0u8)
+        } else {
+            list.push(mut bin_data, int.narrow(i % 256))
+            list.push(mut bin_data, int.narrow((i * 7) % 256))
+            list.push(mut bin_data, 0xabu8)
+            list.push(mut bin_off, list.len(bin_data))
+            list.push(mut bin_v, 1u8)
+        }
+    }
+
+    [
+        BoolCol(take b_vals, take b_v),
+        Int8Col(take i8_vals, take i8_v),
+        Int16Col(take i16_vals, list.new()),
+        Int32Col(take i32_vals, take i32_v),
+        Int64Col(take i64_vals, take i64_v),
+        Uint8Col(take u8_vals, list.new()),
+        Uint16Col(take u16_vals, take u16_v),
+        Uint32Col(take u32_vals, list.new()),
+        Uint64Col(take u64_vals, take u64_v),
+        Float32Col(take f32_vals, take f32_v),
+        Float64Col(take f64_vals, take f64_v),
+        Int64Col(take ts_vals, list.new()),
+        TextCol(take td_txt, take td_off, list.new()),
+        TextCol(take tn_txt, take tn_off, take tn_v),
+        // Nullable column with empty valid = all present fast path.
+        TextCol(take tnn_txt, take tnn_off, list.new()),
+        BlobCol(take bin_data, take bin_off, take bin_v),
+    ]
+}
+
+type ColGenCtx: shareable + cross {
+    group_rows: u64,
+    total_rows: u64,
+}
+
+fn fill_all_types_col_group(
+    g: u64,
+    ctx: ColGenCtx,
+    push: scoped fn(List[ColumnInput]) -> Result[(), Fault],
+) -> Result[(), Fault] {
+    let start = g * ctx.group_rows
+    let end = order.min(start + ctx.group_rows, ctx.total_rows)
+    push(build_all_types_columns_slice(start, end))
+}
+
+fn fill_col_group_fail_on_2(
+    g: u64,
+    ctx: ColGenCtx,
+    push: scoped fn(List[ColumnInput]) -> Result[(), Fault],
+) -> Result[(), Fault] {
+    if g == 2 {
+        return Error(Shape("col-boom-2"))
+    }
+    fill_all_types_col_group(g, ctx, push)
+}
+
+@test
+pub fn columnar_write_all_types_bit_identical_to_row_writer(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let total_rows = 410u64
+    let group_rows = 130u64
+    let groups = 4u64
+    let notes: List[(String, String)] = [(string.from("created_by"), string.from("columnar_laws"))]
+
+    for comp in [Uncompressed, Zstd(3)] {
+        let baseline = build_all_types_row_bytes(total_rows, group_rows, comp, notes)?
+
+        // 1. Writer + push_column_group
+        let mut w = writer(col_all_types_schema(), comp, group_rows) ?=> |_| "push writer"
+        for (k, v) in notes {
+            note(mut w, clone(k), clone(v))
+        }
+        for g in 0u64 .. groups {
+            let lo = g * group_rows
+            let hi = order.min(lo + group_rows, total_rows)
+            push_column_group(mut w, build_all_types_columns_slice(lo, hi))
+                ?=> |_| "push_column_group"
+        }
+        let pushed = finish(take w)
+        if pushed != baseline {
+            return Error("push_column_group bytes differ from row writer")
+        }
+
+        // 2. Single-threaded zero-authority write_columns
+        let all_cols = build_all_types_columns_slice(0, total_rows)
+        let serial_col = write_columns(col_all_types_schema(), comp, group_rows, notes, all_cols)
+            ?=> |_| "write_columns"
+        if serial_col != baseline {
+            return Error("write_columns bytes differ from row writer")
+        }
+
+        // 3. Parallel write_columns_parallel (w=1 and w=4)
+        for workers in [1u64, 4u64] {
+            let mut out: Bytes = list.new()
+            let _ = write_columns_parallel(
+                tasks,
+                workers,
+                col_all_types_schema(),
+                comp,
+                group_rows,
+                notes,
+                clone(all_cols),
+                scoped fn(chunk: Bytes) -> Result[(), Fault] {
+                    list.append(mut out, chunk)
+                    Ok(())
+                },
+            )
+                ?=> |_| "write_columns_parallel"
+            if out != baseline {
+                return Error("write_columns_parallel w=\(workers) differs from row writer")
+            }
+        }
+
+        // 4. Parallel write_column_groups_parallel (w=1 and w=4)
+        for workers in [1u64, 4u64] {
+            let mut out: Bytes = list.new()
+            let _ = write_column_groups_parallel::[ColGenCtx](
+                tasks,
+                workers,
+                col_all_types_schema(),
+                groups,
+                comp,
+                notes,
+                ColGenCtx(group_rows, total_rows),
+                fill_all_types_col_group,
+                scoped fn(chunk: Bytes) -> Result[(), Fault] {
+                    list.append(mut out, chunk)
+                    Ok(())
+                },
+            )
+                ?=> |_| "write_column_groups_parallel"
+            if out != baseline {
+                return Error("write_column_groups_parallel w=\(workers) differs from row writer")
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn columnar_write_high_cardinality_plain_and_empty_bit_identical(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    // 1,200 rows in 2 groups of 650 (> 512 dict bailout) exercises the direct
+    // PLAIN fast paths for i64/f64/i32/f32 and masked var-len PLAIN + dict.
+    let cols_schema: List[
+        Column,
+    ] = [
+        Column(name: "id", kind: Uint(64), nullable: false),
+        Column(name: "i32p", kind: Int(32), nullable: false),
+        Column(name: "f32p", kind: Float, nullable: false),
+        Column(name: "f64p", kind: Double, nullable: false),
+        Column(name: "tp", kind: Text, nullable: true),
+        Column(name: "td", kind: Text, nullable: true),
+    ]
+    let total = 1200u64
+    let group_rows = 650u64
+
+    let mut w = writer(clone(cols_schema), Zstd(3), group_rows) ?=> |_| "hc writer"
+    let mut ids: List[u64] = list.with_capacity(total)
+    let mut i32s: List[i32] = list.with_capacity(total)
+    let mut f32s: List[f32] = list.with_capacity(total)
+    let mut f64s: List[f64] = list.with_capacity(total)
+    let mut tp_s = string.new()
+    let mut tp_off: List[u64] = list.with_capacity(total + 1)
+    list.push(mut tp_off, 0u64)
+    let mut tp_v: Bytes = list.with_capacity(total)
+    let mut td_s = string.new()
+    let mut td_off: List[u64] = list.with_capacity(total + 1)
+    list.push(mut td_off, 0u64)
+    let mut td_v: Bytes = list.with_capacity(total)
+
+    for i in 0u64 .. total {
+        let id = i * 7 + 1
+        let vi32: i32 = int.truncate(i * 19) - 5000i32
+        let vf32: f32 = float.narrow(float.from_int(i) * 0.5 + 0.125)
+        let vf64: f64 = float.from_int(i) * 1.25 + 0.5
+        push_u64(mut w, id)
+        push_i64(mut w, int.widen(vi32))
+        push_f32(mut w, vf32)
+        push_f64(mut w, vf64)
+        list.push(mut ids, id)
+        list.push(mut i32s, vi32)
+        list.push(mut f32s, vf32)
+        list.push(mut f64s, vf64)
+        if i % 10 == 0 {
+            push_null(mut w)
+            list.push(mut tp_off, string.byte_len(tp_s))
+            list.push(mut tp_v, 0u8)
+        } else {
+            let s = "unique-value-\(i)"
+            push_text(mut w, s)
+            string.push(mut tp_s, s)
+            list.push(mut tp_off, string.byte_len(tp_s))
+            list.push(mut tp_v, 1u8)
+        }
+        if i % 4 == 0 {
+            push_null(mut w)
+            list.push(mut td_off, string.byte_len(td_s))
+            list.push(mut td_v, 0u8)
+        } else {
+            let s = "cat-\(i % 9)"
+            push_text(mut w, s)
+            string.push(mut td_s, s)
+            list.push(mut td_off, string.byte_len(td_s))
+            list.push(mut td_v, 1u8)
+        }
+    }
+    let baseline = finish(take w)
+
+    let col_inputs: List[
+        ColumnInput,
+    ] = [
+        Uint64Col(take ids, list.new()),
+        Int32Col(take i32s, list.new()),
+        Float32Col(take f32s, list.new()),
+        Float64Col(take f64s, list.new()),
+        TextCol(take tp_s, take tp_off, take tp_v),
+        TextCol(take td_s, take td_off, take td_v),
+    ]
+    let serial_out = write_columns(cols_schema, Zstd(3), group_rows, list.new(), col_inputs)
+        ?=> |_| "hc write_columns"
+    if serial_out != baseline {
+        return Error("high-cardinality write_columns differs from row writer")
+    }
+    let mut par_out: Bytes = list.new()
+    let _ = write_columns_parallel(
+        tasks,
+        4,
+        cols_schema,
+        Zstd(3),
+        group_rows,
+        list.new(),
+        take col_inputs,
+        scoped fn(chunk: Bytes) -> Result[(), Fault] {
+            list.append(mut par_out, chunk)
+            Ok(())
+        },
+    )
+        ?=> |_| "hc write_columns_parallel"
+    if par_out != baseline {
+        return Error("high-cardinality write_columns_parallel differs from row writer")
+    }
+
+    // Empty 0-row table must also match row writer byte-for-byte.
+    let empty_schema: List[Column] = [Column(name: "id", kind: Uint(64), nullable: false)]
+    let ew = writer(clone(empty_schema), Zstd(3), 100) ?=> |_| "empty writer"
+    let empty_base = finish(take ew)
+    let empty_inputs: List[ColumnInput] = [Uint64Col(list.new(), list.new())]
+    let empty_ser = write_columns(empty_schema, Zstd(3), 100, list.new(), empty_inputs)
+        ?=> |_| "empty write_columns"
+    if empty_ser != empty_base {
+        return Error("empty write_columns differs from row writer")
+    }
+    let mut empty_par: Bytes = list.new()
+    let _ = write_columns_parallel(
+        tasks,
+        4,
+        empty_schema,
+        Zstd(3),
+        100,
+        list.new(),
+        take empty_inputs,
+        scoped fn(chunk: Bytes) -> Result[(), Fault] {
+            list.append(mut empty_par, chunk)
+            Ok(())
+        },
+    )
+        ?=> |_| "empty write_columns_parallel"
+    if empty_par != empty_base {
+        return Error("empty write_columns_parallel differs from row writer")
+    }
+    Ok(())
+}
+
+@test
+pub fn columnar_validation_and_error_propagation(tasks: Tasks) -> Result[(), String] waits {
+    let schema2: List[
+        Column,
+    ] = [
+        Column(name: "a", kind: Int(32), nullable: false),
+        Column(name: "b", kind: Bool, nullable: true),
+    ]
+    // 1. Column count mismatch
+    match write_columns(schema2, Uncompressed, 64, list.new(), [Int32Col([1i32], list.new())]) {
+        Error(Shape(_)) => (),
+        _ => return Error("expected Shape for column count mismatch"),
+    }
+    // 2. Kind mismatch
+    match write_columns(
+        schema2,
+        Uncompressed,
+        64,
+        list.new(),
+        [Int64Col([1i64], list.new()), BoolCol([1u8], list.new())],
+    ) {
+        Error(Shape(_)) => (),
+        _ => return Error("expected Shape for kind mismatch"),
+    }
+    // 3. Row count mismatch across columns
+    match write_columns(
+        schema2,
+        Uncompressed,
+        64,
+        list.new(),
+        [Int32Col([1i32, 2i32], list.new()), BoolCol([1u8], list.new())],
+    ) {
+        Error(Shape(_)) => (),
+        _ => return Error("expected Shape for row count mismatch"),
+    }
+    // 4. Invalid valid length
+    match write_columns(
+        schema2,
+        Uncompressed,
+        64,
+        list.new(),
+        [Int32Col([1i32, 2i32], list.new()), BoolCol([1u8, 0u8], [1u8])],
+    ) {
+        Error(Shape(_)) => (),
+        _ => return Error("expected Shape for valid length mismatch"),
+    }
+    // 5. Invalid valid byte (2u8)
+    match write_columns(
+        schema2,
+        Uncompressed,
+        64,
+        list.new(),
+        [Int32Col([1i32], list.new()), BoolCol([1u8], [2u8])],
+    ) {
+        Error(Shape(_)) => (),
+        _ => return Error("expected Shape for invalid valid byte"),
+    }
+    // 6. Null on non-nullable column
+    match write_columns(
+        schema2,
+        Uncompressed,
+        64,
+        list.new(),
+        [Int32Col([1i32], [0u8]), BoolCol([1u8], [1u8])],
+    ) {
+        Error(Shape(_)) => (),
+        _ => return Error("expected Shape for null on non-nullable column"),
+    }
+    // 7. Invalid bool byte (2u8)
+    match write_columns(
+        schema2,
+        Uncompressed,
+        64,
+        list.new(),
+        [Int32Col([1i32], list.new()), BoolCol([2u8], [1u8])],
+    ) {
+        Error(Shape(_)) => (),
+        _ => return Error("expected Shape for invalid bool byte"),
+    }
+    // 8. TextCol non-monotonic offsets and UTF-8 boundary split
+    let tschema: List[Column] = [Column(name: "t", kind: Text, nullable: false)]
+    match write_columns(
+        tschema,
+        Uncompressed,
+        64,
+        list.new(),
+        [TextCol(string.from("abcd"), [0u64, 3u64, 2u64], list.new())],
+    ) {
+        Error(Shape(_)) => (),
+        _ => return Error("expected Shape for non-monotonic TextCol offsets"),
+    }
+    // "é" is 2 UTF-8 bytes (0xc3, 0xa9); offset 1 splits the sequence.
+    match write_columns(
+        tschema,
+        Uncompressed,
+        64,
+        list.new(),
+        [TextCol(string.from("é"), [0u64, 1u64, 2u64], list.new())],
+    ) {
+        Error(Shape(_)) => (),
+        _ => return Error("expected Shape for UTF-8 split offset"),
+    }
+    // 9. push_column_group inside an open row fails with RowOpen.
+    let mut w = writer(clone(schema2), Uncompressed, 64) ?=> |_| "rowopen writer"
+    push_i64(mut w, 42i64)
+    match push_column_group(mut w, [Int32Col([1i32], list.new()), BoolCol([1u8], list.new())]) {
+        Error(RowOpen) => (),
+        _ => return Error("expected RowOpen from push_column_group inside open row"),
+    }
+    // 10. Worker failure in write_column_groups_parallel propagates earliest group error.
+    let mut junk: Bytes = list.new()
+    match write_column_groups_parallel::[ColGenCtx](
+        tasks,
+        4,
+        col_all_types_schema(),
+        5,
+        Zstd(3),
+        list.new(),
+        ColGenCtx(group_rows: 32, total_rows: 160),
+        fill_col_group_fail_on_2,
+        scoped fn(chunk: Bytes) -> Result[(), Fault] {
+            list.append(mut junk, chunk)
+            Ok(())
+        },
+    ) {
+        Error(Shape(msg)) if msg == "col-boom-2" => (),
+        _ => return Error("expected Shape(col-boom-2) from write_column_groups_parallel"),
+    }
+    Ok(())
+}
+
+type ColFoldSum: cross {
+    rows: u64,
+    id_sum: u64,
+    amt_sum: u64,
+    cust_bytes: u64,
+    note_count: u64,
+    note_bytes: u64,
+    ts_sum: i64,
+    saw_mask: bool,
+    saw_all_pass: bool,
+}
+
+fn col_fold_full_step(g: ColumnGroup, _ctx: u64) -> ColFoldSum {
+    let n = group_rows(g)
+    let all_pass = group_all_pass(g)
+    let mask = group_row_mask(g)
+    let id_raw = col_raw_bytes(g, 0)
+    let amt_raw = col_raw_bytes(g, 1)
+    let ts_raw = col_raw_bytes(g, 4)
+    let cust_is_dict = match col_layout(g, 2) {
+        DictVarLayout => true,
+        _ => false,
+    }
+    let cust_ids = col_dict_ids(g, 2)
+    let note_is_dict = match col_layout(g, 3) {
+        DictVarLayout => true,
+        _ => false,
+    }
+    let note_ids = col_dict_ids(g, 3)
+    let note_v = col_valid(g, 3)
+    let note_has_v = list.len(note_v) > 0
+    let mut rows = 0u64
+    let mut id_sum = 0u64
+    let mut amt_sum = 0u64
+    let mut cust_bytes = 0u64
+    let mut note_count = 0u64
+    let mut note_bytes = 0u64
+    let mut ts_sum = 0i64
+    let mut r = 0u64
+    while r < n {
+        if all_pass || mask[r] != 0 {
+            rows += 1
+            let id_w: u64 = list.word_le(id_raw, r * 8)
+            let amt_w: u32 = list.word_le(amt_raw, r * 4)
+            let ts_u: u64 = list.word_le(ts_raw, r * 8)
+            let ts_i: i64 = int.truncate(ts_u)
+            id_sum += id_w
+            amt_sum += int.widen(amt_w)
+            let cidx = if cust_is_dict {
+                int.widen(cust_ids[r])
+            } else {
+                r
+            }
+            cust_bytes += col_var_len(g, 2, cidx)
+            if !note_has_v || note_v[r] != 0 {
+                note_count += 1
+                let nidx = if note_is_dict {
+                    int.widen(note_ids[r])
+                } else {
+                    r
+                }
+                let b = col_var_bytes(g, 3, nidx)
+                note_bytes += list.len(b)
+            }
+            ts_sum += ts_i
+        }
+        r += 1
+    }
+    ColFoldSum(
+        rows,
+        id_sum,
+        amt_sum,
+        cust_bytes,
+        note_count,
+        note_bytes,
+        ts_sum,
+        saw_mask: !all_pass,
+        saw_all_pass: all_pass,
+    )
+}
+
+fn col_fold_proj_step(g: ColumnGroup, _ctx: u64) -> ColFoldSum {
+    let n = group_rows(g)
+    let id_raw = col_raw_bytes(g, 0)
+    let amt_raw = col_raw_bytes(g, 1)
+    let mut id_sum = 0u64
+    let mut amt_sum = 0u64
+    for r in 0u64 .. n {
+        let id_w: u64 = list.word_le(id_raw, r * 8)
+        let amt_w: u32 = list.word_le(amt_raw, r * 4)
+        id_sum += id_w
+        amt_sum += int.widen(amt_w)
+    }
+    ColFoldSum(
+        rows: n,
+        id_sum,
+        amt_sum,
+        cust_bytes: 0,
+        note_count: 0,
+        note_bytes: 0,
+        ts_sum: 0,
+        saw_mask: false,
+        saw_all_pass: group_all_pass(g),
+    )
+}
+
+fn merge_col_fold(parts: List[ColFoldSum]) -> ColFoldSum {
+    let mut out = ColFoldSum(
+        rows: 0,
+        id_sum: 0,
+        amt_sum: 0,
+        cust_bytes: 0,
+        note_count: 0,
+        note_bytes: 0,
+        ts_sum: 0,
+        saw_mask: false,
+        saw_all_pass: false,
+    )
+    for p in parts {
+        out.rows += p.rows
+        out.id_sum += p.id_sum
+        out.amt_sum += p.amt_sum
+        out.cust_bytes += p.cust_bytes
+        out.note_count += p.note_count
+        out.note_bytes += p.note_bytes
+        out.ts_sum += p.ts_sum
+        if p.saw_mask {
+            out.saw_mask = true
+        }
+        if p.saw_all_pass {
+            out.saw_all_pass = true
+        }
+    }
+    out
+}
+
+@test
+pub fn columnar_fold_reads_match_row_reads_full_proj_and_pred(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let data = serial_par_bytes(500, 64, Zstd(3), list.new())?
+    let fetch = scoped fn(off: u64, len: u64) -> Result[Bytes, ()] {
+        slice_of(data, off, len)
+    }
+    let f = open(list.len(data), fetch, limits()) ?=> |_| "open"
+    let rd: Reader[ParRow] = reader(f, Exact) ?=> |_| "reader"
+
+    // 1. Full scan parity (serial fold_column_groups + parallel w=1, w=4 vs read_rows)
+    let p_full = plan(f, everything()) ?=> |_| "plan full"
+    let mut exp_rows = 0u64
+    let mut exp_id = 0u64
+    let mut exp_amt = 0u64
+    let mut exp_cust = 0u64
+    let mut exp_nc = 0u64
+    let mut exp_nb = 0u64
+    let mut exp_ts = 0i64
+    for g in 0u64 .. list.len(p_full.groups) {
+        let row_full = read_rows(rd, f, p_full, g, fetch, limits()) ?=> |_| "read_rows full"
+        for r in row_full {
+            exp_rows += 1
+            exp_id += r.id
+            exp_amt += int.widen(r.amount)
+            exp_cust += string.byte_len(r.customer)
+            if let Some(n) = r.note {
+                exp_nc += 1
+                exp_nb += string.byte_len(n)
+            }
+            exp_ts += r.ts
+        }
+    }
+
+    let ser_parts = fold_column_groups(f, p_full, fetch, limits(), 0u64, col_fold_full_step)
+        ?=> |_| "fold_column_groups full"
+    let ser_sum = merge_col_fold(ser_parts)
+    if ser_sum.rows != exp_rows
+        || ser_sum.id_sum != exp_id
+        || ser_sum.amt_sum != exp_amt
+        || ser_sum.cust_bytes != exp_cust
+        || ser_sum.note_count != exp_nc
+        || ser_sum.note_bytes != exp_nb
+        || ser_sum.ts_sum != exp_ts
+        || !ser_sum.saw_all_pass
+        || ser_sum.saw_mask {
+        return Error("serial fold_column_groups full mismatch")
+    }
+    for workers in [1u64, 4u64] {
+        let par_parts = fold_column_groups_parallel(
+            tasks,
+            workers,
+            f,
+            p_full,
+            fetch,
+            limits(),
+            0u64,
+            col_fold_full_step,
+        )
+            ?=> |_| "fold_column_groups_parallel full"
+        let par_sum = merge_col_fold(par_parts)
+        if par_sum.rows != exp_rows
+            || par_sum.id_sum != exp_id
+            || par_sum.amt_sum != exp_amt
+            || par_sum.cust_bytes != exp_cust
+            || par_sum.note_count != exp_nc
+            || par_sum.note_bytes != exp_nb
+            || par_sum.ts_sum != exp_ts {
+            return Error("parallel fold_column_groups w=\(workers) full mismatch")
+        }
+    }
+
+    // 2. Projection (id, amount)
+    let p_proj = plan(
+        f,
+        Query(
+            columns: Some([string.from("id"), string.from("amount")]),
+            groups: None,
+            filter: None,
+        ),
+    )
+        ?=> |_| "plan proj"
+    let proj_sum = merge_col_fold(
+        fold_column_groups_parallel(tasks, 4, f, p_proj, fetch, limits(), 0u64, col_fold_proj_step)
+            ?=> |_| "fold_column_groups_parallel proj",
+    )
+    if proj_sum.rows != exp_rows || proj_sum.id_sum != exp_id || proj_sum.amt_sum != exp_amt {
+        return Error("parallel fold_column_groups proj mismatch")
+    }
+
+    // 3. Compound predicate that splits a row group (testing group_row_mask + dict predicate + null check)
+    let pred = And([
+        Ge("amount", Unsigned(400)),
+        Or([Eq("customer", Chars("cust-3")), NotNull("note")]),
+    ])
+    let p_pred = plan(f, Query(columns: None, groups: None, filter: Some(clone(pred))))
+        ?=> |_| "plan pred"
+    let mut pr_rows = 0u64
+    let mut pr_id = 0u64
+    let mut pr_amt = 0u64
+    let mut pr_cust = 0u64
+    let mut pr_nc = 0u64
+    let mut pr_nb = 0u64
+    let mut pr_ts = 0i64
+    for g in 0u64 .. list.len(p_pred.groups) {
+        let row_pred = read_rows(rd, f, p_pred, g, fetch, limits()) ?=> |_| "read_rows pred"
+        for r in row_pred {
+            pr_rows += 1
+            pr_id += r.id
+            pr_amt += int.widen(r.amount)
+            pr_cust += string.byte_len(r.customer)
+            if let Some(n) = r.note {
+                pr_nc += 1
+                pr_nb += string.byte_len(n)
+            }
+            pr_ts += r.ts
+        }
+    }
+    let col_pred_ser = merge_col_fold(
+        fold_column_groups(f, p_pred, fetch, limits(), 0u64, col_fold_full_step)
+            ?=> |_| "fold_column_groups pred",
+    )
+    let col_pred_par = merge_col_fold(
+        fold_column_groups_parallel(tasks, 4, f, p_pred, fetch, limits(), 0u64, col_fold_full_step)
+            ?=> |_| "fold_column_groups_parallel pred",
+    )
+    if col_pred_ser.rows != pr_rows
+        || col_pred_ser.id_sum != pr_id
+        || col_pred_ser.amt_sum != pr_amt
+        || col_pred_ser.cust_bytes != pr_cust
+        || col_pred_ser.note_count != pr_nc
+        || col_pred_ser.note_bytes != pr_nb
+        || col_pred_ser.ts_sum != pr_ts
+        || !col_pred_ser.saw_mask {
+        return Error("serial fold_column_groups pred mismatch")
+    }
+    if col_pred_par.rows != pr_rows
+        || col_pred_par.id_sum != pr_id
+        || col_pred_par.amt_sum != pr_amt
+        || col_pred_par.cust_bytes != pr_cust
+        || col_pred_par.note_count != pr_nc
+        || col_pred_par.note_bytes != pr_nb
+        || col_pred_par.ts_sum != pr_ts {
+        return Error("parallel fold_column_groups pred mismatch")
+    }
+
+    // 4. Pruned-empty query and fetch error propagation
+    let p_none = plan(
+        f,
+        Query(columns: None, groups: None, filter: Some(Gt("amount", Unsigned(9999999)))),
+    )
+        ?=> |_| "plan none"
+    let empty_parts = fold_column_groups_parallel(
+        tasks,
+        4,
+        f,
+        p_none,
+        fetch,
+        limits(),
+        0u64,
+        col_fold_full_step,
+    )
+        ?=> |_| "fold empty"
+    if list.len(empty_parts) != 0 {
+        return Error("expected empty parts for pruned query")
+    }
+    let bad_fetch = scoped fn(_off: u64, _len: u64) -> Result[Bytes, ()] {
+        Error(())
+    }
+    match fold_column_groups_parallel(
+        tasks,
+        4,
+        f,
+        p_full,
+        bad_fetch,
+        limits(),
+        0u64,
+        col_fold_full_step,
+    ) {
+        Error(Fetch(..)) => Ok(()),
+        _ => Error("expected Fetch error from fold_column_groups_parallel"),
+    }
+}

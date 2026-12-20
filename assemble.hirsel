@@ -1265,8 +1265,9 @@ fn assemble_var_block(
         cursors[k] = total
         total += sz
     }
-    list.clear(mut buf)
-    list.fill(mut buf, total, 0u8)
+    if list.len(buf) < total {
+        list.fill(mut buf, total - list.len(buf), 0u8)
+    }
     for j in 0u64 .. n {
         let oc = plan.opcodes[j]
         if oc == 11 {
@@ -1334,7 +1335,19 @@ fn assemble_var_block(
                     let idx: u64 = int.widen(ids[base + k])
                     let lo = offsets[idx]
                     let len = offsets[idx + 1] - lo
-                    copy_bytes_into(mut buf, c, data, lo, len)
+                    if len >= 8 && len <= 16 {
+                        let w0: u64 = list.word_le(data, lo)
+                        let w1: u64 = list.word_le(data, lo + len - 8)
+                        list.set_word_le(mut buf, c, w0)
+                        list.set_word_le(mut buf, c + len - 8, w1)
+                    } else if len >= 4 && len < 8 {
+                        let w0: u32 = list.word_le(data, lo)
+                        let w1: u32 = list.word_le(data, lo + len - 4)
+                        list.set_word_le(mut buf, c, w0)
+                        list.set_word_le(mut buf, c + len - 4, w1)
+                    } else {
+                        copy_bytes_into(mut buf, c, data, lo, len)
+                    }
                     cursors[k] = c + len
                 }
             },
@@ -1343,14 +1356,26 @@ fn assemble_var_block(
                     let c = cursors[k]
                     let id = ids[base + k]
                     if id == NULL_ID {
-                        // buf is already zero-filled, so 0u32 tag is already written!
+                        list.set_word_le(mut buf, c, 0u32)
                         cursors[k] = c + 4
                     } else {
                         list.set_word_le(mut buf, c, 1u32)
                         let idx: u64 = int.widen(id)
                         let lo = offsets[idx]
                         let len = offsets[idx + 1] - lo
-                        copy_bytes_into(mut buf, c + 4, data, lo, len)
+                        if len >= 8 && len <= 16 {
+                            let w0: u64 = list.word_le(data, lo)
+                            let w1: u64 = list.word_le(data, lo + len - 8)
+                            list.set_word_le(mut buf, c + 4, w0)
+                            list.set_word_le(mut buf, c + 4 + len - 8, w1)
+                        } else if len >= 4 && len < 8 {
+                            let w0: u32 = list.word_le(data, lo)
+                            let w1: u32 = list.word_le(data, lo + len - 4)
+                            list.set_word_le(mut buf, c + 4, w0)
+                            list.set_word_le(mut buf, c + 4 + len - 4, w1)
+                        } else {
+                            copy_bytes_into(mut buf, c + 4, data, lo, len)
+                        }
                         cursors[k] = c + 4 + len
                     }
                 }
@@ -1361,7 +1386,19 @@ fn assemble_var_block(
                     let r = base + k
                     let lo = offsets[r]
                     let len = offsets[r + 1] - lo
-                    copy_bytes_into(mut buf, c, data, lo, len)
+                    if len >= 8 && len <= 16 {
+                        let w0: u64 = list.word_le(data, lo)
+                        let w1: u64 = list.word_le(data, lo + len - 8)
+                        list.set_word_le(mut buf, c, w0)
+                        list.set_word_le(mut buf, c + len - 8, w1)
+                    } else if len >= 4 && len < 8 {
+                        let w0: u32 = list.word_le(data, lo)
+                        let w1: u32 = list.word_le(data, lo + len - 4)
+                        list.set_word_le(mut buf, c, w0)
+                        list.set_word_le(mut buf, c + len - 4, w1)
+                    } else {
+                        copy_bytes_into(mut buf, c, data, lo, len)
+                    }
                     cursors[k] = c + len
                 }
             },
@@ -1370,12 +1407,25 @@ fn assemble_var_block(
                     let c = cursors[k]
                     let r = base + k
                     if valid[r] == 0 {
+                        list.set_word_le(mut buf, c, 0u32)
                         cursors[k] = c + 4
                     } else {
                         list.set_word_le(mut buf, c, 1u32)
                         let lo = offsets[r]
                         let len = offsets[r + 1] - lo
-                        copy_bytes_into(mut buf, c + 4, data, lo, len)
+                        if len >= 8 && len <= 16 {
+                            let w0: u64 = list.word_le(data, lo)
+                            let w1: u64 = list.word_le(data, lo + len - 8)
+                            list.set_word_le(mut buf, c + 4, w0)
+                            list.set_word_le(mut buf, c + 4 + len - 8, w1)
+                        } else if len >= 4 && len < 8 {
+                            let w0: u32 = list.word_le(data, lo)
+                            let w1: u32 = list.word_le(data, lo + len - 4)
+                            list.set_word_le(mut buf, c + 4, w0)
+                            list.set_word_le(mut buf, c + 4 + len - 4, w1)
+                        } else {
+                            copy_bytes_into(mut buf, c + 4, data, lo, len)
+                        }
                         cursors[k] = c + 4 + len
                     }
                 }
