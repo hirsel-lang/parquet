@@ -1303,3 +1303,379 @@ pub fn wide_dictionary_width_16_roundtrips_serial_and_parallel(
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Regression laws: large uncompressed multi-MB parallel writes, wide schemas,
+// and worker panic / Capacity termination (no deadlock, accurate Fault).
+// ---------------------------------------------------------------------------
+
+type BigPlainCtx: shareable + cross {
+    group_rows: u64,
+    num_cols: u64,
+}
+
+fn make_big_plain_schema(num_cols: u64) -> List[Column] {
+    let mut cols: List[Column] = list.with_capacity(num_cols)
+    for c in 0u64 .. num_cols {
+        list.push(mut cols, Column(name: "c\(c)", kind: Double, nullable: false))
+    }
+    take cols
+}
+
+fn fill_big_plain_group(
+    g: u64,
+    ctx: BigPlainCtx,
+    push: scoped fn(List[ColumnInput]) -> Result[(), Fault],
+) -> Result[(), Fault] {
+    let mut inputs: List[ColumnInput] = list.with_capacity(ctx.num_cols)
+    for c in 0u64 .. ctx.num_cols {
+        let mut vals: List[f64] = list.with_capacity(ctx.group_rows)
+        let base: f64 = float.from_int(g * 1000 + c)
+        for r in 0u64 .. ctx.group_rows {
+            let rv: f64 = float.from_int(r)
+            list.push(mut vals, base + rv * 0.125)
+        }
+        list.push(mut inputs, Float64Col(take vals, list.new()))
+    }
+    push(inputs)
+}
+
+fn fold_big_plain_sum(cg: ColumnGroup, _ctx: u64) -> (u64, u64) {
+    let n = group_rows(cg)
+    let mut sum = 0u64
+    let mut c = 0u64
+    while c < group_column_count(cg) {
+        let raw = col_raw_bytes(cg, c)
+        if list.len(raw) >= 8 {
+            let first: u64 = list.word_le(raw, 0)
+            let last: u64 = list.word_le(raw, list.len(raw) - 8)
+            sum = int.wrapping_add(sum, first)
+            sum = int.wrapping_add(sum, last)
+        }
+        c += 1
+    }
+    (n, sum)
+}
+
+@test
+pub fn large_uncompressed_and_wide_parallel_writes_match_serial(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    // 1. Multi-MB (> 4 MiB) uncompressed row groups in both write_columns_parallel
+    // and write_column_groups_parallel at w=4: 4 groups x 8 cols x 66,000 f64 =
+    // ~4.22 MiB per group (~16.9 MiB total), exercising direct large-group emit
+    // and multi-worker Shared[EncodedGroups] lifetime without hitting OOM or hang.
+    let group_rows = 66000u64
+    let groups = 4u64
+    let num_cols = 8u64
+    let total_rows = group_rows * groups
+    let schema = make_big_plain_schema(num_cols)
+
+    let mut whole_cols: List[ColumnInput] = list.with_capacity(num_cols)
+    for c in 0u64 .. num_cols {
+        let mut vals: List[f64] = list.with_capacity(total_rows)
+        for g in 0u64 .. groups {
+            let base: f64 = float.from_int(g * 1000 + c)
+            for r in 0u64 .. group_rows {
+                let rv: f64 = float.from_int(r)
+                list.push(mut vals, base + rv * 0.125)
+            }
+        }
+        list.push(mut whole_cols, Float64Col(take vals, list.new()))
+    }
+
+    let serial = write_columns(schema, Uncompressed, group_rows, list.new(), whole_cols)
+        ?=> |_| "serial big plain"
+    let expected_len = list.len(serial)
+
+    {
+        let mut par_cols: Bytes = list.with_capacity(expected_len)
+        let wrote_cols = write_columns_parallel(
+            tasks,
+            4,
+            schema,
+            Uncompressed,
+            group_rows,
+            list.new(),
+            take whole_cols,
+            scoped fn(chunk: Bytes) -> Result[(), Fault] {
+                list.append(mut par_cols, chunk)
+                Ok(())
+            },
+        )
+            ?=> |_| "write_columns_parallel big plain"
+        if wrote_cols != total_rows || par_cols != serial {
+            return Error("write_columns_parallel big plain differs from serial")
+        }
+    }
+
+    let mut par_groups: Bytes = list.with_capacity(expected_len)
+    let wrote_groups = write_column_groups_parallel(
+        tasks,
+        4,
+        schema,
+        groups,
+        Uncompressed,
+        list.new(),
+        BigPlainCtx(group_rows, num_cols),
+        fill_big_plain_group,
+        scoped fn(chunk: Bytes) -> Result[(), Fault] {
+            list.append(mut par_groups, chunk)
+            Ok(())
+        },
+    )
+        ?=> |_| "write_column_groups_parallel big plain"
+    if wrote_groups != total_rows || par_groups != serial {
+        return Error("write_column_groups_parallel big plain differs from serial")
+    }
+
+    // Verify parallel columnar read decodes all 5 multi-MB groups cleanly.
+    let fetch = scoped fn(off: u64, len: u64) -> Result[Bytes, ()] {
+        slice_of(par_groups, off, len)
+    }
+    let f = open(list.len(par_groups), fetch, limits()) ?=> |_| "open big plain"
+    let p = plan(f, everything()) ?=> |_| "plan big plain"
+    let s_parts = fold_column_groups(f, p, fetch, limits(), 0u64, fold_big_plain_sum)
+        ?=> |_| "serial fold big plain"
+    let p_parts = fold_column_groups_parallel(
+        tasks,
+        4,
+        f,
+        p,
+        fetch,
+        limits(),
+        0u64,
+        fold_big_plain_sum,
+    )
+        ?=> |_| "parallel fold big plain"
+    if s_parts != p_parts {
+        return Error("parallel fold mismatch on multi-MB uncompressed file")
+    }
+
+    // 2. Wide 120-column schema in write_columns_parallel (w=4): verifies
+    // col_slice_write_worker scales its ColSliceAdd channel byte budget cleanly.
+    let wide_cols_n = 120u64
+    let wide_rows = 400u64
+    let wide_group = 64u64
+    let mut wide_schema: List[Column] = list.with_capacity(wide_cols_n)
+    let mut wide_inputs: List[ColumnInput] = list.with_capacity(wide_cols_n)
+    for c in 0u64 .. wide_cols_n {
+        list.push(mut wide_schema, Column(name: "w\(c)", kind: Int(64), nullable: false))
+        let mut vs: List[i64] = list.with_capacity(wide_rows)
+        for r in 0u64 .. wide_rows {
+            list.push(mut vs, int.truncate(r * 1000 + c))
+        }
+        list.push(mut wide_inputs, Int64Col(take vs, list.new()))
+    }
+    let wide_serial = write_columns(wide_schema, Uncompressed, wide_group, list.new(), wide_inputs)
+        ?=> |_| "serial wide"
+    let mut wide_par: Bytes = list.new()
+    let wrote_wide = write_columns_parallel(
+        tasks,
+        4,
+        wide_schema,
+        Uncompressed,
+        wide_group,
+        list.new(),
+        take wide_inputs,
+        scoped fn(chunk: Bytes) -> Result[(), Fault] {
+            list.append(mut wide_par, chunk)
+            Ok(())
+        },
+    )
+        ?=> |_| "write_columns_parallel wide"
+    if wrote_wide != wide_rows || wide_par != wide_serial {
+        return Error("120-column write_columns_parallel differs from serial")
+    }
+    Ok(())
+}
+
+fn fill_col_group_panic_on_2(
+    g: u64,
+    ctx: ColGenCtx,
+    push: scoped fn(List[ColumnInput]) -> Result[(), Fault],
+) -> Result[(), Fault] {
+    if g == 2 {
+        fail("simulated-col-worker-crash")
+    }
+    fill_all_types_col_group(g, ctx, push)
+}
+
+fn fill_col_group_oom_on_2(
+    g: u64,
+    ctx: ColGenCtx,
+    push: scoped fn(List[ColumnInput]) -> Result[(), Fault],
+) -> Result[(), Fault] {
+    if g == 2 {
+        // Exceed the single worker's unit budget while sibling workers stay alive.
+        let mut huge: Bytes = list.with_capacity(200000000)
+        list.push(mut huge, 1u8)
+    }
+    fill_all_types_col_group(g, ctx, push)
+}
+
+fn fill_par_row_panic_on_2(
+    g: u64,
+    ctx: ParGenCtx,
+    push: scoped fn(ParRow) -> Result[(), Fault],
+) -> Result[(), Fault] {
+    if g == 2 {
+        fail("simulated-row-worker-crash")
+    }
+    fill_par_group(g, ctx, push)
+}
+
+fn fold_col_group_panic_on_2(cg: ColumnGroup, _ctx: u64) -> u64 {
+    if group_index(cg) == 2 {
+        fail("simulated-col-fold-crash")
+    }
+    group_rows(cg)
+}
+
+fn fold_row_panic_step(mut acc: u64, row: ParRow, _ctx: u64) {
+    if row.id == 150 {
+        fail("simulated-row-fold-crash")
+    }
+    acc += 1
+}
+
+fn fold_row_panic_init(_group: u64, _ctx: u64) -> u64 {
+    0u64
+}
+
+fn string_contains_bytes(hay: String, needle: Bytes) -> bool {
+    let hb = string.as_bytes(hay)
+    let hl = list.len(hb)
+    let nl = list.len(needle)
+    if nl == 0 || nl > hl {
+        return false
+    }
+    for i in 0u64 .. (hl - nl + 1) {
+        if list.slice(hb, i, i + nl) == needle {
+            return true
+        }
+    }
+    false
+}
+
+@test
+pub fn parallel_worker_death_never_deadlocks_and_reports_cause(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    // 1. Worker panic in write_column_groups_parallel (w=4, 8 groups, group 2 fails):
+    // surviving workers stay blocked in conn.receive, coordinator MUST wake via
+    // supervisor Down message and return Shape("worker failed: ..."), never hang or Decode.
+    let mut junk: Bytes = list.new()
+    match write_column_groups_parallel(
+        tasks,
+        4,
+        col_all_types_schema(),
+        8,
+        Uncompressed,
+        list.new(),
+        ColGenCtx(group_rows: 32, total_rows: 256),
+        fill_col_group_panic_on_2,
+        scoped fn(chunk: Bytes) -> Result[(), Fault] {
+            list.append(mut junk, chunk)
+            Ok(())
+        },
+    ) {
+        Error(Shape(msg)) => if !string_contains_bytes(msg, b"simulated-col-worker-crash") {
+            return Error("unexpected Shape message on col worker crash: \(msg)")
+        },
+        Error(Decode) => return Error("col worker crash misreported as Fault::Decode"),
+        _ => return Error("expected Shape fault on col worker crash"),
+    }
+
+    // 2. Worker Capacity OOM in write_column_groups_parallel (w=4, 8 groups, group 2 OOMs):
+    // must wake cleanly without hanging and report Fault::Over (never Decode).
+    list.clear(mut junk)
+    match write_column_groups_parallel(
+        tasks,
+        4,
+        col_all_types_schema(),
+        8,
+        Uncompressed,
+        list.new(),
+        ColGenCtx(group_rows: 32, total_rows: 256),
+        fill_col_group_oom_on_2,
+        scoped fn(chunk: Bytes) -> Result[(), Fault] {
+            list.append(mut junk, chunk)
+            Ok(())
+        },
+    ) {
+        Error(Over(msg)) => if !string_contains_bytes(msg, b"worker memory budget exceeded") {
+            return Error("unexpected Over message on worker OOM: \(msg)")
+        },
+        Error(Decode) => return Error("worker OOM misreported as Fault::Decode"),
+        _ => return Error("expected Over fault on worker OOM"),
+    }
+
+    // 3. Worker panic in write_groups_parallel (w=4, 8 groups, group 2 fails).
+    list.clear(mut junk)
+    match write_groups_parallel::[ParRow, ParGenCtx](
+        tasks,
+        4,
+        8,
+        Zstd(3),
+        32,
+        list.new(),
+        ParGenCtx(group_rows: 32, total_rows: 256),
+        fill_par_row_panic_on_2,
+        scoped fn(chunk: Bytes) -> Result[(), Fault] {
+            list.append(mut junk, chunk)
+            Ok(())
+        },
+    ) {
+        Error(Shape(msg)) => if !string_contains_bytes(msg, b"simulated-row-worker-crash") {
+            return Error("unexpected Shape message on row worker crash: \(msg)")
+        },
+        Error(Decode) => return Error("row worker crash misreported as Fault::Decode"),
+        _ => return Error("expected Shape fault on row worker crash"),
+    }
+
+    // 4. Worker panic in fold_column_groups_parallel and fold_rows_parallel (w=4, 6 groups).
+    let data = serial_par_bytes(384, 64, Zstd(3), list.new())?
+    let fetch = scoped fn(off: u64, len: u64) -> Result[Bytes, ()] {
+        slice_of(data, off, len)
+    }
+    let f = open(list.len(data), fetch, limits()) ?=> |_| "open"
+    let p_all = plan(f, everything()) ?=> |_| "plan"
+    match fold_column_groups_parallel(
+        tasks,
+        4,
+        f,
+        p_all,
+        fetch,
+        limits(),
+        0u64,
+        fold_col_group_panic_on_2,
+    ) {
+        Error(Shape(msg)) => if !string_contains_bytes(msg, b"simulated-col-fold-crash") {
+            return Error("unexpected Shape message on col fold crash: \(msg)")
+        },
+        Error(Decode) => return Error("col fold crash misreported as Fault::Decode"),
+        _ => return Error("expected Shape fault on col fold crash"),
+    }
+    let rd: Reader[ParRow] = reader(f, Exact) ?=> |_| "reader"
+    let p_typed = plan(f, typed_query(rd, None, None)) ?=> |_| "plan typed"
+    match fold_rows_parallel(
+        tasks,
+        4,
+        rd,
+        f,
+        p_typed,
+        fetch,
+        limits(),
+        0u64,
+        fold_row_panic_init,
+        fold_row_panic_step,
+    ) {
+        Error(Shape(msg)) => if !string_contains_bytes(msg, b"simulated-row-fold-crash") {
+            return Error("unexpected Shape message on row fold crash: \(msg)")
+        },
+        Error(Decode) => return Error("row fold crash misreported as Fault::Decode"),
+        _ => return Error("expected Shape fault on row fold crash"),
+    }
+    Ok(())
+}

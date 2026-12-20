@@ -8,9 +8,9 @@
 
 const PAR_MIN_WORKER_BYTES: u64 = 2097152
 
-const PAR_MAX_WORKER_BYTES: u64 = 67108864
-
 const PAR_CONN_BYTES: u64 = 65536
+
+const PAR_WATCH_BYTES: u64 = 32768
 
 const PAR_NONE_SLOT: u64 = 0xffffffffffffffffu64
 
@@ -202,36 +202,212 @@ fn choose_pool_plan(requested: u64) -> (u64, u64) {
         return (0u64, 0u64)
     }
     let usable = avail - headroom
-    let max_fit = usable / PAR_MIN_WORKER_BYTES
+    let min_slot = PAR_MIN_WORKER_BYTES + PAR_WATCH_BYTES
+    let max_fit = usable / min_slot
     let count = order.min(requested, max_fit)
     if count == 0 {
         return (0u64, 0u64)
     }
-    let budget = order.min(PAR_MAX_WORKER_BYTES, usable / count)
+    // `spawn_unit` reserves budget rather than resident pages; scaling with
+    // `usable / count` avoids artificial OOM on wide or uncompressed groups
+    // while keeping >= 25% headroom for the coordinator and watchers.
+    let budget = (usable / count) - PAR_WATCH_BYTES
     (count, budget)
 }
 
-fn spawn_worker_adaptive[X: cross](
+fn bounded_prefix_utf8(s: String, max_bytes: u64) -> String {
+    let raw = string.as_bytes(s)
+    if list.len(raw) <= max_bytes {
+        return clone(s)
+    }
+    let mut n = max_bytes
+    while n > 0 && (raw[n] & 0xc0u8) == 0x80u8 {
+        n -= 1
+    }
+    match string.from_utf8(clone(list.slice(raw, 0, n))) {
+        Ok(take out) => take out,
+        Error(_) => string.from("..."),
+    }
+}
+
+fn causes_to_fault_msg(cs: Causes) -> FaultMsg {
+    for c in cs {
+        return match c.kind {
+            Capacity(k) => {
+                let msg = string.from(
+                    "worker memory budget exceeded (requested \(k.requested), available \(k.available))",
+                )
+                FaultMsg(tag: 4u8, text: bounded_prefix_utf8(msg, 200u64), a: 0, b: 0)
+            },
+            Fail(m) => {
+                let mut msg = string.from("worker failed: ")
+                string.push(mut msg, bounded_prefix_utf8(m, 180u64))
+                FaultMsg(tag: 15u8, text: take msg, a: 0, b: 0)
+            },
+            Overflow => FaultMsg(
+                tag: 15u8,
+                text: string.from("worker failed: Overflow"),
+                a: 0,
+                b: 0,
+            ),
+            Bounds => FaultMsg(tag: 15u8, text: string.from("worker failed: Bounds"), a: 0, b: 0),
+            Division => FaultMsg(
+                tag: 15u8,
+                text: string.from("worker failed: Division"),
+                a: 0,
+                b: 0,
+            ),
+            Unwrap => FaultMsg(tag: 15u8, text: string.from("worker failed: Unwrap"), a: 0, b: 0),
+            Cancelled => FaultMsg(tag: 15u8, text: string.from("worker cancelled"), a: 0, b: 0),
+            OutOfTime(
+                _,
+            ) => FaultMsg(tag: 15u8, text: string.from("worker failed: OutOfTime"), a: 0, b: 0),
+            Stack => FaultMsg(tag: 15u8, text: string.from("worker failed: Stack"), a: 0, b: 0),
+        }
+    }
+    FaultMsg(tag: 15u8, text: string.from("worker failed"), a: 0, b: 0)
+}
+
+fn join_error_fault(je: JoinError) -> FaultMsg {
+    match je {
+        Failed(cs) => causes_to_fault_msg(cs),
+        Cancelled(cs) => causes_to_fault_msg(cs),
+    }
+}
+
+fn worker_down_fault(take opt: Option[FaultMsg]) -> Fault {
+    match opt {
+        Some(take fm) => unpack_fault(take fm),
+        None => Shape(string.from("worker exited unexpectedly")),
+    }
+}
+
+fn inbox_err_fault(e: InboxError) -> Fault {
+    match e {
+        Closed => Shape(string.from("worker pool closed unexpectedly")),
+        Capacity(k) => {
+            let msg = string.from(
+                "coordinator memory budget exceeded (requested \(k.requested), available \(k.available))",
+            )
+            Over(bounded_prefix_utf8(msg, 200u64))
+        },
+    }
+}
+
+fn res_chan_bytes(slots: u64) -> u64 {
+    order.max(PAR_CONN_BYTES, slots * 1024u64)
+}
+
+type SupervisedInit[X: cross, R: cross]: send {
+    tasks: Tasks,
+    worker_id: u64,
+    worker_budget: u64,
+    init: X,
+    worker: fn(take X) -> () waits,
+    tx: Client[R],
+    make_down: fn(u64, take Option[FaultMsg]) -> R,
+}
+
+fn run_supervised_worker[X: cross, R: cross](take sup: SupervisedInit[X, R]) waits {
+    let SupervisedInit(tasks, worker_id, worker_budget, init, worker, tx, make_down) = take sup
+    let opt = match task.spawn_unit(tasks, bytes worker_budget, take init, worker) {
+        Ok(take h) => match task.join(take h) {
+            Ok(()) => None,
+            Error(take je) => Some(join_error_fault(take je)),
+        },
+        Error((cap, take back)) => {
+            if cap.available > PAR_MIN_WORKER_BYTES + 4096 {
+                let retry = cap.available - 4096
+                match task.spawn_unit(tasks, bytes retry, take back, worker) {
+                    Ok(take h) => match task.join(take h) {
+                        Ok(()) => None,
+                        Error(take je) => Some(join_error_fault(take je)),
+                    },
+                    Error(_) => None,
+                }
+            } else {
+                None
+            }
+        },
+    }
+    let _ = conn.send(tx, make_down(worker_id, take opt))
+}
+
+fn spawn_supervised_adaptive[X: cross, R: cross](
     tasks: Tasks,
     remaining: u64,
     desired: u64,
+    worker_id: u64,
     take init: X,
     worker: fn(take X) -> () waits,
+    take tx: Client[R],
+    make_down: fn(u64, take Option[FaultMsg]) -> R,
 ) -> Option[(Task[()], u64)] {
-    match task.spawn_unit(tasks, bytes desired, take init, worker) {
+    let runner: fn(
+        take SupervisedInit[X, R],
+    ) -> () waits = fn(take sup: SupervisedInit[X, R]) -> () waits {
+        run_supervised_worker::[X, R](take sup)
+    }
+    let sup = SupervisedInit(
+        tasks,
+        worker_id,
+        worker_budget: desired,
+        init: take init,
+        worker,
+        tx: take tx,
+        make_down,
+    )
+    match task.try_spawn(tasks, bytes (desired + PAR_WATCH_BYTES), take sup, runner) {
         Ok(take h) => Some((take h, desired)),
         Error((cap, take back)) => {
             let usable = (cap.available * 3) / 4
             let rem = order.max(1u64, remaining)
-            let retry = order.min(desired, usable / rem)
-            if retry < PAR_MIN_WORKER_BYTES {
+            let retry_total = order.min(desired + PAR_WATCH_BYTES, usable / rem)
+            if retry_total < PAR_MIN_WORKER_BYTES + PAR_WATCH_BYTES {
                 return None
             }
-            match task.spawn_unit(tasks, bytes retry, take back, worker) {
+            let retry = retry_total - PAR_WATCH_BYTES
+            let mut sup2 = take back
+            sup2.worker_budget = retry
+            match task.try_spawn(tasks, bytes retry_total, take sup2, runner) {
                 Ok(take h) => Some((take h, retry)),
                 Error(_) => None,
             }
         },
+    }
+}
+
+fn send_u64_to_worker(txs: List[Option[Client[u64]]], w: u64, v: u64) -> u8 waits {
+    match txs[w] {
+        Some(wtx) => match conn.send(wtx, v) {
+            Ok(()) => 0u8,
+            Error(_) => 1u8,
+        },
+        None => 2u8,
+    }
+}
+
+fn send_col_slice_to_worker(txs: List[Option[Client[ColSliceMsg]]], w: u64, v: u64) -> u8 waits {
+    match txs[w] {
+        Some(wtx) => match conn.send(wtx, ColSliceRun(v)) {
+            Ok(()) => 0u8,
+            Error(_) => 1u8,
+        },
+        None => 2u8,
+    }
+}
+
+fn send_group_to_worker(
+    txs: List[Option[Client[Shared[GroupRawChunks]]]],
+    w: u64,
+    take gsh: Shared[GroupRawChunks],
+) -> u8 waits {
+    match txs[w] {
+        Some(wtx) => match conn.send(wtx, take gsh) {
+            Ok(()) => 0u8,
+            Error(_) => 1u8,
+        },
+        None => 2u8,
     }
 }
 
@@ -410,6 +586,25 @@ type GenWriteRes: cross =
     GenWriteReady(u64, Client[u64])
     | GenWriteOk(u64, u64, Shared[EncodedGroups])
     | GenWriteErr(u64, u64, FaultMsg)
+    | GenWriteDown(u64, Option[FaultMsg])
+
+fn make_gen_write_down(w: u64, take opt: Option[FaultMsg]) -> GenWriteRes {
+    GenWriteDown(w, take opt)
+}
+
+fn drain_gen_write_down(rx: Inbox[GenWriteRes], target_w: u64) -> Fault waits {
+    loop {
+        match conn.receive(rx) {
+            Ok(GenWriteDown(w, take opt)) => {
+                if w == target_w || option.is_some(opt) {
+                    return worker_down_fault(take opt)
+                }
+            },
+            Ok(_) => (),
+            Error(e) => return inbox_err_fault(e),
+        }
+    }
+}
 
 fn gen_write_worker[T: codec, C: shareable + cross](take init: GenWriteInit[T, C]) waits {
     let GenWriteInit(worker_id, compression, group_rows, ctx, fill, tx) = take init
@@ -567,9 +762,10 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
     if plan_workers <= 1 || groups <= 1 {
         return write_groups_serial(groups, compression, group_rows, notes, ctx, fill, emit)
     }
+    let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
-    ) = conn.new::[GenWriteRes](plan_workers * 2 + 2, bytes PAR_CONN_BYTES) else {
+    ) = conn.new::[GenWriteRes](res_slots, bytes res_chan_bytes(res_slots)) else {
         return write_groups_serial(groups, compression, group_rows, notes, ctx, fill, emit)
     }
     let shared_ctx = shared.new(take ctx)
@@ -579,7 +775,7 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
     ) -> () waits = fn(take init: GenWriteInit[T, C]) -> () waits {
         gen_write_worker::[T, C](take init)
     }
-    let mut handles: List[Task[()]] = list.with_capacity(plan_workers)
+    let mut watchers: List[Task[()]] = list.with_capacity(plan_workers)
     let mut all_groups: List[Group] = list.with_capacity(groups)
     let num_cols = list.len(cols)
     let mut total_rows = 0u64
@@ -587,6 +783,7 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
     let mut fell_back_serial = false
     let mut footer_emitted = false
     {
+        let rx = take res_rx
         {
             let rtx = take res_tx
             let mut budget = worker_budget
@@ -600,32 +797,62 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
                     tx: conn.client(rtx),
                 )
                 let rem = plan_workers - w
-                match spawn_worker_adaptive(tasks, rem, budget, take init, worker_fn) {
-                    Some((take h, used_budget)) => {
+                match spawn_supervised_adaptive(
+                    tasks,
+                    rem,
+                    budget,
+                    w,
+                    take init,
+                    worker_fn,
+                    conn.client(rtx),
+                    make_gen_write_down,
+                ) {
+                    Some((take wh, used_budget)) => {
                         budget = used_budget
-                        list.push(mut handles, take h)
+                        list.push(mut watchers, take wh)
                     },
                     None => break,
                 }
             }
         }
-        let spawned = list.len(handles)
+        let spawned = list.len(watchers)
         let mut txs: List[Option[Client[u64]]] = list.with_capacity(spawned)
+        let mut startup_seen: List[bool] = list.with_capacity(spawned)
         for _ in 0u64 .. spawned {
             list.push(mut txs, None)
+            list.push(mut startup_seen, false)
         }
         let mut idle: List[u64] = list.with_capacity(spawned)
-        for _ in 0u64 .. spawned {
-            match conn.receive(res_rx) {
+        let mut startup_done = 0u64
+        while startup_done < spawned && option.is_none(failed) {
+            match conn.receive(rx) {
                 Ok(GenWriteReady(w, take wtx)) => {
                     txs[w] = Some(take wtx)
                     list.push(mut idle, w)
+                    if !startup_seen[w] {
+                        startup_seen[w] = true
+                        startup_done += 1
+                    }
                 },
-                _ => break,
+                Ok(GenWriteDown(w, take opt)) => {
+                    if option.is_some(opt) || startup_seen[w] {
+                        failed = Some(worker_down_fault(take opt))
+                        break
+                    }
+                    startup_seen[w] = true
+                    startup_done += 1
+                },
+                Ok(_) => (),
+                Error(e) => {
+                    failed = Some(inbox_err_fault(e))
+                    break
+                },
             }
         }
         let active = list.len(idle)
-        if active == 0 {
+        if option.is_some(failed) {
+            ()
+        } else if active == 0 {
             fell_back_serial = true
         } else {
             let window = order.min(active * 2, active + 8)
@@ -650,12 +877,14 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
                     && next_send < first_err_idx
                     && (next_send - next_emit) < window {
                     let w = option.unwrap(list.pop(mut idle))
-                    let Some(wtx) = txs[w] else {
-                        failed = Some(Decode)
+                    let st = send_u64_to_worker(txs, w, next_send)
+                    if st == 2u8 {
+                        failed = Some(Shape(string.from("worker channel missing")))
                         break
                     }
-                    if let Error(_) = conn.send(wtx, next_send) {
-                        failed = Some(Decode)
+                    if st != 0u8 {
+                        txs[w] = None
+                        failed = Some(drain_gen_write_down(rx, w))
                         break
                     }
                     next_send += 1
@@ -664,7 +893,7 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
                 if option.is_some(failed) || in_flight == 0 {
                     break
                 }
-                match conn.receive(res_rx) {
+                match conn.receive(rx) {
                     Ok(GenWriteReady(w, take wtx)) => {
                         txs[w] = Some(take wtx)
                         list.push(mut idle, w)
@@ -682,13 +911,17 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
                             first_err = Some(unpack_fault(take fm))
                         }
                     },
-                    Error(_) => {
-                        failed = Some(Decode)
+                    Ok(GenWriteDown(_, take opt)) => {
+                        failed = Some(worker_down_fault(take opt))
+                        break
+                    },
+                    Error(e) => {
+                        failed = Some(inbox_err_fault(e))
                         break
                     },
                 }
                 loop {
-                    match conn.try_receive(res_rx) {
+                    match conn.try_receive(rx) {
                         Ok(GenWriteReady(w, take wtx)) => {
                             txs[w] = Some(take wtx)
                             list.push(mut idle, w)
@@ -706,8 +939,19 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
                                 first_err = Some(unpack_fault(take fm))
                             }
                         },
+                        Ok(GenWriteDown(_, take opt)) => {
+                            failed = Some(worker_down_fault(take opt))
+                            break
+                        },
+                        Error(Capacity(k)) => {
+                            failed = Some(inbox_err_fault(Capacity(k)))
+                            break
+                        },
                         Error(_) => break,
                     }
+                }
+                if option.is_some(failed) {
+                    break
                 }
                 if first_err_idx <= next_emit {
                     failed = replace(mut first_err, None)
@@ -732,36 +976,49 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
                         || (run_end == first_err_idx && option.is_some(first_err))
                     if !need_emit {
                         ()
-                    } else if run_count == 1 && !is_final {
-                        let sh = option.unwrap(replace(mut ready[next_emit], None))
-                        next_emit += 1
-                        // Dispatch idle workers before emit() so disk I/O overlaps with encoding.
-                        while list.len(idle) > 0
-                            && next_send < groups
-                            && next_send < first_err_idx
-                            && (next_send - next_emit) < window {
-                            let w = option.unwrap(list.pop(mut idle))
-                            let Some(wtx) = txs[w] else {
-                                failed = Some(Decode)
+                    } else if (run_count == 1 && !is_final)
+                        || run_bytes > PAR_EMIT_COALESCE_BYTES * 2 {
+                        while next_emit < run_end {
+                            let sh = option.unwrap(replace(mut ready[next_emit], None))
+                            next_emit += 1
+                            // Dispatch idle workers before emit() so disk I/O overlaps with encoding.
+                            while list.len(idle) > 0
+                                && next_send < groups
+                                && next_send < first_err_idx
+                                && (next_send - next_emit) < window {
+                                let w = option.unwrap(list.pop(mut idle))
+                                let st = send_u64_to_worker(txs, w, next_send)
+                                if st == 2u8 {
+                                    failed = Some(Shape(string.from("worker channel missing")))
+                                    break
+                                }
+                                if st != 0u8 {
+                                    txs[w] = None
+                                    failed = Some(drain_gen_write_down(rx, w))
+                                    break
+                                }
+                                next_send += 1
+                                in_flight += 1
+                            }
+                            if option.is_some(failed) {
                                 break
                             }
-                            if let Error(_) = conn.send(wtx, next_send) {
-                                failed = Some(Decode)
-                                break
+                            total_rows += unpack_encoded_groups(
+                                sh,
+                                num_cols,
+                                flushed,
+                                mut all_groups,
+                            )
+                            if list.len(sh.bytes) > 0 {
+                                flushed += list.len(sh.bytes)
+                                if let Error(take f) = emit(sh.bytes) {
+                                    failed = Some(take f)
+                                    break
+                                }
                             }
-                            next_send += 1
-                            in_flight += 1
                         }
                         if option.is_some(failed) {
                             break
-                        }
-                        total_rows += unpack_encoded_groups(sh, num_cols, flushed, mut all_groups)
-                        if list.len(sh.bytes) > 0 {
-                            flushed += list.len(sh.bytes)
-                            if let Error(take f) = emit(sh.bytes) {
-                                failed = Some(take f)
-                                break
-                            }
                         }
                     } else {
                         list.clear(mut emit_buf)
@@ -788,12 +1045,14 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
                             && next_send < first_err_idx
                             && (next_send - next_emit) < window {
                             let w = option.unwrap(list.pop(mut idle))
-                            let Some(wtx) = txs[w] else {
-                                failed = Some(Decode)
+                            let st = send_u64_to_worker(txs, w, next_send)
+                            if st == 2u8 {
+                                failed = Some(Shape(string.from("worker channel missing")))
                                 break
                             }
-                            if let Error(_) = conn.send(wtx, next_send) {
-                                failed = Some(Decode)
+                            if st != 0u8 {
+                                txs[w] = None
+                                failed = Some(drain_gen_write_down(rx, w))
                                 break
                             }
                             next_send += 1
@@ -830,8 +1089,8 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
         }
         list.clear(mut txs)
     }
-    for take h in take handles {
-        let _ = task.join(take h)
+    for take wh in take watchers {
+        let _ = task.join(take wh)
     }
     if fell_back_serial {
         return write_groups_serial::[T, C](
@@ -897,6 +1156,28 @@ type ColWriteReq: cross {
 type ColWriteRes: cross =
     ColWriteReady(u64, Client[ColWriteReq])
     | ColWriteDone(u64, u64, Shared[EncodedCol])
+    | ColWriteDown(u64, Option[FaultMsg])
+
+fn make_col_write_down(w: u64, take opt: Option[FaultMsg]) -> ColWriteRes {
+    ColWriteDown(w, take opt)
+}
+
+fn col_write_down_message(opt: Option[FaultMsg]) -> String {
+    match opt {
+        Some(fm) => clone(fm.text),
+        None => string.from("parallel writer worker exited unexpectedly"),
+    }
+}
+
+fn abort_parallel_writer(mut w: ParallelWriter, take msg: String) waits {
+    list.clear(mut w.txs)
+    w.rx = None
+    let handles = replace(mut w.handles, list.new())
+    for take h in take handles {
+        let _ = task.join(take h)
+    }
+    fail(take msg)
+}
 
 type ColWriteInit: cross {
     worker_id: u64,
@@ -1021,7 +1302,8 @@ fn unpack_col_schema(p: ColSchemaPack) -> List[Column] {
 fn col_write_worker(take init: ColWriteInit) waits {
     let ColWriteInit(worker_id, chan_cap, schema, tx) = take init
     let columns = unpack_col_schema(schema)
-    let Ok((take wtx, take rx)) = conn.new::[ColWriteReq](chan_cap, bytes PAR_CONN_BYTES) else {
+    let chan_bytes = order.max(PAR_CONN_BYTES, chan_cap * 512u64)
+    let Ok((take wtx, take rx)) = conn.new::[ColWriteReq](chan_cap, bytes chan_bytes) else {
         return
     }
     if let Error(_) = conn.send(tx, ColWriteReady(worker_id, take wtx)) {
@@ -1158,11 +1440,11 @@ pub fn writer_parallel(
         ))
     }
     let window = order.max(2u64, order.min(plan_workers, 4u64))
-    let res_cap = order.max(plan_workers * 4, count * (window + 1) + plan_workers)
+    let res_cap = order.max(plan_workers * 4, count * (window + 1) + plan_workers * 2 + 4)
     let per_worker_cap = order.max(4u64, ((count * (window + 1)) / plan_workers) + 4)
     let Ok(
         (take res_tx, take res_rx),
-    ) = conn.new::[ColWriteRes](res_cap, bytes PAR_CONN_BYTES) else {
+    ) = conn.new::[ColWriteRes](res_cap, bytes res_chan_bytes(res_cap)) else {
         let sw = writer(clone(columns), compression, group_rows)?
         return Ok(ParallelWriter(
             columns: take columns,
@@ -1195,6 +1477,7 @@ pub fn writer_parallel(
     let mut handles: List[Task[()]] = list.with_capacity(plan_workers)
     let mut txs: List[Client[ColWriteReq]] = list.with_capacity(plan_workers)
     let mut opt_rx: Option[Inbox[ColWriteRes]] = Some(take res_rx)
+    let mut startup_err = false
     {
         {
             let rtx = take res_tx
@@ -1207,27 +1490,59 @@ pub fn writer_parallel(
                     tx: conn.client(rtx),
                 )
                 let rem = plan_workers - w
-                match spawn_worker_adaptive(tasks, rem, budget, take init, col_write_worker) {
-                    Some((take h, used_budget)) => {
+                match spawn_supervised_adaptive(
+                    tasks,
+                    rem,
+                    budget,
+                    w,
+                    take init,
+                    col_write_worker,
+                    conn.client(rtx),
+                    make_col_write_down,
+                ) {
+                    Some((take wh, used_budget)) => {
                         budget = used_budget
-                        list.push(mut handles, take h)
+                        list.push(mut handles, take wh)
                     },
                     None => break,
                 }
             }
         }
         let spawned = list.len(handles)
+        let mut startup_seen: List[bool] = list.with_capacity(spawned)
+        for _ in 0u64 .. spawned {
+            list.push(mut startup_seen, false)
+        }
+        let mut startup_done = 0u64
         if let Some(rx) = opt_rx {
-            for _ in 0u64 .. spawned {
+            while startup_done < spawned && !startup_err {
                 match conn.receive(rx) {
-                    Ok(ColWriteReady(_, take wtx)) => list.push(mut txs, take wtx),
-                    _ => break,
+                    Ok(ColWriteReady(w, take wtx)) => {
+                        list.push(mut txs, take wtx)
+                        if !startup_seen[w] {
+                            startup_seen[w] = true
+                            startup_done += 1
+                        }
+                    },
+                    Ok(ColWriteDown(w, take opt)) => {
+                        if option.is_some(opt) || startup_seen[w] {
+                            startup_err = true
+                            break
+                        }
+                        startup_seen[w] = true
+                        startup_done += 1
+                    },
+                    Ok(_) => (),
+                    Error(_) => {
+                        startup_err = true
+                        break
+                    },
                 }
             }
         }
     }
     let active = list.len(txs)
-    if active == 0 {
+    if active == 0 || startup_err {
         list.clear(mut txs)
         opt_rx = None
         for take h in take handles {
@@ -1310,6 +1625,7 @@ fn drain_ready_parallel_writer(mut w: ParallelWriter) {
 
 fn poll_parallel_writer(mut w: ParallelWriter) {
     let num_cols = list.len(w.columns)
+    let mut err_msg: Option[String] = None
     {
         if let Some(rx) = w.rx {
             loop {
@@ -1320,16 +1636,28 @@ fn poll_parallel_writer(mut w: ParallelWriter) {
                         w.ready_cols[seq * num_cols + col_idx] = Some(take encoded)
                         w.seq_done_cols[seq] += 1
                     },
+                    Ok(ColWriteDown(_, take opt)) => {
+                        err_msg = Some(col_write_down_message(take opt))
+                        break
+                    },
+                    Error(Capacity(_)) => {
+                        err_msg = Some(string.from("parallel writer coordinator memory exceeded"))
+                        break
+                    },
                     Error(_) => break,
                 }
             }
         }
+    }
+    if let Some(take msg) = take err_msg {
+        fail(take msg)
     }
     drain_ready_parallel_writer(mut w)
 }
 
 fn wait_one_parallel_writer(mut w: ParallelWriter) waits {
     let num_cols = list.len(w.columns)
+    let mut err_msg: Option[String] = None
     {
         let Some(rx) = w.rx else {
             return
@@ -1341,8 +1669,21 @@ fn wait_one_parallel_writer(mut w: ParallelWriter) waits {
                 w.ready_cols[seq * num_cols + col_idx] = Some(take encoded)
                 w.seq_done_cols[seq] += 1
             },
-            Error(_) => fail("parallel writer worker terminated unexpectedly"),
+            Ok(ColWriteDown(_, take opt)) => {
+                err_msg = Some(col_write_down_message(take opt))
+            },
+            Error(e) => {
+                err_msg = Some(
+                    match e {
+                        Closed => string.from("parallel writer worker terminated unexpectedly"),
+                        Capacity(_) => string.from("parallel writer coordinator memory exceeded"),
+                    },
+                )
+            },
         }
+    }
+    if let Some(take msg) = take err_msg {
+        abort_parallel_writer(mut w, take msg)
     }
     poll_parallel_writer(mut w)
 }
@@ -2445,6 +2786,25 @@ type FoldRes[
     FoldReady(u64, Client[Shared[GroupRawChunks]])
     | FoldOk(u64, u64, A)
     | FoldErr(u64, u64, FaultMsg)
+    | FoldDown(u64, Option[FaultMsg])
+
+fn make_fold_down[A: cross](w: u64, take opt: Option[FaultMsg]) -> FoldRes[A] {
+    FoldDown(w, take opt)
+}
+
+fn drain_fold_down[A: cross](rx: Inbox[FoldRes[A]], target_w: u64) -> Fault waits {
+    loop {
+        match conn.receive(rx) {
+            Ok(FoldDown(w, take opt)) => {
+                if w == target_w || option.is_some(opt) {
+                    return worker_down_fault(take opt)
+                }
+            },
+            Ok(_) => (),
+            Error(e) => return inbox_err_fault(e),
+        }
+    }
+}
 
 fn fold_group_local[T, C, A](
     codec: std.codec.Codec[T],
@@ -2704,9 +3064,10 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
     if plan_workers <= 1 || ng <= 1 {
         return fold_rows_serial::[T, C, A](r, f, p, meta, fetch, l, ctx, init, step)
     }
+    let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
-    ) = conn.new::[FoldRes[A]](plan_workers * 2 + 2, bytes PAR_CONN_BYTES) else {
+    ) = conn.new::[FoldRes[A]](res_slots, bytes res_chan_bytes(res_slots)) else {
         return fold_rows_serial::[T, C, A](r, f, p, meta, fetch, l, ctx, init, step)
     }
     let bound_slots = clone(meta.bound_slots)
@@ -2717,11 +3078,19 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
     ) -> () waits = fn(take winit: FoldInit[T, C, A]) -> () waits {
         fold_worker::[T, C, A](take winit)
     }
-    let mut handles: List[Task[()]] = list.with_capacity(plan_workers)
+    let down_fn: fn(
+        u64,
+        take Option[FaultMsg],
+    ) -> FoldRes[A] = fn(w: u64, take opt: Option[FaultMsg]) -> FoldRes[A] {
+        make_fold_down::[A](w, take opt)
+    }
+    let mut watchers: List[Task[()]] = list.with_capacity(plan_workers)
     let mut results: List[Option[A]] = list.with_capacity(ng)
     let mut first_err: Option[Fault] = None
+    let mut fatal_err: Option[Fault] = None
     let mut fell_back_serial = false
     {
+        let rx = take res_rx
         {
             let rtx = take res_tx
             let mut budget = worker_budget
@@ -2735,32 +3104,62 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
                     tx: conn.client(rtx),
                 )
                 let rem = plan_workers - w
-                match spawn_worker_adaptive(tasks, rem, budget, take winit, worker_fn) {
-                    Some((take h, used_budget)) => {
+                match spawn_supervised_adaptive(
+                    tasks,
+                    rem,
+                    budget,
+                    w,
+                    take winit,
+                    worker_fn,
+                    conn.client(rtx),
+                    down_fn,
+                ) {
+                    Some((take wh, used_budget)) => {
                         budget = used_budget
-                        list.push(mut handles, take h)
+                        list.push(mut watchers, take wh)
                     },
                     None => break,
                 }
             }
         }
-        let spawned = list.len(handles)
+        let spawned = list.len(watchers)
         let mut txs: List[Option[Client[Shared[GroupRawChunks]]]] = list.with_capacity(spawned)
+        let mut startup_seen: List[bool] = list.with_capacity(spawned)
         for _ in 0u64 .. spawned {
             list.push(mut txs, None)
+            list.push(mut startup_seen, false)
         }
         let mut idle: List[u64] = list.with_capacity(spawned)
-        for _ in 0u64 .. spawned {
-            match conn.receive(res_rx) {
+        let mut startup_done = 0u64
+        while startup_done < spawned && option.is_none(fatal_err) {
+            match conn.receive(rx) {
                 Ok(FoldReady(w, take wtx)) => {
                     txs[w] = Some(take wtx)
                     list.push(mut idle, w)
+                    if !startup_seen[w] {
+                        startup_seen[w] = true
+                        startup_done += 1
+                    }
                 },
-                _ => break,
+                Ok(FoldDown(w, take opt)) => {
+                    if option.is_some(opt) || startup_seen[w] {
+                        fatal_err = Some(worker_down_fault(take opt))
+                        break
+                    }
+                    startup_seen[w] = true
+                    startup_done += 1
+                },
+                Ok(_) => (),
+                Error(e) => {
+                    fatal_err = Some(inbox_err_fault(e))
+                    break
+                },
             }
         }
         let active = list.len(idle)
-        if active == 0 {
+        if option.is_some(fatal_err) {
+            ()
+        } else if active == 0 {
             fell_back_serial = true
         } else {
             for _ in 0u64 .. ng {
@@ -2770,25 +3169,20 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
             let mut in_flight = 0u64
             let mut completed = 0u64
             let mut first_err_idx = ng
-            while completed < ng {
+            while completed < ng && option.is_none(fatal_err) {
                 while list.len(idle) > 0 && next_send < ng && next_send < first_err_idx {
                     let w = option.unwrap(list.pop(mut idle))
-                    let Some(wtx) = txs[w] else {
-                        if next_send < first_err_idx {
-                            first_err_idx = next_send
-                            first_err = Some(Decode)
-                        }
-                        break
-                    }
                     match fetch_group_raw(f, p, next_send, fetch, l, true, bound_slots) {
                         Ok(take grp) => {
                             let gsh = shared.new(take grp)
-                            if let Error(_) = conn.send(wtx, take gsh) {
-                                if next_send < first_err_idx {
-                                    first_err_idx = next_send
-                                    first_err = Some(Decode)
-                                }
-                                list.push(mut idle, w)
+                            let st = send_group_to_worker(txs, w, take gsh)
+                            if st == 2u8 {
+                                fatal_err = Some(Shape(string.from("worker channel missing")))
+                                break
+                            }
+                            if st != 0u8 {
+                                txs[w] = None
+                                fatal_err = Some(drain_fold_down::[A](rx, w))
                                 break
                             }
                             next_send += 1
@@ -2804,10 +3198,10 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
                         },
                     }
                 }
-                if in_flight == 0 {
+                if option.is_some(fatal_err) || in_flight == 0 {
                     break
                 }
-                match conn.receive(res_rx) {
+                match conn.receive(rx) {
                     Ok(FoldReady(w, take wtx)) => {
                         txs[w] = Some(take wtx)
                         list.push(mut idle, w)
@@ -2827,16 +3221,17 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
                             first_err = Some(unpack_fault(take fm))
                         }
                     },
-                    Error(_) => {
-                        if 0 < first_err_idx {
-                            first_err_idx = 0
-                            first_err = Some(Decode)
-                        }
+                    Ok(FoldDown(_, take opt)) => {
+                        fatal_err = Some(worker_down_fault(take opt))
+                        break
+                    },
+                    Error(e) => {
+                        fatal_err = Some(inbox_err_fault(e))
                         break
                     },
                 }
                 loop {
-                    match conn.try_receive(res_rx) {
+                    match conn.try_receive(rx) {
                         Ok(FoldReady(w, take wtx)) => {
                             txs[w] = Some(take wtx)
                             list.push(mut idle, w)
@@ -2856,6 +3251,14 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
                                 first_err = Some(unpack_fault(take fm))
                             }
                         },
+                        Ok(FoldDown(_, take opt)) => {
+                            fatal_err = Some(worker_down_fault(take opt))
+                            break
+                        },
+                        Error(Capacity(k)) => {
+                            fatal_err = Some(inbox_err_fault(Capacity(k)))
+                            break
+                        },
                         Error(_) => break,
                     }
                 }
@@ -2863,11 +3266,14 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
         }
         list.clear(mut txs)
     }
-    for take h in take handles {
-        let _ = task.join(take h)
+    for take wh in take watchers {
+        let _ = task.join(take wh)
     }
     if fell_back_serial {
         return fold_rows_serial::[T, C, A](r, f, p, meta_sh, fetch, l, ctx_sh, init, step)
+    }
+    if let Some(take flt) = take fatal_err {
+        return Error(take flt)
     }
     if let Some(take flt) = take first_err {
         return Error(take flt)
@@ -2895,6 +3301,25 @@ type WireRes: cross =
     WireReady(u64, Client[Shared[GroupRawChunks]])
     | WireOk(u64, u64, Shared[WireGroupOut])
     | WireErr(u64, u64, FaultMsg)
+    | WireDown(u64, Option[FaultMsg])
+
+fn make_wire_down(w: u64, take opt: Option[FaultMsg]) -> WireRes {
+    WireDown(w, take opt)
+}
+
+fn drain_wire_down(rx: Inbox[WireRes], target_w: u64) -> Fault waits {
+    loop {
+        match conn.receive(rx) {
+            Ok(WireDown(w, take opt)) => {
+                if w == target_w || option.is_some(opt) {
+                    return worker_down_fault(take opt)
+                }
+            },
+            Ok(_) => (),
+            Error(e) => return inbox_err_fault(e),
+        }
+    }
+}
 
 type WireInit: cross {
     worker_id: u64,
@@ -3105,9 +3530,10 @@ pub fn read_rows_parallel[T: codec](
     if plan_workers <= 1 || ng <= 1 {
         return read_rows_serial(r, f, p, meta, fetch, l, emit)
     }
+    let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
-    ) = conn.new::[WireRes](plan_workers * 2 + 2, bytes PAR_CONN_BYTES) else {
+    ) = conn.new::[WireRes](res_slots, bytes res_chan_bytes(res_slots)) else {
         return read_rows_serial(r, f, p, meta, fetch, l, emit)
     }
     let bound_slots = clone(meta.bound_slots)
@@ -3115,10 +3541,11 @@ pub fn read_rows_parallel[T: codec](
     let worker_fn: fn(take WireInit) -> () waits = fn(take winit: WireInit) -> () waits {
         wire_read_worker::[T](take winit)
     }
-    let mut handles: List[Task[()]] = list.with_capacity(plan_workers)
+    let mut watchers: List[Task[()]] = list.with_capacity(plan_workers)
     let mut failed: Option[Fault] = None
     let mut fell_back_serial = false
     {
+        let rx = take res_rx
         {
             let rtx = take res_tx
             let mut budget = worker_budget
@@ -3129,32 +3556,62 @@ pub fn read_rows_parallel[T: codec](
                     tx: conn.client(rtx),
                 )
                 let rem = plan_workers - w
-                match spawn_worker_adaptive(tasks, rem, budget, take winit, worker_fn) {
-                    Some((take h, used_budget)) => {
+                match spawn_supervised_adaptive(
+                    tasks,
+                    rem,
+                    budget,
+                    w,
+                    take winit,
+                    worker_fn,
+                    conn.client(rtx),
+                    make_wire_down,
+                ) {
+                    Some((take wh, used_budget)) => {
                         budget = used_budget
-                        list.push(mut handles, take h)
+                        list.push(mut watchers, take wh)
                     },
                     None => break,
                 }
             }
         }
-        let spawned = list.len(handles)
+        let spawned = list.len(watchers)
         let mut txs: List[Option[Client[Shared[GroupRawChunks]]]] = list.with_capacity(spawned)
+        let mut startup_seen: List[bool] = list.with_capacity(spawned)
         for _ in 0u64 .. spawned {
             list.push(mut txs, None)
+            list.push(mut startup_seen, false)
         }
         let mut idle: List[u64] = list.with_capacity(spawned)
-        for _ in 0u64 .. spawned {
-            match conn.receive(res_rx) {
+        let mut startup_done = 0u64
+        while startup_done < spawned && option.is_none(failed) {
+            match conn.receive(rx) {
                 Ok(WireReady(w, take wtx)) => {
                     txs[w] = Some(take wtx)
                     list.push(mut idle, w)
+                    if !startup_seen[w] {
+                        startup_seen[w] = true
+                        startup_done += 1
+                    }
                 },
-                _ => break,
+                Ok(WireDown(w, take opt)) => {
+                    if option.is_some(opt) || startup_seen[w] {
+                        failed = Some(worker_down_fault(take opt))
+                        break
+                    }
+                    startup_seen[w] = true
+                    startup_done += 1
+                },
+                Ok(_) => (),
+                Error(e) => {
+                    failed = Some(inbox_err_fault(e))
+                    break
+                },
             }
         }
         let active = list.len(idle)
-        if active == 0 {
+        if option.is_some(failed) {
+            ()
+        } else if active == 0 {
             fell_back_serial = true
         } else {
             let window = order.min(active * 2, active + 4)
@@ -3177,22 +3634,17 @@ pub fn read_rows_parallel[T: codec](
                     && next_send < first_err_idx
                     && (next_send - next_emit) < window {
                     let w = option.unwrap(list.pop(mut idle))
-                    let Some(wtx) = txs[w] else {
-                        if next_send < first_err_idx {
-                            first_err_idx = next_send
-                            first_err = Some(Decode)
-                        }
-                        break
-                    }
                     match fetch_group_raw(f, p, next_send, fetch, l, true, bound_slots) {
                         Ok(take grp) => {
                             let gsh = shared.new(take grp)
-                            if let Error(_) = conn.send(wtx, take gsh) {
-                                if next_send < first_err_idx {
-                                    first_err_idx = next_send
-                                    first_err = Some(Decode)
-                                }
-                                list.push(mut idle, w)
+                            let st = send_group_to_worker(txs, w, take gsh)
+                            if st == 2u8 {
+                                failed = Some(Shape(string.from("worker channel missing")))
+                                break
+                            }
+                            if st != 0u8 {
+                                txs[w] = None
+                                failed = Some(drain_wire_down(rx, w))
                                 break
                             }
                             next_send += 1
@@ -3208,6 +3660,9 @@ pub fn read_rows_parallel[T: codec](
                         },
                     }
                 }
+                if option.is_some(failed) {
+                    break
+                }
                 if first_err_idx <= next_emit {
                     failed = replace(mut first_err, None)
                     break
@@ -3215,7 +3670,7 @@ pub fn read_rows_parallel[T: codec](
                 if in_flight == 0 {
                     break
                 }
-                match conn.receive(res_rx) {
+                match conn.receive(rx) {
                     Ok(WireReady(w, take wtx)) => {
                         txs[w] = Some(take wtx)
                         list.push(mut idle, w)
@@ -3233,13 +3688,17 @@ pub fn read_rows_parallel[T: codec](
                             first_err = Some(unpack_fault(take fm))
                         }
                     },
-                    Error(_) => {
-                        failed = Some(Decode)
+                    Ok(WireDown(_, take opt)) => {
+                        failed = Some(worker_down_fault(take opt))
+                        break
+                    },
+                    Error(e) => {
+                        failed = Some(inbox_err_fault(e))
                         break
                     },
                 }
                 loop {
-                    match conn.try_receive(res_rx) {
+                    match conn.try_receive(rx) {
                         Ok(WireReady(w, take wtx)) => {
                             txs[w] = Some(take wtx)
                             list.push(mut idle, w)
@@ -3257,8 +3716,19 @@ pub fn read_rows_parallel[T: codec](
                                 first_err = Some(unpack_fault(take fm))
                             }
                         },
+                        Ok(WireDown(_, take opt)) => {
+                            failed = Some(worker_down_fault(take opt))
+                            break
+                        },
+                        Error(Capacity(k)) => {
+                            failed = Some(inbox_err_fault(Capacity(k)))
+                            break
+                        },
                         Error(_) => break,
                     }
+                }
+                if option.is_some(failed) {
+                    break
                 }
                 while next_emit < ng {
                     if first_err_idx <= next_emit {
@@ -3286,8 +3756,8 @@ pub fn read_rows_parallel[T: codec](
         }
         list.clear(mut txs)
     }
-    for take h in take handles {
-        let _ = task.join(take h)
+    for take wh in take watchers {
+        let _ = task.join(take wh)
     }
     if fell_back_serial {
         return read_rows_serial(r, f, p, meta_sh, fetch, l, emit)
@@ -3341,6 +3811,25 @@ type BatchRes: cross =
     BatchReady(u64, Client[Shared[GroupRawChunks]])
     | BatchOk(u64, u64, Shared[BatchGroupOut])
     | BatchErr(u64, u64, FaultMsg)
+    | BatchDown(u64, Option[FaultMsg])
+
+fn make_batch_down(w: u64, take opt: Option[FaultMsg]) -> BatchRes {
+    BatchDown(w, take opt)
+}
+
+fn drain_batch_down(rx: Inbox[BatchRes], target_w: u64) -> Fault waits {
+    loop {
+        match conn.receive(rx) {
+            Ok(BatchDown(w, take opt)) => {
+                if w == target_w || option.is_some(opt) {
+                    return worker_down_fault(take opt)
+                }
+            },
+            Ok(_) => (),
+            Error(e) => return inbox_err_fault(e),
+        }
+    }
+}
 
 type BatchInit: cross {
     worker_id: u64,
@@ -3508,9 +3997,10 @@ pub fn read_groups_parallel(
     if plan_workers <= 1 || ng <= 1 {
         return read_groups_serial(f, p, meta, fetch, l, emit)
     }
+    let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
-    ) = conn.new::[BatchRes](plan_workers * 2 + 2, bytes PAR_CONN_BYTES) else {
+    ) = conn.new::[BatchRes](res_slots, bytes res_chan_bytes(res_slots)) else {
         return read_groups_serial(f, p, meta, fetch, l, emit)
     }
     let projected = list.len(p.columns)
@@ -3519,10 +4009,11 @@ pub fn read_groups_parallel(
         list.push(mut proj_fields, clone(f.fields[i]))
     }
     let meta_sh = shared.new(take meta)
-    let mut handles: List[Task[()]] = list.with_capacity(plan_workers)
+    let mut watchers: List[Task[()]] = list.with_capacity(plan_workers)
     let mut failed: Option[Fault] = None
     let mut fell_back_serial = false
     {
+        let rx = take res_rx
         {
             let rtx = take res_tx
             let mut budget = worker_budget
@@ -3533,32 +4024,62 @@ pub fn read_groups_parallel(
                     tx: conn.client(rtx),
                 )
                 let rem = plan_workers - w
-                match spawn_worker_adaptive(tasks, rem, budget, take winit, batch_read_worker) {
-                    Some((take h, used_budget)) => {
+                match spawn_supervised_adaptive(
+                    tasks,
+                    rem,
+                    budget,
+                    w,
+                    take winit,
+                    batch_read_worker,
+                    conn.client(rtx),
+                    make_batch_down,
+                ) {
+                    Some((take wh, used_budget)) => {
                         budget = used_budget
-                        list.push(mut handles, take h)
+                        list.push(mut watchers, take wh)
                     },
                     None => break,
                 }
             }
         }
-        let spawned = list.len(handles)
+        let spawned = list.len(watchers)
         let mut txs: List[Option[Client[Shared[GroupRawChunks]]]] = list.with_capacity(spawned)
+        let mut startup_seen: List[bool] = list.with_capacity(spawned)
         for _ in 0u64 .. spawned {
             list.push(mut txs, None)
+            list.push(mut startup_seen, false)
         }
         let mut idle: List[u64] = list.with_capacity(spawned)
-        for _ in 0u64 .. spawned {
-            match conn.receive(res_rx) {
+        let mut startup_done = 0u64
+        while startup_done < spawned && option.is_none(failed) {
+            match conn.receive(rx) {
                 Ok(BatchReady(w, take wtx)) => {
                     txs[w] = Some(take wtx)
                     list.push(mut idle, w)
+                    if !startup_seen[w] {
+                        startup_seen[w] = true
+                        startup_done += 1
+                    }
                 },
-                _ => break,
+                Ok(BatchDown(w, take opt)) => {
+                    if option.is_some(opt) || startup_seen[w] {
+                        failed = Some(worker_down_fault(take opt))
+                        break
+                    }
+                    startup_seen[w] = true
+                    startup_done += 1
+                },
+                Ok(_) => (),
+                Error(e) => {
+                    failed = Some(inbox_err_fault(e))
+                    break
+                },
             }
         }
         let active = list.len(idle)
-        if active == 0 {
+        if option.is_some(failed) {
+            ()
+        } else if active == 0 {
             fell_back_serial = true
         } else {
             let window = order.min(active * 2, active + 4)
@@ -3582,22 +4103,17 @@ pub fn read_groups_parallel(
                     && next_send < first_err_idx
                     && (next_send - next_emit) < window {
                     let w = option.unwrap(list.pop(mut idle))
-                    let Some(wtx) = txs[w] else {
-                        if next_send < first_err_idx {
-                            first_err_idx = next_send
-                            first_err = Some(Decode)
-                        }
-                        break
-                    }
                     match fetch_group_raw(f, p, next_send, fetch, l, false, empty_slots) {
                         Ok(take grp) => {
                             let gsh = shared.new(take grp)
-                            if let Error(_) = conn.send(wtx, take gsh) {
-                                if next_send < first_err_idx {
-                                    first_err_idx = next_send
-                                    first_err = Some(Decode)
-                                }
-                                list.push(mut idle, w)
+                            let st = send_group_to_worker(txs, w, take gsh)
+                            if st == 2u8 {
+                                failed = Some(Shape(string.from("worker channel missing")))
+                                break
+                            }
+                            if st != 0u8 {
+                                txs[w] = None
+                                failed = Some(drain_batch_down(rx, w))
                                 break
                             }
                             next_send += 1
@@ -3613,6 +4129,9 @@ pub fn read_groups_parallel(
                         },
                     }
                 }
+                if option.is_some(failed) {
+                    break
+                }
                 if first_err_idx <= next_emit {
                     failed = replace(mut first_err, None)
                     break
@@ -3620,7 +4139,7 @@ pub fn read_groups_parallel(
                 if in_flight == 0 {
                     break
                 }
-                match conn.receive(res_rx) {
+                match conn.receive(rx) {
                     Ok(BatchReady(w, take wtx)) => {
                         txs[w] = Some(take wtx)
                         list.push(mut idle, w)
@@ -3638,13 +4157,17 @@ pub fn read_groups_parallel(
                             first_err = Some(unpack_fault(take fm))
                         }
                     },
-                    Error(_) => {
-                        failed = Some(Decode)
+                    Ok(BatchDown(_, take opt)) => {
+                        failed = Some(worker_down_fault(take opt))
+                        break
+                    },
+                    Error(e) => {
+                        failed = Some(inbox_err_fault(e))
                         break
                     },
                 }
                 loop {
-                    match conn.try_receive(res_rx) {
+                    match conn.try_receive(rx) {
                         Ok(BatchReady(w, take wtx)) => {
                             txs[w] = Some(take wtx)
                             list.push(mut idle, w)
@@ -3662,8 +4185,19 @@ pub fn read_groups_parallel(
                                 first_err = Some(unpack_fault(take fm))
                             }
                         },
+                        Ok(BatchDown(_, take opt)) => {
+                            failed = Some(worker_down_fault(take opt))
+                            break
+                        },
+                        Error(Capacity(k)) => {
+                            failed = Some(inbox_err_fault(Capacity(k)))
+                            break
+                        },
                         Error(_) => break,
                     }
+                }
+                if option.is_some(failed) {
+                    break
                 }
                 while next_emit < ng {
                     if first_err_idx <= next_emit {
@@ -3684,8 +4218,8 @@ pub fn read_groups_parallel(
         }
         list.clear(mut txs)
     }
-    for take h in take handles {
-        let _ = task.join(take h)
+    for take wh in take watchers {
+        let _ = task.join(take wh)
     }
     if fell_back_serial {
         return read_groups_serial(f, p, meta_sh, fetch, l, emit)
@@ -3853,9 +4387,10 @@ pub fn write_column_groups_parallel[C: shareable + cross](
     if plan_workers <= 1 || groups <= 1 {
         return write_column_groups_serial(columns, groups, compression, notes, ctx, fill, emit)
     }
+    let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
-    ) = conn.new::[GenWriteRes](plan_workers * 2 + 2, bytes PAR_CONN_BYTES) else {
+    ) = conn.new::[GenWriteRes](res_slots, bytes res_chan_bytes(res_slots)) else {
         return write_column_groups_serial(columns, groups, compression, notes, ctx, fill, emit)
     }
     let schema_sh = shared.new(pack_col_schema(columns, compression))
@@ -3865,13 +4400,14 @@ pub fn write_column_groups_parallel[C: shareable + cross](
     ) -> () waits = fn(take init: ColGroupWriteInit[C]) -> () waits {
         col_group_write_worker::[C](take init)
     }
-    let mut handles: List[Task[()]] = list.with_capacity(plan_workers)
+    let mut watchers: List[Task[()]] = list.with_capacity(plan_workers)
     let mut all_groups: List[Group] = list.with_capacity(groups)
     let mut total_rows = 0u64
     let mut failed: Option[Fault] = None
     let mut fell_back_serial = false
     let mut footer_emitted = false
     {
+        let rx = take res_rx
         {
             let rtx = take res_tx
             let mut budget = worker_budget
@@ -3884,32 +4420,62 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                     tx: conn.client(rtx),
                 )
                 let rem = plan_workers - w
-                match spawn_worker_adaptive(tasks, rem, budget, take init, worker_fn) {
-                    Some((take h, used_budget)) => {
+                match spawn_supervised_adaptive(
+                    tasks,
+                    rem,
+                    budget,
+                    w,
+                    take init,
+                    worker_fn,
+                    conn.client(rtx),
+                    make_gen_write_down,
+                ) {
+                    Some((take wh, used_budget)) => {
                         budget = used_budget
-                        list.push(mut handles, take h)
+                        list.push(mut watchers, take wh)
                     },
                     None => break,
                 }
             }
         }
-        let spawned = list.len(handles)
+        let spawned = list.len(watchers)
         let mut txs: List[Option[Client[u64]]] = list.with_capacity(spawned)
+        let mut startup_seen: List[bool] = list.with_capacity(spawned)
         for _ in 0u64 .. spawned {
             list.push(mut txs, None)
+            list.push(mut startup_seen, false)
         }
         let mut idle: List[u64] = list.with_capacity(spawned)
-        for _ in 0u64 .. spawned {
-            match conn.receive(res_rx) {
+        let mut startup_done = 0u64
+        while startup_done < spawned && option.is_none(failed) {
+            match conn.receive(rx) {
                 Ok(GenWriteReady(w, take wtx)) => {
                     txs[w] = Some(take wtx)
                     list.push(mut idle, w)
+                    if !startup_seen[w] {
+                        startup_seen[w] = true
+                        startup_done += 1
+                    }
                 },
-                _ => break,
+                Ok(GenWriteDown(w, take opt)) => {
+                    if option.is_some(opt) || startup_seen[w] {
+                        failed = Some(worker_down_fault(take opt))
+                        break
+                    }
+                    startup_seen[w] = true
+                    startup_done += 1
+                },
+                Ok(_) => (),
+                Error(e) => {
+                    failed = Some(inbox_err_fault(e))
+                    break
+                },
             }
         }
         let active = list.len(idle)
-        if active == 0 {
+        if option.is_some(failed) {
+            ()
+        } else if active == 0 {
             fell_back_serial = true
         } else {
             let window = order.min(active * 2, active + 8)
@@ -3934,12 +4500,14 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                     && next_send < first_err_idx
                     && (next_send - next_emit) < window {
                     let w = option.unwrap(list.pop(mut idle))
-                    let Some(wtx) = txs[w] else {
-                        failed = Some(Decode)
+                    let st = send_u64_to_worker(txs, w, next_send)
+                    if st == 2u8 {
+                        failed = Some(Shape(string.from("worker channel missing")))
                         break
                     }
-                    if let Error(_) = conn.send(wtx, next_send) {
-                        failed = Some(Decode)
+                    if st != 0u8 {
+                        txs[w] = None
+                        failed = Some(drain_gen_write_down(rx, w))
                         break
                     }
                     next_send += 1
@@ -3948,7 +4516,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                 if option.is_some(failed) || in_flight == 0 {
                     break
                 }
-                match conn.receive(res_rx) {
+                match conn.receive(rx) {
                     Ok(GenWriteReady(w, take wtx)) => {
                         txs[w] = Some(take wtx)
                         list.push(mut idle, w)
@@ -3966,13 +4534,17 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                             first_err = Some(unpack_fault(take fm))
                         }
                     },
-                    Error(_) => {
-                        failed = Some(Decode)
+                    Ok(GenWriteDown(_, take opt)) => {
+                        failed = Some(worker_down_fault(take opt))
+                        break
+                    },
+                    Error(e) => {
+                        failed = Some(inbox_err_fault(e))
                         break
                     },
                 }
                 loop {
-                    match conn.try_receive(res_rx) {
+                    match conn.try_receive(rx) {
                         Ok(GenWriteReady(w, take wtx)) => {
                             txs[w] = Some(take wtx)
                             list.push(mut idle, w)
@@ -3990,8 +4562,19 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                                 first_err = Some(unpack_fault(take fm))
                             }
                         },
+                        Ok(GenWriteDown(_, take opt)) => {
+                            failed = Some(worker_down_fault(take opt))
+                            break
+                        },
+                        Error(Capacity(k)) => {
+                            failed = Some(inbox_err_fault(Capacity(k)))
+                            break
+                        },
                         Error(_) => break,
                     }
+                }
+                if option.is_some(failed) {
+                    break
                 }
                 if first_err_idx <= next_emit {
                     failed = replace(mut first_err, None)
@@ -4016,35 +4599,43 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                         || (run_end == first_err_idx && option.is_some(first_err))
                     if !need_emit {
                         ()
-                    } else if run_count == 1 && !is_final {
-                        let sh = option.unwrap(replace(mut ready[next_emit], None))
-                        next_emit += 1
-                        while list.len(idle) > 0
-                            && next_send < groups
-                            && next_send < first_err_idx
-                            && (next_send - next_emit) < window {
-                            let w = option.unwrap(list.pop(mut idle))
-                            let Some(wtx) = txs[w] else {
-                                failed = Some(Decode)
+                    } else if (run_count == 1 && !is_final)
+                        || run_bytes > PAR_EMIT_COALESCE_BYTES * 2 {
+                        while next_emit < run_end {
+                            let sh = option.unwrap(replace(mut ready[next_emit], None))
+                            next_emit += 1
+                            while list.len(idle) > 0
+                                && next_send < groups
+                                && next_send < first_err_idx
+                                && (next_send - next_emit) < window {
+                                let w = option.unwrap(list.pop(mut idle))
+                                let st = send_u64_to_worker(txs, w, next_send)
+                                if st == 2u8 {
+                                    failed = Some(Shape(string.from("worker channel missing")))
+                                    break
+                                }
+                                if st != 0u8 {
+                                    txs[w] = None
+                                    failed = Some(drain_gen_write_down(rx, w))
+                                    break
+                                }
+                                next_send += 1
+                                in_flight += 1
+                            }
+                            if option.is_some(failed) {
                                 break
                             }
-                            if let Error(_) = conn.send(wtx, next_send) {
-                                failed = Some(Decode)
-                                break
+                            total_rows += unpack_encoded_groups(sh, count, flushed, mut all_groups)
+                            if list.len(sh.bytes) > 0 {
+                                flushed += list.len(sh.bytes)
+                                if let Error(take f) = emit(sh.bytes) {
+                                    failed = Some(take f)
+                                    break
+                                }
                             }
-                            next_send += 1
-                            in_flight += 1
                         }
                         if option.is_some(failed) {
                             break
-                        }
-                        total_rows += unpack_encoded_groups(sh, count, flushed, mut all_groups)
-                        if list.len(sh.bytes) > 0 {
-                            flushed += list.len(sh.bytes)
-                            if let Error(take f) = emit(sh.bytes) {
-                                failed = Some(take f)
-                                break
-                            }
                         }
                     } else {
                         list.clear(mut emit_buf)
@@ -4065,12 +4656,14 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                             && next_send < first_err_idx
                             && (next_send - next_emit) < window {
                             let w = option.unwrap(list.pop(mut idle))
-                            let Some(wtx) = txs[w] else {
-                                failed = Some(Decode)
+                            let st = send_u64_to_worker(txs, w, next_send)
+                            if st == 2u8 {
+                                failed = Some(Shape(string.from("worker channel missing")))
                                 break
                             }
-                            if let Error(_) = conn.send(wtx, next_send) {
-                                failed = Some(Decode)
+                            if st != 0u8 {
+                                txs[w] = None
+                                failed = Some(drain_gen_write_down(rx, w))
                                 break
                             }
                             next_send += 1
@@ -4107,8 +4700,8 @@ pub fn write_column_groups_parallel[C: shareable + cross](
         }
         list.clear(mut txs)
     }
-    for take h in take handles {
-        let _ = task.join(take h)
+    for take wh in take watchers {
+        let _ = task.join(take wh)
     }
     if fell_back_serial {
         return write_column_groups_serial::[C](
@@ -4156,12 +4749,31 @@ type ColSliceRes: cross =
     ColSliceReady(u64, Client[ColSliceMsg])
     | ColSliceOk(u64, u64, Shared[EncodedGroups])
     | ColSliceErr(u64, u64, FaultMsg)
+    | ColSliceDown(u64, Option[FaultMsg])
+
+fn make_col_slice_down(w: u64, take opt: Option[FaultMsg]) -> ColSliceRes {
+    ColSliceDown(w, take opt)
+}
+
+fn drain_col_slice_down(rx: Inbox[ColSliceRes], target_w: u64) -> Fault waits {
+    loop {
+        match conn.receive(rx) {
+            Ok(ColSliceDown(w, take opt)) => {
+                if w == target_w || option.is_some(opt) {
+                    return worker_down_fault(take opt)
+                }
+            },
+            Ok(_) => (),
+            Error(e) => return inbox_err_fault(e),
+        }
+    }
+}
 
 fn col_slice_write_worker(take init: ColSliceWriteInit) waits {
     let ColSliceWriteInit(worker_id, schema, num_cols, total_rows, group_rows, tx) = take init
-    let Ok(
-        (take wtx, take rx),
-    ) = conn.new::[ColSliceMsg](order.max(num_cols + 2, 4u64), bytes PAR_CONN_BYTES) else {
+    let chan_cap = order.max(num_cols + 2, 4u64)
+    let chan_bytes = order.max(PAR_CONN_BYTES, chan_cap * 512u64)
+    let Ok((take wtx, take rx)) = conn.new::[ColSliceMsg](chan_cap, bytes chan_bytes) else {
         return
     }
     if let Error(_) = conn.send(tx, ColSliceReady(worker_id, take wtx)) {
@@ -4401,9 +5013,10 @@ pub fn write_columns_parallel(
             emit,
         )
     }
+    let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
-    ) = conn.new::[ColSliceRes](plan_workers * 2 + 2, bytes PAR_CONN_BYTES) else {
+    ) = conn.new::[ColSliceRes](res_slots, bytes res_chan_bytes(res_slots)) else {
         return write_columns_serial_emit(
             columns,
             compression,
@@ -4419,13 +5032,14 @@ pub fn write_columns_parallel(
     for take c in take cols {
         list.push(mut col_shs, shared.new(take c))
     }
-    let mut handles: List[Task[()]] = list.with_capacity(plan_workers)
+    let mut watchers: List[Task[()]] = list.with_capacity(plan_workers)
     let mut all_groups: List[Group] = list.with_capacity(groups)
     let mut written_rows = 0u64
     let mut failed: Option[Fault] = None
     let mut fell_back_serial = false
     let mut footer_emitted = false
     {
+        let rx = take res_rx
         {
             let rtx = take res_tx
             let mut budget = worker_budget
@@ -4439,23 +5053,35 @@ pub fn write_columns_parallel(
                     tx: conn.client(rtx),
                 )
                 let rem = plan_workers - w
-                match spawn_worker_adaptive(tasks, rem, budget, take init, col_slice_write_worker) {
-                    Some((take h, used_budget)) => {
+                match spawn_supervised_adaptive(
+                    tasks,
+                    rem,
+                    budget,
+                    w,
+                    take init,
+                    col_slice_write_worker,
+                    conn.client(rtx),
+                    make_col_slice_down,
+                ) {
+                    Some((take wh, used_budget)) => {
                         budget = used_budget
-                        list.push(mut handles, take h)
+                        list.push(mut watchers, take wh)
                     },
                     None => break,
                 }
             }
         }
-        let spawned = list.len(handles)
+        let spawned = list.len(watchers)
         let mut txs: List[Option[Client[ColSliceMsg]]] = list.with_capacity(spawned)
+        let mut startup_seen: List[bool] = list.with_capacity(spawned)
         for _ in 0u64 .. spawned {
             list.push(mut txs, None)
+            list.push(mut startup_seen, false)
         }
         let mut idle: List[u64] = list.with_capacity(spawned)
-        for _ in 0u64 .. spawned {
-            match conn.receive(res_rx) {
+        let mut startup_done = 0u64
+        while startup_done < spawned && option.is_none(failed) {
+            match conn.receive(rx) {
                 Ok(ColSliceReady(w, take wtx)) => {
                     let mut ok_init = true
                     for i in 0u64 .. count {
@@ -4467,13 +5093,34 @@ pub fn write_columns_parallel(
                     if ok_init {
                         txs[w] = Some(take wtx)
                         list.push(mut idle, w)
+                        if !startup_seen[w] {
+                            startup_seen[w] = true
+                            startup_done += 1
+                        }
+                    } else {
+                        failed = Some(drain_col_slice_down(rx, w))
+                        break
                     }
                 },
-                _ => break,
+                Ok(ColSliceDown(w, take opt)) => {
+                    if option.is_some(opt) || startup_seen[w] {
+                        failed = Some(worker_down_fault(take opt))
+                        break
+                    }
+                    startup_seen[w] = true
+                    startup_done += 1
+                },
+                Ok(_) => (),
+                Error(e) => {
+                    failed = Some(inbox_err_fault(e))
+                    break
+                },
             }
         }
         let active = list.len(idle)
-        if active == 0 {
+        if option.is_some(failed) {
+            ()
+        } else if active == 0 {
             fell_back_serial = true
         } else {
             let window = order.min(active * 2, active + 8)
@@ -4498,12 +5145,14 @@ pub fn write_columns_parallel(
                     && next_send < first_err_idx
                     && (next_send - next_emit) < window {
                     let w = option.unwrap(list.pop(mut idle))
-                    let Some(wtx) = txs[w] else {
-                        failed = Some(Decode)
+                    let st = send_col_slice_to_worker(txs, w, next_send)
+                    if st == 2u8 {
+                        failed = Some(Shape(string.from("worker channel missing")))
                         break
                     }
-                    if let Error(_) = conn.send(wtx, ColSliceRun(next_send)) {
-                        failed = Some(Decode)
+                    if st != 0u8 {
+                        txs[w] = None
+                        failed = Some(drain_col_slice_down(rx, w))
                         break
                     }
                     next_send += 1
@@ -4512,7 +5161,7 @@ pub fn write_columns_parallel(
                 if option.is_some(failed) || in_flight == 0 {
                     break
                 }
-                match conn.receive(res_rx) {
+                match conn.receive(rx) {
                     Ok(ColSliceReady(_, _)) => (),
                     Ok(ColSliceOk(w, g, take sh)) => {
                         in_flight -= 1
@@ -4527,13 +5176,17 @@ pub fn write_columns_parallel(
                             first_err = Some(unpack_fault(take fm))
                         }
                     },
-                    Error(_) => {
-                        failed = Some(Decode)
+                    Ok(ColSliceDown(_, take opt)) => {
+                        failed = Some(worker_down_fault(take opt))
+                        break
+                    },
+                    Error(e) => {
+                        failed = Some(inbox_err_fault(e))
                         break
                     },
                 }
                 loop {
-                    match conn.try_receive(res_rx) {
+                    match conn.try_receive(rx) {
                         Ok(ColSliceReady(_, _)) => (),
                         Ok(ColSliceOk(w, g, take sh)) => {
                             in_flight -= 1
@@ -4548,8 +5201,19 @@ pub fn write_columns_parallel(
                                 first_err = Some(unpack_fault(take fm))
                             }
                         },
+                        Ok(ColSliceDown(_, take opt)) => {
+                            failed = Some(worker_down_fault(take opt))
+                            break
+                        },
+                        Error(Capacity(k)) => {
+                            failed = Some(inbox_err_fault(Capacity(k)))
+                            break
+                        },
                         Error(_) => break,
                     }
+                }
+                if option.is_some(failed) {
+                    break
                 }
                 if first_err_idx <= next_emit {
                     failed = replace(mut first_err, None)
@@ -4574,35 +5238,48 @@ pub fn write_columns_parallel(
                         || (run_end == first_err_idx && option.is_some(first_err))
                     if !need_emit {
                         ()
-                    } else if run_count == 1 && !is_final {
-                        let sh = option.unwrap(replace(mut ready[next_emit], None))
-                        next_emit += 1
-                        while list.len(idle) > 0
-                            && next_send < groups
-                            && next_send < first_err_idx
-                            && (next_send - next_emit) < window {
-                            let w = option.unwrap(list.pop(mut idle))
-                            let Some(wtx) = txs[w] else {
-                                failed = Some(Decode)
+                    } else if (run_count == 1 && !is_final)
+                        || run_bytes > PAR_EMIT_COALESCE_BYTES * 2 {
+                        while next_emit < run_end {
+                            let sh = option.unwrap(replace(mut ready[next_emit], None))
+                            next_emit += 1
+                            while list.len(idle) > 0
+                                && next_send < groups
+                                && next_send < first_err_idx
+                                && (next_send - next_emit) < window {
+                                let w = option.unwrap(list.pop(mut idle))
+                                let st = send_col_slice_to_worker(txs, w, next_send)
+                                if st == 2u8 {
+                                    failed = Some(Shape(string.from("worker channel missing")))
+                                    break
+                                }
+                                if st != 0u8 {
+                                    txs[w] = None
+                                    failed = Some(drain_col_slice_down(rx, w))
+                                    break
+                                }
+                                next_send += 1
+                                in_flight += 1
+                            }
+                            if option.is_some(failed) {
                                 break
                             }
-                            if let Error(_) = conn.send(wtx, ColSliceRun(next_send)) {
-                                failed = Some(Decode)
-                                break
+                            written_rows += unpack_encoded_groups(
+                                sh,
+                                count,
+                                flushed,
+                                mut all_groups,
+                            )
+                            if list.len(sh.bytes) > 0 {
+                                flushed += list.len(sh.bytes)
+                                if let Error(take f) = emit(sh.bytes) {
+                                    failed = Some(take f)
+                                    break
+                                }
                             }
-                            next_send += 1
-                            in_flight += 1
                         }
                         if option.is_some(failed) {
                             break
-                        }
-                        written_rows += unpack_encoded_groups(sh, count, flushed, mut all_groups)
-                        if list.len(sh.bytes) > 0 {
-                            flushed += list.len(sh.bytes)
-                            if let Error(take f) = emit(sh.bytes) {
-                                failed = Some(take f)
-                                break
-                            }
                         }
                     } else {
                         list.clear(mut emit_buf)
@@ -4628,12 +5305,14 @@ pub fn write_columns_parallel(
                             && next_send < first_err_idx
                             && (next_send - next_emit) < window {
                             let w = option.unwrap(list.pop(mut idle))
-                            let Some(wtx) = txs[w] else {
-                                failed = Some(Decode)
+                            let st = send_col_slice_to_worker(txs, w, next_send)
+                            if st == 2u8 {
+                                failed = Some(Shape(string.from("worker channel missing")))
                                 break
                             }
-                            if let Error(_) = conn.send(wtx, ColSliceRun(next_send)) {
-                                failed = Some(Decode)
+                            if st != 0u8 {
+                                txs[w] = None
+                                failed = Some(drain_col_slice_down(rx, w))
                                 break
                             }
                             next_send += 1
@@ -4670,8 +5349,8 @@ pub fn write_columns_parallel(
         }
         list.clear(mut txs)
     }
-    for take h in take handles {
-        let _ = task.join(take h)
+    for take wh in take watchers {
+        let _ = task.join(take wh)
     }
     if fell_back_serial {
         return write_columns_serial_shared_emit(
@@ -4806,9 +5485,10 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
     if plan_workers <= 1 || ng <= 1 {
         return fold_column_groups_serial::[C, A](f, p, meta, fetch, l, ctx, fold)
     }
+    let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
-    ) = conn.new::[FoldRes[A]](plan_workers * 2 + 2, bytes PAR_CONN_BYTES) else {
+    ) = conn.new::[FoldRes[A]](res_slots, bytes res_chan_bytes(res_slots)) else {
         return fold_column_groups_serial::[C, A](f, p, meta, fetch, l, ctx, fold)
     }
     let meta_sh = shared.new(take meta)
@@ -4818,12 +5498,20 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
     ) -> () waits = fn(take winit: ColFoldInit[C, A]) -> () waits {
         col_fold_worker::[C, A](take winit)
     }
-    let mut handles: List[Task[()]] = list.with_capacity(plan_workers)
+    let down_fn: fn(
+        u64,
+        take Option[FaultMsg],
+    ) -> FoldRes[A] = fn(w: u64, take opt: Option[FaultMsg]) -> FoldRes[A] {
+        make_fold_down::[A](w, take opt)
+    }
+    let mut watchers: List[Task[()]] = list.with_capacity(plan_workers)
     let mut results: List[Option[A]] = list.with_capacity(ng)
     let mut first_err: Option[Fault] = None
+    let mut fatal_err: Option[Fault] = None
     let mut fell_back_serial = false
     let empty_slots: List[u64] = list.new()
     {
+        let rx = take res_rx
         {
             let rtx = take res_tx
             let mut budget = worker_budget
@@ -4836,32 +5524,62 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
                     tx: conn.client(rtx),
                 )
                 let rem = plan_workers - w
-                match spawn_worker_adaptive(tasks, rem, budget, take winit, worker_fn) {
-                    Some((take h, used_budget)) => {
+                match spawn_supervised_adaptive(
+                    tasks,
+                    rem,
+                    budget,
+                    w,
+                    take winit,
+                    worker_fn,
+                    conn.client(rtx),
+                    down_fn,
+                ) {
+                    Some((take wh, used_budget)) => {
                         budget = used_budget
-                        list.push(mut handles, take h)
+                        list.push(mut watchers, take wh)
                     },
                     None => break,
                 }
             }
         }
-        let spawned = list.len(handles)
+        let spawned = list.len(watchers)
         let mut txs: List[Option[Client[Shared[GroupRawChunks]]]] = list.with_capacity(spawned)
+        let mut startup_seen: List[bool] = list.with_capacity(spawned)
         for _ in 0u64 .. spawned {
             list.push(mut txs, None)
+            list.push(mut startup_seen, false)
         }
         let mut idle: List[u64] = list.with_capacity(spawned)
-        for _ in 0u64 .. spawned {
-            match conn.receive(res_rx) {
+        let mut startup_done = 0u64
+        while startup_done < spawned && option.is_none(fatal_err) {
+            match conn.receive(rx) {
                 Ok(FoldReady(w, take wtx)) => {
                     txs[w] = Some(take wtx)
                     list.push(mut idle, w)
+                    if !startup_seen[w] {
+                        startup_seen[w] = true
+                        startup_done += 1
+                    }
                 },
-                _ => break,
+                Ok(FoldDown(w, take opt)) => {
+                    if option.is_some(opt) || startup_seen[w] {
+                        fatal_err = Some(worker_down_fault(take opt))
+                        break
+                    }
+                    startup_seen[w] = true
+                    startup_done += 1
+                },
+                Ok(_) => (),
+                Error(e) => {
+                    fatal_err = Some(inbox_err_fault(e))
+                    break
+                },
             }
         }
         let active = list.len(idle)
-        if active == 0 {
+        if option.is_some(fatal_err) {
+            ()
+        } else if active == 0 {
             fell_back_serial = true
         } else {
             for _ in 0u64 .. ng {
@@ -4871,24 +5589,20 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
             let mut in_flight = 0u64
             let mut completed = 0u64
             let mut first_err_idx = ng
-            while completed < ng {
+            while completed < ng && option.is_none(fatal_err) {
                 while list.len(idle) > 0 && next_send < ng && next_send < first_err_idx {
                     let w = option.unwrap(list.pop(mut idle))
-                    let Some(wtx) = txs[w] else {
-                        if next_send < first_err_idx {
-                            first_err_idx = next_send
-                            first_err = Some(Decode)
-                        }
-                        break
-                    }
                     match fetch_group_raw(f, p, next_send, fetch, l, false, empty_slots) {
                         Ok(take grp) => {
                             let gsh = shared.new(take grp)
-                            if let Error(_) = conn.send(wtx, take gsh) {
-                                if next_send < first_err_idx {
-                                    first_err_idx = next_send
-                                    first_err = Some(Decode)
-                                }
+                            let st = send_group_to_worker(txs, w, take gsh)
+                            if st == 2u8 {
+                                fatal_err = Some(Shape(string.from("worker channel missing")))
+                                break
+                            }
+                            if st != 0u8 {
+                                txs[w] = None
+                                fatal_err = Some(drain_fold_down::[A](rx, w))
                                 break
                             }
                             next_send += 1
@@ -4904,10 +5618,10 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
                         },
                     }
                 }
-                if in_flight == 0 {
+                if option.is_some(fatal_err) || in_flight == 0 {
                     break
                 }
-                match conn.receive(res_rx) {
+                match conn.receive(rx) {
                     Ok(FoldReady(w, take wtx)) => {
                         txs[w] = Some(take wtx)
                         list.push(mut idle, w)
@@ -4927,15 +5641,17 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
                             first_err = Some(unpack_fault(take fm))
                         }
                     },
-                    Error(_) => {
-                        if !option.is_some(first_err) {
-                            first_err = Some(Decode)
-                        }
+                    Ok(FoldDown(_, take opt)) => {
+                        fatal_err = Some(worker_down_fault(take opt))
+                        break
+                    },
+                    Error(e) => {
+                        fatal_err = Some(inbox_err_fault(e))
                         break
                     },
                 }
                 loop {
-                    match conn.try_receive(res_rx) {
+                    match conn.try_receive(rx) {
                         Ok(FoldReady(w, take wtx)) => {
                             txs[w] = Some(take wtx)
                             list.push(mut idle, w)
@@ -4955,6 +5671,14 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
                                 first_err = Some(unpack_fault(take fm))
                             }
                         },
+                        Ok(FoldDown(_, take opt)) => {
+                            fatal_err = Some(worker_down_fault(take opt))
+                            break
+                        },
+                        Error(Capacity(k)) => {
+                            fatal_err = Some(inbox_err_fault(Capacity(k)))
+                            break
+                        },
                         Error(_) => break,
                     }
                 }
@@ -4962,11 +5686,14 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
         }
         list.clear(mut txs)
     }
-    for take h in take handles {
-        let _ = task.join(take h)
+    for take wh in take watchers {
+        let _ = task.join(take wh)
     }
     if fell_back_serial {
         return fold_column_groups_serial::[C, A](f, p, meta_sh, fetch, l, ctx_sh, fold)
+    }
+    if let Some(take flt) = take fatal_err {
+        return Error(take flt)
     }
     if let Some(take flt) = take first_err {
         return Error(take flt)
