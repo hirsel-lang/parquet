@@ -318,17 +318,23 @@ fn hybrid_decode_into(
             list.fill(mut out, order.min(run, want), x)
         } else {
             let groups = header >> 1
-            if groups == 0 || groups > (end - at) {
+            if groups == 0 {
+                return Error(Truncated)
+            }
+            let take_values = if groups > (want + 7) / 8 {
+                want
+            } else {
+                order.min(groups * 8, want)
+            }
+            if width == 0 {
+                list.fill(mut out, take_values, 0u32)
+                continue
+            }
+            if groups > (end - at) / width {
                 return Error(Truncated)
             }
             let span = groups * width
-            if span > end - at {
-                return Error(Truncated)
-            }
-            let take_values = order.min(groups * 8, want)
-            if width == 0 {
-                list.fill(mut out, take_values, 0u32)
-            } else if width == 1 {
+            if width == 1 {
                 let full = take_values / 8
                 for g in 0u64 .. full {
                     let byte: u32 = int.widen(b[at + g])
@@ -416,7 +422,28 @@ fn hybrid_decode_into(
                         bit += 10
                     }
                 }
-            } else if width <= 16 {
+            } else if width == 16 {
+                let full = take_values / 8
+                let mut p = at
+                for _ in 0u64 .. full {
+                    let lo: u64 = list.word_le(b, p)
+                    let hi: u64 = list.word_le(b, p + 8)
+                    list.push(mut out, int.narrow(lo & 0xffffu64))
+                    list.push(mut out, int.narrow((lo >> 16) & 0xffffu64))
+                    list.push(mut out, int.narrow((lo >> 32) & 0xffffu64))
+                    list.push(mut out, int.narrow((lo >> 48) & 0xffffu64))
+                    list.push(mut out, int.narrow(hi & 0xffffu64))
+                    list.push(mut out, int.narrow((hi >> 16) & 0xffffu64))
+                    list.push(mut out, int.narrow((hi >> 32) & 0xffffu64))
+                    list.push(mut out, int.narrow((hi >> 48) & 0xffffu64))
+                    p += 16
+                }
+                let rem = take_values - full * 8
+                for j in 0u64 .. rem {
+                    let v16: u16 = list.word_le(b, p + j * 2)
+                    list.push(mut out, int.widen(v16))
+                }
+            } else if width <= 15 {
                 let full = take_values / 8
                 let mut p = at
                 let hi_bytes = width - 8

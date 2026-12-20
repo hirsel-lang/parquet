@@ -219,7 +219,36 @@ fn write_packed(mut out: Bytes, xs: List[u32], start: u64, count: u64, width: u3
         }
         return
     }
-    if width <= 16 {
+    if width == 16 {
+        let full = count / 8
+        let mut p = start
+        for _ in 0u64 .. full {
+            let word0: u64 = int.widen(xs[p])
+                | (int.widen(xs[p + 1]) << 16)
+                | (int.widen(xs[p + 2]) << 32)
+                | (int.widen(xs[p + 3]) << 48)
+            let word1: u64 = int.widen(xs[p + 4])
+                | (int.widen(xs[p + 5]) << 16)
+                | (int.widen(xs[p + 6]) << 32)
+                | (int.widen(xs[p + 7]) << 48)
+            list.put_word_le(mut out, word0)
+            list.put_word_le(mut out, word1)
+            p += 8
+        }
+        let rem = count - full * 8
+        if rem != 0 {
+            for j in 0u64 .. 8 {
+                let v: u16 = if j < rem {
+                    int.truncate(xs[p + j])
+                } else {
+                    0u16
+                }
+                list.put_word_le(mut out, v)
+            }
+        }
+        return
+    }
+    if width <= 15 {
         let full = count / 8
         let mut p = start
         let half_bits = w64 * 4
@@ -236,14 +265,8 @@ fn write_packed(mut out: Bytes, xs: List[u32], start: u64, count: u64, width: u3
                 | (int.widen(xs[p + 7]) << (w64 * 3))
             let word0 = lo4 | (hi4 << half_bits)
             list.put_word_le(mut out, word0)
-            let mut word1 = if rem_shift == 64 {
-                0u64
-            } else {
-                hi4 >> rem_shift
-            }
-            if rem_bytes == 8 {
-                list.put_word_le(mut out, word1)
-            } else if rem_bytes == 2 {
+            let mut word1 = hi4 >> rem_shift
+            if rem_bytes == 2 {
                 let w16: u16 = int.truncate(word1)
                 list.put_word_le(mut out, w16)
             } else if rem_bytes == 4 {
