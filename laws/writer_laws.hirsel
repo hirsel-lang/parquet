@@ -201,3 +201,88 @@ pub fn hybrid_keeps_repeated_short_runs_packed_in_a_long_stream() -> Result[(), 
     }
     Ok(())
 }
+
+fn small_part(b: WriteLimits, rows: u64) -> Result[Part, String] {
+    let mut w = writer([Column(name: "label", kind: Text, nullable: false)], Zstd(3), rows)
+        ?=> |_| "writer"
+    note(mut w, "source", "records")
+    Ok(bounded(take w, b) ?=> |_| "bounds")
+}
+
+@test
+pub fn bounded_parts_preserve_every_row_and_footer() -> Result[(), String] {
+    let mut b = WriteLimits(
+        row_bytes: 64,
+        group_bytes: 300,
+        footer_bytes: 4096,
+        row_groups: 2,
+        file_bytes: 8192,
+    )
+    let mut p = small_part(b, 4096)?
+    let mut out: Bytes = list.new()
+    for i in 0u64 .. 4 {
+        if !(admit(mut p, [Chars("item-\(i)")]) ?=> |_| "admit") {
+            return Error("early rotation")
+        }
+        let emitted = drain(mut p)
+        if i == 2 && list.len(emitted) == 0 {
+            return Error("group byte flush")
+        }
+        list.append(mut out, emitted)
+    }
+    if admit(mut p, [Chars("item-4")]) ?=> |_| "rotate" {
+        return Error("group limit")
+    }
+    list.append(mut out, finish_part(take p))
+    let f = whole(out) ?=> |_| "open"
+    if list.len(f.groups) != 2 || f.rows != 4 || f.notes != [("source", "records")] {
+        return Error("part metadata")
+    }
+    let q = plan(f, everything()) ?=> |_| "plan"
+    for g in 0u64 .. 2 {
+        let batch = read_group(f, q, g, out, [], limits()) ?=> |_| "read"
+        for r in 0u64 .. 2 {
+            let Chars(s) = batch.columns[0][r] else {
+                return Error("missing item")
+            }
+            if s != "item-\(g * 2 + r)" {
+                return Error("item order")
+            }
+        }
+    }
+    let mut p = small_part(b, 1)?
+    match admit(
+        mut p,
+        [Chars("this value is deliberately larger than one indivisible row budget")],
+    ) {
+        Error(Over(what)) if what == "row_bytes" => (),
+        _ => return Error("oversized row"),
+    }
+    let empty = finish_part(take p)
+    let ef = whole(empty) ?=> |_| "empty"
+    if ef.rows != 0 || ef.fields[0].name != "label" {
+        return Error("empty schema")
+    }
+    b.row_groups = 128
+    b.footer_bytes = 1800
+    let mut p = small_part(b, 1)?
+    let mut n = 0u64
+    while n < 128 {
+        if !(admit(mut p, [Chars("item-\(n)")]) ?=> |_| "single") {
+            break
+        }
+        n += 1
+    }
+    let exact = p.fixed_footer + count_width(n, n) + list.len(p.metadata)
+    let raw = finish_part(take p)
+    let f = whole(raw) ?=> |_| "metadata boundary"
+    if n < 15
+        || n == 128
+        || f.rows != n
+        || exact != footer_length(raw)
+        || exact > b.footer_bytes
+        || list.len(raw) > b.file_bytes {
+        return Error("metadata accounting \(n) \(exact)")
+    }
+    Ok(())
+}

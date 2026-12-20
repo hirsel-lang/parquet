@@ -1,8 +1,3 @@
-// Queries over an opened file: column projection, row-group selection, sound
-// statistics pruning and row filtering. A plan is checked against the footer
-// before anything past it is fetched, and `read_group` fetches only the
-// chunks of the columns the plan decodes in the group it names.
-
 /// A row predicate. A comparison with a null cell is false, as in SQL; use
 /// `IsNull` to select nulls. Text compares by UTF-8 bytes, floating point by
 /// IEEE order (any NaN compares false), and integers by value across
@@ -347,8 +342,7 @@ fn must_match(f: File, group: u64, p: Pred) -> bool {
     if !no_nulls {
         return false
     }
-    // Floating-point statistics omit NaNs, so a row could still be NaN and fail.
-    if field.kind == Some(Float) || field.kind == Some(Double) {
+    if (field.kind == Some(Float) || field.kind == Some(Double)) && s.nans != Some(0u64) {
         return false
     }
     let Some(v) = value else {
@@ -487,39 +481,6 @@ fn op_matches(op: u8, o: i8) -> bool {
         2 => o <= 0,
         3 => o > 0,
         _ => o >= 0,
-    }
-}
-
-fn holds_cells(p: CompiledPred, cols: List[List[Cell]], r: u64) -> bool {
-    match p {
-        CmpAnd(ps) => {
-            for q in ps {
-                if !holds_cells(q, cols, r) {
-                    return false
-                }
-            }
-            true
-        },
-        CmpOr(ps) => {
-            for q in ps {
-                if holds_cells(q, cols, r) {
-                    return true
-                }
-            }
-            false
-        },
-        CmpIsNull(at) => is_missing(cols[at][r]),
-        CmpNotNull(at) => !is_missing(cols[at][r]),
-        CmpCol(at, op, v) => {
-            let c = cols[at][r]
-            if is_missing(c) {
-                return false
-            }
-            let Some(o) = compare(c, v) else {
-                return false
-            }
-            op_matches(op, o)
-        },
     }
 }
 
@@ -665,74 +626,249 @@ fn holds_bufs(p: CompiledPred, cols: List[ColBuf], r: u64) -> bool {
     }
 }
 
-/// The byte ranges `read_group` fetches for the plan's `n`th group, as
-/// (offset, length): one per decoded column chunk.
-pub fn group_ranges(f: File, p: Plan, n: u64) -> List[(u64, u64)] {
-    let g = f.groups[p.groups[n]]
-    let mut out: List[(u64, u64)] = list.with_capacity(list.len(p.decode))
-    for i in p.decode {
-        list.push(mut out, (g.chunks[i].offset, g.chunks[i].length))
+fn reserve_work(mut left: u64, count: u64, width: u64) -> Result[(), Fault] {
+    if count > left / width {
+        return Error(Over("work_bytes"))
     }
-    take out
+    left -= count * width
+    Ok(())
 }
 
-/// Reads the plan's `n`th row group: fetches each decoded column's chunk,
-/// checked against `chunk_bytes` before the fetch, decodes its pages within
-/// `group_bytes` of decompressed data, and keeps the rows the filter passes.
-pub fn read_group(f: File, p: Plan, n: u64, fetch: Fetch, l: Limits) -> Result[Batch, Fault] {
-    if n >= list.len(p.groups) {
-        return Error(Shape("plan group \(n) is past the plan's \(list.len(p.groups))"))
+fn check_projection(f: File, p: Plan) -> Result[(), Fault] {
+    if list.len(p.columns) > list.len(p.decode) || list.len(p.decode) > list.len(f.fields) {
+        return Error(Shape("plan width"))
     }
+    for k in 0u64 .. list.len(p.decode) {
+        let i = p.decode[k]
+        if i >= list.len(f.fields) || (k < list.len(p.columns) && p.columns[k] != i) {
+            return Error(Shape("plan column"))
+        }
+        let _ = readable(f, i)?
+    }
+    if let Some(pred) = p.filter {
+        let mut used = clone(p.columns)
+        check_pred(f, pred, mut used, 0)?
+        if used != p.decode {
+            return Error(Shape("plan predicate"))
+        }
+    }
+    Ok(())
+}
+
+type Ranges {
+    spans: Spans,
+    work: u64,
+}
+
+fn checked_ranges(f: File, p: Plan, n: u64, l: Limits) -> Result[Ranges, Fault] {
+    if n >= list.len(p.groups) || p.groups[n] >= list.len(f.groups) {
+        return Error(Shape("plan group"))
+    }
+    if f.size > l.file_bytes {
+        return Error(Over("file_bytes"))
+    }
+    check_projection(f, p)?
+    let g = f.groups[p.groups[n]]
+    if g.rows > l.group_rows {
+        return Error(Over("group_rows"))
+    }
+    if list.len(g.chunks) != list.len(f.fields) {
+        return Error(Shape("group width"))
+    }
+    let mut work = l.work_bytes
+    reserve_work(mut work, g.rows, 1 + 24 * list.len(p.decode))?
+    let mut out: Spans = list.with_capacity(list.len(p.decode))
+    for i in p.decode {
+        let c = g.chunks[i]
+        if c.values != g.rows {
+            return Error(Shape("column value count"))
+        }
+        if c.length > l.chunk_bytes {
+            return Error(Over("chunk_bytes"))
+        }
+        if c.offset < 4 || c.offset > f.size || c.length > f.size - c.offset {
+            return Error(corrupt("column chunk range"))
+        }
+        reserve_work(mut work, c.length, 1)?
+        list.push(mut out, (c.offset, c.length))
+    }
+    Ok(Ranges(spans: take out, work))
+}
+
+/// Validates the whole request before returning any payload ranges.
+pub fn group_ranges(f: File, p: Plan, n: u64, l: Limits) -> Result[Spans, Fault] {
+    let Ranges(spans, work: _) = checked_ranges(f, p, n, l)?
+    Ok(take spans)
+}
+
+type Decoded {
+    cols: List[ColBuf],
+    pred: Option[CompiledPred],
+    all_pass: bool,
+}
+
+fn decode_staged(
+    f: File,
+    p: Plan,
+    n: u64,
+    data: Bytes,
+    spans: Spans,
+    l: Limits,
+) -> Result[Decoded, Fault] {
+    let ranges = checked_ranges(f, p, n, l)?
+    check_spans(f.size, data, spans)?
     let index = p.groups[n]
     let g = f.groups[index]
     let mut budget = l.group_bytes
-    let width = list.len(p.decode)
-    let mut decoded: List[List[Cell]] = list.with_capacity(width)
-    let mut names: List[String] = list.with_capacity(width)
+    let mut work = ranges.work
+    let mut cols: List[ColBuf] = list.with_capacity(list.len(p.decode))
+    let mut names: List[String] = list.new()
     for i in p.decode {
         let info = g.chunks[i]
-        if info.length > l.chunk_bytes {
-            return Error(Over("chunk_bytes"))
-        }
-        let kind = readable(f, i)?
-        let raw = fetch_exact(fetch, info.offset, info.length)?
-        list.push(mut decoded, decode_chunk(raw, f.fields[i], kind, info, l, mut budget)?)
+        let pos = span_at(data, spans, info.offset, info.length)?
+        let raw: View[Bytes] = list.slice(data, pos, pos + info.length)
+        list.push(
+            mut cols,
+            decode_chunk_buf(raw, f.fields[i], readable(f, i)?, info, l, mut budget, mut work)?,
+        )
         list.push(mut names, clone(f.fields[i].name))
     }
-    let projected = list.len(p.columns)
-    let mut fields: List[Field] = list.with_capacity(projected)
+    let pred = match p.filter {
+        Some(q) if !must_match(f, index, q) => Some(compile_pred(q, names)),
+        _ => None,
+    }
+    let all_pass = !option.is_some(pred)
+    Ok(Decoded(cols: take cols, pred: take pred, all_pass))
+}
+
+fn selected(pred: Option[CompiledPred], cols: List[ColBuf], row: u64) -> bool {
+    match pred {
+        None => true,
+        Some(q) => holds_bufs(q, cols, row),
+    }
+}
+
+fn variable_size(col: ColBuf, r: u64) -> u64 {
+    match col {
+        BufVar(_, offsets, _, _) => offsets[r + 1] - offsets[r],
+        BufDictVar(_, offsets, ids, _) if ids[r] != NULL_ID => {
+            let i: u64 = int.widen(ids[r])
+            offsets[i + 1] - offsets[i]
+        },
+        _ => 0u64,
+    }
+}
+
+fn admit_output(
+    cols: List[ColBuf],
+    rows: u64,
+    projected: u64,
+    pred: Option[CompiledPred],
+    limit: u64,
+) -> Result[u64, Fault] {
+    let mut left = limit
+    let mut kept = 0u64
+    for r in 0u64 .. rows {
+        if !selected(pred, cols, r) {
+            continue
+        }
+        let base = 32 + 64 * projected
+        if base > left {
+            return Error(Over("output_bytes"))
+        }
+        left -= base
+        for k in 0u64 .. projected {
+            let n = variable_size(cols[k], r)
+            if n > left / 3 {
+                return Error(Over("output_bytes"))
+            }
+            left -= n * 3
+        }
+        kept += 1
+    }
+    Ok(kept)
+}
+
+fn binary_cell(data: Bytes, offsets: List[u64], i: u64, text: bool) -> Cell {
+    let raw = clone(list.slice(data, offsets[i] + 4, offsets[i + 1]))
+    if text {
+        let Ok(take s) = string.from_utf8(take raw) else {
+            fail("validated UTF-8")
+        }
+        Chars(take s)
+    } else {
+        Octets(take raw)
+    }
+}
+
+fn cell_at(col: ColBuf, r: u64) -> Cell {
+    if buf_is_null(col, r) {
+        return Missing
+    }
+    match col {
+        BufRaw32(raw, _, kind) => {
+            let w: u32 = list.word_le(raw, r * 4)
+            match kind {
+                Float => Real(float.widen(float.from_bits32(w))),
+                Uint(_) => Unsigned(int.widen(w)),
+                _ => Signed(signed32(w)),
+            }
+        },
+        BufRaw64(raw, _, kind) => {
+            let w: u64 = list.word_le(raw, r * 8)
+            match kind {
+                Double => Real(float.from_bits64(w)),
+                Uint(_) => Unsigned(w),
+                _ => Signed(int.truncate(w)),
+            }
+        },
+        BufBool(raw, _) => Flag(raw[r] != 0),
+        BufVar(data, offsets, _, text) => binary_cell(data, offsets, r, text),
+        BufDictVar(data, offsets, ids, text) => binary_cell(data, offsets, int.widen(ids[r]), text),
+    }
+}
+
+fn materialize(
+    cols: List[ColBuf],
+    rows: u64,
+    projected: u64,
+    pred: Option[CompiledPred],
+    l: Limits,
+) -> Result[(List[List[Cell]], u64), Fault] {
+    let kept = admit_output(cols, rows, projected, pred, l.output_bytes)?
+    let mut out: List[List[Cell]] = list.with_capacity(projected)
+    for _ in 0u64 .. projected {
+        list.push(mut out, list.with_capacity(kept))
+    }
+    for r in 0u64 .. rows {
+        if selected(pred, cols, r) {
+            for k in 0u64 .. projected {
+                list.push(mut out[k], cell_at(cols[k], r))
+            }
+        }
+    }
+    Ok((take out, kept))
+}
+
+pub fn read_group(
+    f: File,
+    p: Plan,
+    n: u64,
+    data: Bytes,
+    spans: Spans,
+    l: Limits,
+) -> Result[Batch, Fault] {
+    let d = decode_staged(f, p, n, data, spans, l)?
+    let index = p.groups[n]
+    let (
+        take columns,
+        rows,
+    ) = materialize(d.cols, f.groups[index].rows, list.len(p.columns), d.pred, l)?
+    let mut fields: List[Field] = list.new()
     for i in p.columns {
         list.push(mut fields, clone(f.fields[i]))
     }
-    let all_pass = match p.filter {
-        None => true,
-        Some(filter) => must_match(f, index, filter),
-    }
-    if all_pass {
-        let mut columns: List[List[Cell]] = list.with_capacity(projected)
-        for k in 0u64 .. projected {
-            list.push(mut columns, replace(mut decoded[k], list.new()))
-        }
-        return Ok(Batch(group: index, fields: take fields, columns: take columns, rows: g.rows))
-    }
-    let Some(filter) = p.filter else {
-        return Error(Decode)
-    }
-    let cp = compile_pred(filter, names)
-    let mut columns: List[List[Cell]] = list.with_capacity(projected)
-    for _ in 0u64 .. projected {
-        list.push(mut columns, list.new())
-    }
-    let mut kept = 0u64
-    for r in 0u64 .. g.rows {
-        if holds_cells(cp, decoded, r) {
-            for k in 0u64 .. projected {
-                list.push(mut columns[k], replace(mut decoded[k][r], Missing))
-            }
-            kept += 1
-        }
-    }
-    Ok(Batch(group: index, fields: take fields, columns: take columns, rows: kept))
+    Ok(Batch(group: index, fields: take fields, columns: take columns, rows))
 }
 
 /// Physical columnar layout of a decoded column inside a `ColumnGroup`.
@@ -1719,47 +1855,30 @@ fn make_column_group(
 pub fn fold_column_groups[C, A](
     f: File,
     p: Plan,
-    fetch: Fetch,
+    data: Bytes,
+    spans: Spans,
     l: Limits,
     ctx: C,
     fold: fn(ColumnGroup, C) -> A,
 ) -> Result[List[A], Fault] {
-    let ng = list.len(p.groups)
-    let width = list.len(p.decode)
-    let projected = list.len(p.columns)
-    let mut fields: List[Field] = list.with_capacity(width)
-    let mut kinds: List[Kind] = list.with_capacity(width)
-    let mut names: List[String] = list.with_capacity(width)
+    check_projection(f, p)?
+    let mut fields: List[Field] = list.new()
     for i in p.decode {
-        let kind = readable(f, i)?
-        list.push(mut kinds, kind)
         list.push(mut fields, clone(f.fields[i]))
-        list.push(mut names, clone(f.fields[i].name))
     }
-    let cp = match p.filter {
-        Some(filter) => Some(compile_pred(filter, names)),
-        None => None,
-    }
-    let mut out: List[A] = list.with_capacity(ng)
-    for n in 0u64 .. ng {
+    let mut out: List[A] = list.with_capacity(list.len(p.groups))
+    for n in 0u64 .. list.len(p.groups) {
+        let Decoded(cols, pred, all_pass) = decode_staged(f, p, n, data, spans, l)?
         let index = p.groups[n]
-        let g = f.groups[index]
-        let mut budget = l.group_bytes
-        let mut decoded: List[ColBuf] = list.with_capacity(width)
-        for k in 0u64 .. width {
-            let col_i = p.decode[k]
-            let info = g.chunks[col_i]
-            if info.length > l.chunk_bytes {
-                return Error(Over("chunk_bytes"))
-            }
-            let raw = fetch_exact(fetch, info.offset, info.length)?
-            list.push(mut decoded, decode_chunk_buf(raw, fields[k], kinds[k], info, l, mut budget)?)
-        }
-        let all_pass = match p.filter {
-            None => true,
-            Some(filter) => must_match(f, index, filter),
-        }
-        let cg = make_column_group(index, g.rows, all_pass, projected, fields, take decoded, cp)?
+        let cg = make_column_group(
+            index,
+            f.groups[index].rows,
+            all_pass,
+            list.len(p.columns),
+            fields,
+            take cols,
+            pred,
+        )?
         list.push(mut out, fold(cg, ctx))
     }
     Ok(take out)

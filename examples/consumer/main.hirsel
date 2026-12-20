@@ -56,16 +56,13 @@ fn run() -> Result[(), u8] {
         parquet.append(mut t, order(i)) ?=> |_| 2
     }
     let data = parquet.table_finish(take t)
-    let fetch = scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-        parquet.slice_of(data, offset, length)
-    }
-    let f = parquet.open(list.len(data), fetch, parquet.limits()) ?=> |_| 3
+    let f = parquet.open(data, parquet.limits()) ?=> |_| 3
 
     let all: parquet.Reader[Order] = parquet.reader(f, Exact) ?=> |_| 4
     let p = parquet.plan(f, parquet.typed_query(all, None, None)) ?=> |_| 5
     let mut next = 0u64
     for n in 0u64 .. list.len(p.groups) {
-        let rows = parquet.read_rows(all, f, p, n, fetch, parquet.limits()) ?=> |_| 6
+        let rows = parquet.read_rows(all, f, p, n, data, [], parquet.limits()) ?=> |_| 6
         for o in rows {
             if !same(o, order(next)) {
                 return Error(7)
@@ -88,7 +85,7 @@ fn run() -> Result[(), u8] {
     let mut total = 0u64
     let mut count = 0u64
     for n in 0u64 .. list.len(p.groups) {
-        let rows = parquet.read_rows(report, f, p, n, fetch, parquet.limits()) ?=> |_| 12
+        let rows = parquet.read_rows(report, f, p, n, data, [], parquet.limits()) ?=> |_| 12
         for a in rows {
             if a.amount != int.narrow(a.id * 3) {
                 return Error(13)
@@ -123,15 +120,13 @@ fn run() -> Result[(), u8] {
         [parquet.Uint64Col(take ids, list.new()), parquet.Uint32Col(take amts, list.new())],
     )
         ?=> |_| 15
-    let cfetch = scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-        parquet.slice_of(col_bytes, offset, length)
-    }
-    let cf = parquet.open(list.len(col_bytes), cfetch, parquet.limits()) ?=> |_| 16
+    let cf = parquet.open(col_bytes, parquet.limits()) ?=> |_| 16
     let cp = parquet.plan(cf, parquet.everything()) ?=> |_| 17
     let parts = parquet.fold_column_groups(
         cf,
         cp,
-        cfetch,
+        col_bytes,
+        [],
         parquet.limits(),
         0u64,
         fn(g: parquet.ColumnGroup, _ctx: u64) -> u64 {

@@ -48,13 +48,7 @@ pub fn every_proper_prefix_is_refused() -> Result[(), String] {
     let size = list.len(data)
     for cut in 0u64 .. size {
         let part = clone(list.slice(data, 0, cut))
-        let opened = open(
-            cut,
-            scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-                slice_of(part, offset, length)
-            },
-            limits(),
-        )
+        let opened = open(part, limits())
         if let Ok(_) = opened {
             return Error("a \(cut)-byte prefix of a \(size)-byte file opened")
         }
@@ -72,79 +66,40 @@ fn footer_length(data: Bytes) -> u64 {
 pub fn limits_refuse_before_the_bytes_are_fetched() -> Result[(), String] {
     let data = mixed_file(600, Zstd(3), 300)
     let size = list.len(data)
-    let mut fetched: List[(u64, u64)] = list.new()
     let mut l = limits()
     l.file_bytes = size - 1
-    match open(
-        size,
-        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-            list.push(mut fetched, (offset, length))
-            slice_of(data, offset, length)
-        },
-        l,
-    ) {
-        Error(Over(what)) if what == "file_bytes" && list.len(fetched) == 0 => (),
+    match open_staged(size, [], [], l) {
+        Error(Over(what)) if what == "file_bytes" => (),
         _ => return Error("file_bytes"),
     }
-    // Only the 8-byte trailer that states the footer's length is read.
     let mut l = limits()
     l.footer_bytes = footer_length(data) - 1
-    match open(
-        size,
-        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-            list.push(mut fetched, (offset, length))
-            slice_of(data, offset, length)
-        },
-        l,
-    ) {
-        Error(Over(what)) if what == "footer_bytes" && fetched == [(size - 8, 8u64)] => (),
+    match open_staged(size, list.slice(data, size - 8, size), [(size - 8, 8u64)], l) {
+        Error(Over(what)) if what == "footer_bytes" => (),
         _ => return Error("footer_bytes"),
     }
     let f = whole(data) ?=> |_| "open"
     let p = plan(f, everything()) ?=> |_| "plan"
-    // A chunk past chunk_bytes is refused without fetching it.
     let mut l = limits()
     l.chunk_bytes = f.groups[0].chunks[0].length - 1
-    list.clear(mut fetched)
-    match read_group(
-        f,
-        p,
-        0,
-        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-            list.push(mut fetched, (offset, length))
-            slice_of(data, offset, length)
-        },
-        l,
-    ) {
-        Error(Over(what)) if what == "chunk_bytes" && list.len(fetched) == 0 => (),
+    match group_ranges(f, p, 0, l) {
+        Error(Over(what)) if what == "chunk_bytes" => (),
         _ => return Error("chunk_bytes"),
+    }
+    match group_ranges(f, p, list.len(p.groups), limits()) {
+        Error(Shape(_)) => (),
+        _ => return Error("invalid group"),
     }
     // 300 rows of an 8-byte column decompress to more than 2000 bytes.
     let mut l = limits()
     l.page_bytes = 2000
-    match read_group(
-        f,
-        p,
-        0,
-        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-            slice_of(data, offset, length)
-        },
-        l,
-    ) {
+    match read_group(f, p, 0, data, [], l) {
         Error(Over(what)) if what == "page_bytes" => (),
         _ => return Error("page_bytes"),
     }
     let mut l = limits()
     l.group_bytes = 4000
-    match read_group(
-        f,
-        p,
-        0,
-        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-            slice_of(data, offset, length)
-        },
-        l,
-    ) {
+    match read_group(f, p, 0, data, [], l) {
         Error(Over(what)) if what == "group_bytes" => Ok(()),
         _ => Error("group_bytes"),
     }
@@ -178,15 +133,7 @@ pub fn corrupt_framing_is_refused() -> Result[(), String] {
     let mut page = clone(data)
     page[f.groups[0].chunks[0].offset] = 0x1d
     let p = plan(f, Query(columns: Some(["id"]), groups: None, filter: None)) ?=> |_| "plan"
-    match read_group(
-        f,
-        p,
-        0,
-        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-            slice_of(page, offset, length)
-        },
-        limits(),
-    ) {
+    match read_group(f, p, 0, page, [], limits()) {
         Error(Corrupt(_)) => Ok(()),
         _ => Error("page header"),
     }
@@ -213,16 +160,7 @@ fn check_filter(f: File, data: Bytes, rows: u64, filter: Pred, pick: Pick) -> Re
         ?=> |_| "plan"
     let mut got: List[u64] = list.new()
     for n in 0u64 .. list.len(p.groups) {
-        let b = read_group(
-            f,
-            p,
-            n,
-            scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-                slice_of(data, offset, length)
-            },
-            limits(),
-        )
-            ?=> |_| "read"
+        let b = read_group(f, p, n, data, [], limits()) ?=> |_| "read"
         for r in 0u64 .. b.rows {
             list.push(mut got, unsigned_cell(b.columns[0][r]) ?=> |_| "id")
         }
@@ -375,16 +313,7 @@ fn described[T: codec](_witness: T) -> std.codec.Schema {
 fn column_cells(f: File, data: Bytes, name: String) -> Result[(Field, List[Cell]), String] {
     let p = plan(f, Query(columns: Some([clone(name)]), groups: None, filter: None))
         ?=> |_| "plan \(name)"
-    let b = read_group(
-        f,
-        p,
-        0,
-        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-            slice_of(data, offset, length)
-        },
-        limits(),
-    )
-        ?=> |_| "read \(name)"
+    let b = read_group(f, p, 0, data, [], limits()) ?=> |_| "read \(name)"
     Ok((clone(b.fields[0]), clone(b.columns[0])))
 }
 
@@ -440,4 +369,147 @@ pub fn runtime_versions_share_one_widened_layout() -> Result[(), String] {
         Error(Shape(_)) => Ok(()),
         _ => Error("an unknown version shredded"),
     }
+}
+
+@test
+pub fn offsets_bodies_and_dictionary_ids_fail_independently() -> Result[(), String] {
+    let mut w = writer([Column(name: "label", kind: Text, nullable: false)], Uncompressed, 128)
+        ?=> |_| "writer"
+    for i in 0u64 .. 128 {
+        push_text(mut w, "value-\(i % 3)")
+    }
+    let raw = finish(take w)
+    let f = whole(raw) ?=> |_| "open"
+    let p = plan(f, everything()) ?=> |_| "plan"
+    let mut at = f.groups[0].chunks[0].offset
+    let d = parse_page_header(raw, mut at) ?=> |_| "dictionary header"
+    if d.kind != Dict || d.values != 3 {
+        return Error("three dictionary entries")
+    }
+    let mut body = clone(raw)
+    body[at + 4] = 0xff
+    match read_group(f, p, 0, body, [], limits()) {
+        Error(Corrupt(reason)) if reason == "invalid UTF-8 in label" => (),
+        _ => return Error("invalid dictionary body"),
+    }
+    at += d.stored
+    let h = parse_page_header(raw, mut at) ?=> |_| "data header"
+    if h.encoding != 8 || raw[at] != 2 || raw[at + 1] & 1 == 0 {
+        return Error("packed dictionary ids")
+    }
+    let mut ids = clone(raw)
+    ids[at + 2] |= 3
+    match read_group(f, p, 0, ids, [], limits()) {
+        Error(Corrupt(reason)) if reason == "dictionary index" => (),
+        _ => return Error("invalid dictionary id"),
+    }
+    let mut bad = clone(raw)
+    let start = list.len(raw) - 8 - footer_length(raw)
+    for i in start .. list.len(raw) - 10 {
+        if raw[i] == 0x26 && raw[i + 1] == 8 && raw[i + 2] == 0x1c {
+            bad[i + 1] = 2
+            break
+        }
+    }
+    match whole(bad) {
+        Error(Corrupt(reason)) if reason == "dictionary offset" => Ok(()),
+        _ => Error("invalid footer offset"),
+    }
+}
+
+type FloatPair: codec {
+    single: Option[f32],
+    wide: Option[f64]
+}
+
+@test
+pub fn floating_filters_equal_full_scan() -> Result[(), String] {
+    let nan = float.from_bits64(0x7ff8000000000000)
+    let inf = float.from_bits64(0x7ff0000000000000)
+    let neg = float.from_bits64(0xfff0000000000000)
+    let zero = float.from_bits64(0x8000000000000000)
+    let values: List[
+        Option[f64],
+    ] = [
+        Some(1.0),
+        Some(2.0),
+        Some(nan),
+        Some(inf),
+        Some(nan),
+        Some(nan),
+        Some(zero),
+        Some(0.0),
+        Some(neg),
+        None,
+        None,
+        None,
+    ]
+    let mut input: List[FloatPair] = list.new()
+    for x in values {
+        let single = match x {
+            Some(v) => Some(float.narrow(v)),
+            None => None
+        }
+        list.push(mut input, FloatPair(single, wide: x))
+    }
+    let data = typed_file(clone(input), Uncompressed, 2)
+    let f = whole(data) ?=> |_| "open"
+    let counts: List[u64] = [0, 1, 2, 0, 0, 0]
+    for g in 0u64 .. 6 {
+        for c in f.groups[g].chunks {
+            if c.stats.nans != Some(counts[g]) {
+                return Error("NaN count")
+            }
+        }
+    }
+    let scan: List[FloatPair] = read_typed(data, Exact) ?=> |_| "full scan"
+    if !same_values(input, scan) {
+        return Error("floating cells")
+    }
+    let r: Reader[FloatPair] = reader(f, Exact) ?=> |_| "reader"
+    for name in ["single", "wide"] {
+        let preds: List[
+            Pred,
+        ] = [
+            Ge(clone(name), Real(0.0)),
+            Eq(clone(name), Real(zero)),
+            Lt(clone(name), Real(0.0)),
+            IsNull(clone(name)),
+            NotNull(clone(name)),
+        ]
+        for k in 0u64 .. list.len(preds) {
+            let q = plan(f, typed_query(r, None, Some(clone(preds[k])))) ?=> |_| "filter"
+            let mut got: List[FloatPair] = list.new()
+            for n in 0u64 .. list.len(q.groups) {
+                let rows = read_rows(r, f, q, n, data, [], limits()) ?=> |_| "typed"
+                for take v in take rows {
+                    list.push(mut got, take v)
+                }
+            }
+            let mut expected: List[FloatPair] = list.new()
+            for row in scan {
+                let keep = match row.wide {
+                    None => k == 3,
+                    Some(
+                        x,
+                    ) => k == 4
+                        || (
+                            !std.float.is_nan(x)
+                                && (
+                                    (k == 0 && x >= 0.0)
+                                        || (k == 1 && float.eq(x, 0.0))
+                                        || (k == 2 && x < 0.0)
+                                )
+                        ),
+                }
+                if keep {
+                    list.push(mut expected, clone(row))
+                }
+            }
+            if !same_values(expected, got) {
+                return Error("floating filter \(name) \(k)")
+            }
+        }
+    }
+    Ok(())
 }

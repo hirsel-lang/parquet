@@ -259,13 +259,7 @@ fn opt_cell[T](x: Option[T], f: scoped fn(T) -> parquet.Cell) -> parquet.Cell {
 // Every row of a file, then the rows a selective query (id >= 500, two
 // columns) returns and the groups it skipped, then the typed Foreign rows.
 fn dump(data: Bytes) -> Result[String, parquet.Fault] {
-    let f = parquet.open(
-        list.len(data),
-        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-            parquet.slice_of(data, offset, length)
-        },
-        parquet.limits(),
-    )?
+    let f = parquet.open(data, parquet.limits())?
     let mut out = string.new()
     string.push(mut out, "{\"fields\":[")
     for i in 0u64 .. list.len(f.fields) {
@@ -280,15 +274,7 @@ fn dump(data: Bytes) -> Result[String, parquet.Fault] {
     let all = parquet.plan(f, parquet.everything())?
     let mut first = true
     for n in 0u64 .. list.len(all.groups) {
-        let b = parquet.read_group(
-            f,
-            all,
-            n,
-            scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-                parquet.slice_of(data, offset, length)
-            },
-            parquet.limits(),
-        )?
+        let b = parquet.read_group(f, all, n, data, [], parquet.limits())?
         for r in 0u64 .. b.rows {
             if !first {
                 string.push(mut out, ",")
@@ -314,16 +300,13 @@ fn dump(data: Bytes) -> Result[String, parquet.Fault] {
     let mut fetched = 0u64
     first = true
     for n in 0u64 .. list.len(p.groups) {
-        let b = parquet.read_group(
-            f,
-            p,
-            n,
-            scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-                fetched += length
-                parquet.slice_of(data, offset, length)
-            },
-            parquet.limits(),
-        )?
+        let spans = parquet.group_ranges(f, p, n, parquet.limits())?
+        let mut staged: Bytes = list.new()
+        for (offset, length) in spans {
+            fetched += length
+            list.append(mut staged, list.slice(data, offset, offset + length))
+        }
+        let b = parquet.read_group(f, p, n, staged, spans, parquet.limits())?
         for r in 0u64 .. b.rows {
             if !first {
                 string.push(mut out, ",")
@@ -359,16 +342,7 @@ fn dump(data: Bytes) -> Result[String, parquet.Fault] {
     let tp = parquet.plan(f, parquet.typed_query(r, None, None))?
     first = true
     for n in 0u64 .. list.len(tp.groups) {
-        let rows = parquet.read_rows(
-            r,
-            f,
-            tp,
-            n,
-            scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-                parquet.slice_of(data, offset, length)
-            },
-            parquet.limits(),
-        )?
+        let rows = parquet.read_rows(r, f, tp, n, data, [], parquet.limits())?
         for v in rows {
             if !first {
                 string.push(mut out, ",")
@@ -425,6 +399,20 @@ fn dump(data: Bytes) -> Result[String, parquet.Fault] {
             string.push(mut out, "]")
         }
     }
+    string.push(mut out, "],\"matching\":[")
+    let filter: parquet.Pred = Or([Ge("score", Real(0.0)), IsNull("ratio"), Lt("ratio", Real(1.0))])
+    let fp = parquet.plan(f, parquet.typed_query(r, None, Some(take filter)))?
+    first = true
+    for n in 0u64 .. list.len(fp.groups) {
+        let rows = parquet.read_rows(r, f, fp, n, data, [], parquet.limits())?
+        for v in rows {
+            if !first {
+                string.push(mut out, ",")
+            }
+            first = false
+            string.push(mut out, "\(v.id)")
+        }
+    }
     string.push(mut out, "]}")
     Ok(take out)
 }
@@ -436,7 +424,7 @@ fn fault_text(f: parquet.Fault) -> String {
         Corrupt(w) => "corrupt \(w)",
         Unsupported(w) => "unsupported \(w)",
         Over(w) => "over \(w)",
-        Fetch(a, b) => "fetch \(a) \(b)",
+        MissingRange(a, b) => "missing \(a) \(b)",
         NoColumn(w) => "no column \(w)",
         MissingColumn(w) => "missing column \(w)",
         Incompatible(w) => "incompatible \(w)",
@@ -459,7 +447,40 @@ fn put(d: Dir, name: String, data: Bytes) -> Result[(), Exit] waits {
     }
 }
 
+fn floating() -> Bytes {
+    let mut w = result
+        .unwrap(parquet.writer(
+        [
+            parquet.Column(name: "single", kind: Float, nullable: true),
+            parquet.Column(name: "wide", kind: Double, nullable: true),
+        ],
+        Uncompressed,
+        4,
+    ))
+    let nan = float.from_bits64(0x7ff8000000000000)
+    let inf = float.from_bits64(0x7ff0000000000000)
+    let neg = float.from_bits64(0xfff0000000000000)
+    let zero = float.from_bits64(0x8000000000000000)
+    let groups: List[
+        List[f64],
+    ] = [[1.0, 3.0, 2.0, 1.0], [nan, neg, inf, nan], [nan, nan, nan, nan], [zero, 0.0, zero, 0.0]]
+    for group in groups {
+        for v in group {
+            parquet.push_f32(mut w, float.narrow(v))
+            parquet.push_f64(mut w, v)
+        }
+    }
+    parquet.push_f32(mut w, float.narrow(nan))
+    parquet.push_f64(mut w, nan)
+    for _ in 0u64 .. 7 {
+        parquet.push_null(mut w)
+        parquet.push_null(mut w)
+    }
+    parquet.finish(take w)
+}
+
 pub fn main(d: Dir) -> Result[(), Exit] waits {
+    put(d, "floating.parquet", floating())?
     put(d, "plain.parquet", flat(Uncompressed))?
     put(d, "zstd.parquet", flat(Zstd(3)))?
     put(d, "zstd-wide-input.parquet", flat(Zstd(19)))?

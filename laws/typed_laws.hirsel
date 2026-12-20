@@ -186,16 +186,7 @@ fn read_typed[T: codec](data: Bytes, mode: Evolution) -> Result[List[T], Fault] 
     let p = plan(f, typed_query(r, None, None))?
     let mut out: List[T] = list.new()
     for n in 0u64 .. list.len(p.groups) {
-        let rows = read_rows(
-            r,
-            f,
-            p,
-            n,
-            scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-                slice_of(data, offset, length)
-            },
-            limits(),
-        )?
+        let rows = read_rows(r, f, p, n, data, [], limits())?
         for take v in take rows {
             list.push(mut out, take v)
         }
@@ -248,18 +239,13 @@ pub fn a_smaller_declared_type_reads_only_its_columns() -> Result[(), String] {
     let mut got: List[Slim] = list.new()
     let mut fetched = 0u64
     for n in 0u64 .. list.len(p.groups) {
-        let rows = read_rows(
-            r,
-            f,
-            p,
-            n,
-            scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-                fetched += length
-                slice_of(data, offset, length)
-            },
-            limits(),
-        )
-            ?=> |_| "read"
+        let spans = group_ranges(f, p, n, limits()) ?=> |_| "plan ranges"
+        let mut staged: Bytes = list.new()
+        for (offset, length) in spans {
+            fetched += length
+            list.append(mut staged, list.slice(data, offset, offset + length))
+        }
+        let rows = read_rows(r, f, p, n, staged, spans, limits()) ?=> |_| "read"
         for take v in take rows {
             list.push(mut got, take v)
         }
@@ -284,16 +270,7 @@ pub fn a_smaller_declared_type_reads_only_its_columns() -> Result[(), String] {
     // An untyped plan that lacks a bound column cannot make Slim values.
     let partial = plan(f, Query(columns: Some(["id"]), groups: Some([0u64]), filter: None))
         ?=> |_| "partial plan"
-    let b = read_group(
-        f,
-        partial,
-        0,
-        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-            slice_of(data, offset, length)
-        },
-        limits(),
-    )
-        ?=> |_| "partial read"
+    let b = read_group(f, partial, 0, data, [], limits()) ?=> |_| "partial read"
     match decode_batch(r, b) {
         Error(Partial(name)) if name == "note" => Ok(()),
         _ => Error("a batch without note decoded as Slim"),

@@ -280,10 +280,7 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
     let group_rows = 128u64
     let total_rows = 1100u64
     let data = serial_par_bytes(total_rows, group_rows, comp, list.new())?
-    let fetch = scoped fn(off: u64, len: u64) -> Result[Bytes, ()] {
-        slice_of(data, off, len)
-    }
-    let f = open(list.len(data), fetch, limits()) ?=> |_| "open"
+    let f = open(data, limits()) ?=> |_| "open"
 
     // --- Full typed read ---
     let r_full: Reader[ParRow] = reader(f, Exact) ?=> |_| "reader full"
@@ -291,7 +288,7 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
     let mut serial_full: List[ParRow] = list.new()
     let mut serial_sum = sum_init(0, 0)
     for n in 0u64 .. list.len(p_full.groups) {
-        let rows = read_rows(r_full, f, p_full, n, fetch, limits()) ?=> |_| "serial read_rows"
+        let rows = read_rows(r_full, f, p_full, n, data, [], limits()) ?=> |_| "serial read_rows"
         for row in rows {
             sum_step(mut serial_sum, row, 0)
             list.push(mut serial_full, clone(row))
@@ -304,7 +301,7 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
     let mut serial_proj: List[ParProj] = list.new()
     let mut serial_proj_acc = proj_init(0, 0)
     for n in 0u64 .. list.len(p_proj.groups) {
-        let rows = read_rows(r_proj, f, p_proj, n, fetch, limits()) ?=> |_| "serial proj"
+        let rows = read_rows(r_proj, f, p_proj, n, data, [], limits()) ?=> |_| "serial proj"
         for row in rows {
             proj_step(mut serial_proj_acc, row, 0)
             list.push(mut serial_proj, clone(row))
@@ -320,7 +317,7 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
     let mut serial_pred: List[ParRow] = list.new()
     let mut serial_pred_sum = sum_init(0, 0)
     for n in 0u64 .. list.len(p_pred.groups) {
-        let rows = read_rows(r_full, f, p_pred, n, fetch, limits()) ?=> |_| "serial pred"
+        let rows = read_rows(r_full, f, p_pred, n, data, [], limits()) ?=> |_| "serial pred"
         for row in rows {
             sum_step(mut serial_pred_sum, row, 0)
             list.push(mut serial_pred, clone(row))
@@ -341,7 +338,7 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
     for n in 0u64 .. list.len(p_untyped.groups) {
         list.push(
             mut serial_batches,
-            read_group(f, p_untyped, n, fetch, limits()) ?=> |_| "serial batch",
+            read_group(f, p_untyped, n, data, [], limits()) ?=> |_| "serial batch",
         )
     }
 
@@ -352,7 +349,8 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
             r_full,
             f,
             p_full,
-            fetch,
+            data,
+            [],
             limits(),
             0u64,
             sum_init,
@@ -363,7 +361,7 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
             return Error("fold_rows_parallel full mismatch for w=\(w)")
         }
 
-        let got_full = read_all_rows_parallel(tasks, w, r_full, f, p_full, fetch, limits())
+        let got_full = read_all_rows_parallel(tasks, w, r_full, f, p_full, data, [], limits())
             ?=> |_| "read_all full"
         if !same_values(got_full, serial_full) {
             return Error("read_all_rows_parallel full mismatch for w=\(w)")
@@ -375,7 +373,8 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
             r_proj,
             f,
             p_proj,
-            fetch,
+            data,
+            [],
             limits(),
             0u64,
             proj_init,
@@ -391,7 +390,7 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
         if pa != serial_proj_acc {
             return Error("fold_rows_parallel proj mismatch for w=\(w)")
         }
-        let got_proj = read_all_rows_parallel(tasks, w, r_proj, f, p_proj, fetch, limits())
+        let got_proj = read_all_rows_parallel(tasks, w, r_proj, f, p_proj, data, [], limits())
             ?=> |_| "read_all proj"
         if !same_values(got_proj, serial_proj) {
             return Error("read_all_rows_parallel proj mismatch for w=\(w)")
@@ -403,7 +402,8 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
             r_full,
             f,
             p_pred,
-            fetch,
+            data,
+            [],
             limits(),
             0u64,
             sum_init,
@@ -413,7 +413,7 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
         if !sums_equal(merge_sums(pred_parts), serial_pred_sum) {
             return Error("fold_rows_parallel pred mismatch for w=\(w)")
         }
-        let got_pred = read_all_rows_parallel(tasks, w, r_full, f, p_pred, fetch, limits())
+        let got_pred = read_all_rows_parallel(tasks, w, r_full, f, p_pred, data, [], limits())
             ?=> |_| "read_all pred"
         if !same_values(got_pred, serial_pred) {
             return Error("read_all_rows_parallel pred mismatch for w=\(w)")
@@ -425,7 +425,8 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
             w,
             f,
             p_untyped,
-            fetch,
+            data,
+            [],
             limits(),
             scoped fn(take b: Batch) -> Result[(), Fault] {
                 list.push(mut par_batches, take b)
@@ -472,14 +473,11 @@ pub fn parallel_reads_handle_complex_wide_and_evolution(tasks: Tasks) -> Result[
         list.push(mut wide_rows, wide(i))
     }
     let data = typed_file(clone(wide_rows), Zstd(3), 16)
-    let fetch = scoped fn(off: u64, len: u64) -> Result[Bytes, ()] {
-        slice_of(data, off, len)
-    }
-    let f = open(list.len(data), fetch, limits()) ?=> |_| "open wide"
+    let f = open(data, limits()) ?=> |_| "open wide"
     let r: Reader[Wide] = reader(f, Exact) ?=> |_| "reader wide"
     let p = plan(f, typed_query(r, None, None)) ?=> |_| "plan wide"
 
-    let got = read_all_rows_parallel(tasks, 4, r, f, p, fetch, limits()) ?=> |_| "read_all wide"
+    let got = read_all_rows_parallel(tasks, 4, r, f, p, data, [], limits()) ?=> |_| "read_all wide"
     if !same_values(got, wide_rows) {
         return Error("parallel Wide read mismatch")
     }
@@ -489,7 +487,8 @@ pub fn parallel_reads_handle_complex_wide_and_evolution(tasks: Tasks) -> Result[
         r,
         f,
         p,
-        fetch,
+        data,
+        [],
         limits(),
         0u64,
         wide_count_init,
@@ -512,13 +511,10 @@ pub fn parallel_reads_handle_complex_wide_and_evolution(tasks: Tasks) -> Result[
 
     // Checked narrowing: OutOfRange and UnexpectedNull in parallel workers.
     let pdata = serial_par_bytes(300, 50, Uncompressed, list.new())?
-    let pfetch = scoped fn(off: u64, len: u64) -> Result[Bytes, ()] {
-        slice_of(pdata, off, len)
-    }
-    let pf = open(list.len(pdata), pfetch, limits()) ?=> |_| "open pdata"
+    let pf = open(pdata, limits()) ?=> |_| "open pdata"
     let r_req: Reader[ParRowReqNote] = reader(pf, Checked) ?=> |_| "reader req note"
     let p_req = plan(pf, typed_query(r_req, None, None)) ?=> |_| "plan req note"
-    match read_all_rows_parallel(tasks, 4, r_req, pf, p_req, pfetch, limits()) {
+    match read_all_rows_parallel(tasks, 4, r_req, pf, p_req, pdata, [], limits()) {
         Error(UnexpectedNull(col)) if col == "note" => (),
         _ => return Error("expected UnexpectedNull(note) in parallel Checked read"),
     }
@@ -533,10 +529,7 @@ pub fn parallel_reads_handle_complex_wide_and_evolution(tasks: Tasks) -> Result[
         append(mut t_big, take row) ?=> |_| "append t_big"
     }
     let big_bytes = table_finish(take t_big)
-    let bfetch = scoped fn(off: u64, len: u64) -> Result[Bytes, ()] {
-        slice_of(big_bytes, off, len)
-    }
-    let bf = open(list.len(big_bytes), bfetch, limits()) ?=> |_| "open big"
+    let bf = open(big_bytes, limits()) ?=> |_| "open big"
     let r_nar: Reader[ParRowNarrow] = reader(bf, Checked) ?=> |_| "reader narrow"
     let p_nar = plan(bf, typed_query(r_nar, None, None)) ?=> |_| "plan narrow"
     match fold_rows_parallel(
@@ -545,7 +538,8 @@ pub fn parallel_reads_handle_complex_wide_and_evolution(tasks: Tasks) -> Result[
         r_nar,
         bf,
         p_nar,
-        bfetch,
+        big_bytes,
+        [],
         limits(),
         0u64,
         wide_narrow_init,
@@ -593,28 +587,35 @@ pub fn parallel_edge_cases_and_error_propagation(tasks: Tasks) -> Result[(), Str
     }
 
     // Reading an empty file with parallel readers returns empty results.
-    let efetch = scoped fn(off: u64, len: u64) -> Result[Bytes, ()] {
-        slice_of(serial_empty, off, len)
-    }
-    let ef = open(list.len(serial_empty), efetch, limits()) ?=> |_| "open empty"
+    let ef = open(serial_empty, limits()) ?=> |_| "open empty"
     let er: Reader[ParRow] = reader(ef, Exact) ?=> |_| "reader empty"
     let ep = plan(ef, typed_query(er, None, None)) ?=> |_| "plan empty"
-    let efold = fold_rows_parallel(tasks, 4, er, ef, ep, efetch, limits(), 0u64, sum_init, sum_step)
+    let efold = fold_rows_parallel(
+        tasks,
+        4,
+        er,
+        ef,
+        ep,
+        serial_empty,
+        [],
+        limits(),
+        0u64,
+        sum_init,
+        sum_step,
+    )
         ?=> |_| "efold"
-    let erows = read_all_rows_parallel(tasks, 4, er, ef, ep, efetch, limits()) ?=> |_| "erows"
+    let erows = read_all_rows_parallel(tasks, 4, er, ef, ep, serial_empty, [], limits())
+        ?=> |_| "erows"
     if list.len(efold) != 0 || list.len(erows) != 0 {
         return Error("empty file parallel read returned rows")
     }
 
     // 2. Single row group + empty-after-pruning + workers > groups.
     let one_rg = serial_par_bytes(40, 100, Zstd(3), list.new())?
-    let ofetch = scoped fn(off: u64, len: u64) -> Result[Bytes, ()] {
-        slice_of(one_rg, off, len)
-    }
-    let of = open(list.len(one_rg), ofetch, limits()) ?=> |_| "open 1rg"
+    let of = open(one_rg, limits()) ?=> |_| "open 1rg"
     let or: Reader[ParRow] = reader(of, Exact) ?=> |_| "reader 1rg"
     let op_all = plan(of, typed_query(or, None, None)) ?=> |_| "plan 1rg"
-    let got1 = read_all_rows_parallel(tasks, 16, or, of, op_all, ofetch, limits())
+    let got1 = read_all_rows_parallel(tasks, 16, or, of, op_all, one_rg, [], limits())
         ?=> |_| "read 1rg"
     if list.len(got1) != 40 {
         return Error("1-RG parallel read count mismatch")
@@ -624,7 +625,7 @@ pub fn parallel_edge_cases_and_error_propagation(tasks: Tasks) -> Result[(), Str
     if list.len(op_none.groups) != 0 {
         return Error("expected all groups pruned")
     }
-    let none_rows = read_all_rows_parallel(tasks, 8, or, of, op_none, ofetch, limits())
+    let none_rows = read_all_rows_parallel(tasks, 8, or, of, op_none, one_rg, [], limits())
         ?=> |_| "read pruned"
     if list.len(none_rows) != 0 {
         return Error("pruned-empty parallel read returned rows")
@@ -635,7 +636,8 @@ pub fn parallel_edge_cases_and_error_propagation(tasks: Tasks) -> Result[(), Str
         8,
         of,
         op_none,
-        ofetch,
+        one_rg,
+        [],
         limits(),
         scoped fn(take _b: Batch) -> Result[(), Fault] {
             batches_none += 1
@@ -669,15 +671,12 @@ pub fn parallel_edge_cases_and_error_propagation(tasks: Tasks) -> Result[(), Str
 
     // 4. Corrupt chunk bytes and Over("chunk_bytes") limit refusal.
     let mut multi = serial_par_bytes(320, 64, Zstd(3), list.new())?
-    let mfetch = scoped fn(off: u64, len: u64) -> Result[Bytes, ()] {
-        slice_of(multi, off, len)
-    }
-    let mf = open(list.len(multi), mfetch, limits()) ?=> |_| "open multi"
+    let mf = open(multi, limits()) ?=> |_| "open multi"
     let mr: Reader[ParRow] = reader(mf, Exact) ?=> |_| "reader multi"
     let mp = plan(mf, typed_query(mr, None, None)) ?=> |_| "plan multi"
     let mut tight = limits()
     tight.chunk_bytes = 8
-    match read_all_rows_parallel(tasks, 4, mr, mf, mp, mfetch, tight) {
+    match read_all_rows_parallel(tasks, 4, mr, mf, mp, multi, [], tight) {
         Error(Over(what)) if what == "chunk_bytes" => (),
         _ => return Error("expected Over(chunk_bytes) from read_all_rows_parallel"),
     }
@@ -685,10 +684,7 @@ pub fn parallel_edge_cases_and_error_propagation(tasks: Tasks) -> Result[(), Str
     let c3 = mf.groups[3].chunks[0]
     let pos = c3.offset + c3.length / 2
     multi[pos] = multi[pos] ^ 0xffu8
-    let cfetch = scoped fn(off: u64, len: u64) -> Result[Bytes, ()] {
-        slice_of(multi, off, len)
-    }
-    match read_all_rows_parallel(tasks, 4, mr, mf, mp, cfetch, limits()) {
+    match read_all_rows_parallel(tasks, 4, mr, mf, mp, multi, [], limits()) {
         Error(Corrupt(_)) | Error(Truncated) | Error(Decode) => Ok(()),
         _ => Error("expected corruption fault from parallel read on damaged group 3"),
     }

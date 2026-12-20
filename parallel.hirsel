@@ -55,7 +55,7 @@ fn pack_fault(f: Fault) -> FaultMsg {
         Corrupt(s) => FaultMsg(tag: 2u8, text: clone(s), a: 0, b: 0),
         Unsupported(s) => FaultMsg(tag: 3u8, text: clone(s), a: 0, b: 0),
         Over(s) => FaultMsg(tag: 4u8, text: clone(s), a: 0, b: 0),
-        Fetch(off, len) => FaultMsg(tag: 5u8, text: string.new(), a: off, b: len),
+        MissingRange(off, len) => FaultMsg(tag: 5u8, text: string.new(), a: off, b: len),
         NoColumn(s) => FaultMsg(tag: 6u8, text: clone(s), a: 0, b: 0),
         MissingColumn(s) => FaultMsg(tag: 7u8, text: clone(s), a: 0, b: 0),
         Incompatible(s) => FaultMsg(tag: 8u8, text: clone(s), a: 0, b: 0),
@@ -81,7 +81,7 @@ fn unpack_fault(m: FaultMsg) -> Fault {
         2 => Corrupt(clone(m.text)),
         3 => Unsupported(clone(m.text)),
         4 => Over(clone(m.text)),
-        5 => Fetch(m.a, m.b),
+        5 => MissingRange(m.a, m.b),
         6 => NoColumn(clone(m.text)),
         7 => MissingColumn(clone(m.text)),
         8 => Incompatible(clone(m.text)),
@@ -447,6 +447,7 @@ fn pack_encoded_groups(take data: Bytes, groups: List[Group]) -> EncodedGroups {
             list.push(mut chunk_u64s, ck.plain_size)
             list.push(mut chunk_u64s, ck.stored_size)
             list.push(mut chunk_u64s, ck.nulls)
+            list.push(mut chunk_u64s, ck.nans)
             let mut flags = 0u64
             if let Some(m) = ck.min {
                 flags |= 1u64
@@ -495,8 +496,9 @@ fn unpack_encoded_groups(
             let plain_size = enc.chunk_u64s[cu + 4]
             let stored_size = enc.chunk_u64s[cu + 5]
             let nulls = enc.chunk_u64s[cu + 6]
-            let flags = enc.chunk_u64s[cu + 7]
-            cu += 8
+            let nans = enc.chunk_u64s[cu + 7]
+            let flags = enc.chunk_u64s[cu + 8]
+            cu += 9
             let min = if (flags & 1u64) != 0 {
                 let n = enc.stat_lens[sl_idx]
                 sl_idx += 1
@@ -524,6 +526,7 @@ fn unpack_encoded_groups(
                     plain_size,
                     stored_size,
                     nulls,
+                    nans,
                     min: take min,
                     max: take max,
                 ),
@@ -677,21 +680,6 @@ fn gen_write_worker[T: codec, C: shareable + cross](take init: GenWriteInit[T, C
                 let _ = conn.send(tx, GenWriteErr(worker_id, g, pack_fault(take f)))
             },
         }
-    }
-}
-
-/// A caller's byte-range read that may wait (for example, `std.file.read_at`).
-/// Plain non-waiting `Fetch` closures also satisfy `FetchWaits`.
-pub type FetchWaits = scoped fn(u64, u64) -> Result[Bytes, ()] waits
-
-fn fetch_exact_waits(fetch: FetchWaits, offset: u64, length: u64) -> Result[Bytes, Fault] waits {
-    match fetch(offset, length) {
-        Ok(take b) => if list.len(b) == length {
-            Ok(take b)
-        } else {
-            Error(Fetch(offset, length))
-        },
-        Error(_) => Error(Fetch(offset, length)),
     }
 }
 
@@ -1141,6 +1129,7 @@ type EncodedCol: shareable + cross {
     plain_size: u64,
     stored_size: u64,
     nulls: u64,
+    nans: u64,
     has_min: u8,
     min_bytes: Bytes,
     has_max: u8,
@@ -1208,6 +1197,7 @@ fn pack_encoded_col(take data: Bytes, ck: Chunk) -> EncodedCol {
         plain_size: ck.plain_size,
         stored_size: ck.stored_size,
         nulls: ck.nulls,
+        nans: ck.nans,
         has_min,
         min_bytes: take min_bytes,
         has_max,
@@ -1238,6 +1228,7 @@ fn unpack_encoded_col(enc: EncodedCol, base_offset: u64) -> Chunk {
         plain_size: enc.plain_size,
         stored_size: enc.stored_size,
         nulls: enc.nulls,
+        nans: enc.nans,
         min: take min,
         max: take max,
     )
@@ -2332,6 +2323,7 @@ type ReadMeta: shareable + cross {
 
 type GroupRawChunks: shareable + cross {
     plan_idx: u64,
+    work: u64,
     group_idx: u64,
     rows: u64,
     all_pass: bool,
@@ -2350,6 +2342,8 @@ fn pack_limits(l: Limits) -> List[u64] {
         l.chunk_bytes,
         l.page_bytes,
         l.group_bytes,
+        l.work_bytes,
+        l.output_bytes,
     ]
 }
 
@@ -2363,10 +2357,13 @@ fn unpack_limits(v: List[u64]) -> Limits {
         chunk_bytes: v[5],
         page_bytes: v[6],
         group_bytes: v[7],
+        work_bytes: v[8],
+        output_bytes: v[9],
     )
 }
 
 fn build_read_meta_untyped(f: File, p: Plan, l: Limits) -> Result[ReadMeta, Fault] {
+    check_projection(f, p)?
     let decode_count = list.len(p.decode)
     let proj_count = list.len(p.columns)
     let mut col_names: Bytes = list.new()
@@ -2609,85 +2606,35 @@ fn unpack_read_meta(m: ReadMeta) -> UnpackedReadMeta {
     )
 }
 
-fn fetch_group_raw(
+fn stage_group(
     f: File,
     p: Plan,
     n: u64,
-    fetch: FetchWaits,
+    data: Bytes,
+    spans: Spans,
     l: Limits,
-    check_typed_counts: bool,
-    bound_slots: List[u64],
-) -> Result[GroupRawChunks, Fault] waits {
+) -> Result[GroupRawChunks, Fault] {
+    let ranges = checked_ranges(f, p, n, l)?
+    check_spans(f.size, data, spans)?
     let index = p.groups[n]
     let g = f.groups[index]
     let width = list.len(p.decode)
-    let mut total_bytes = 0u64
-    let mut all_contiguous = width > 0
-    let mut expected_off = 0u64
-    let mut first_off = 0u64
-    for idx in 0u64 .. width {
-        let info = g.chunks[p.decode[idx]]
-        if info.length > l.chunk_bytes {
-            return Error(Over("chunk_bytes"))
-        }
-        if idx == 0 {
-            first_off = info.offset
-            expected_off = info.offset + info.length
-        } else {
-            if info.offset != expected_off {
-                all_contiguous = false
-            }
-            expected_off = info.offset + info.length
-        }
-        total_bytes += info.length
-    }
     let mut chunk_meta: List[u64] = list.with_capacity(width * 4)
     let mut raw_lens: List[u64] = list.with_capacity(width)
+    let mut total = 0u64
+    for (_, length) in ranges.spans {
+        total += length
+    }
+    let mut raw_bytes: Bytes = list.with_capacity(total)
     for i in p.decode {
         let info = g.chunks[i]
+        let pos = span_at(data, spans, info.offset, info.length)?
+        list.append(mut raw_bytes, list.slice(data, pos, pos + info.length))
         list.push(mut chunk_meta, info.codec)
         list.push(mut chunk_meta, info.values)
         list.push(mut chunk_meta, info.offset)
         list.push(mut chunk_meta, info.length)
         list.push(mut raw_lens, info.length)
-    }
-    let raw_bytes = if all_contiguous && total_bytes > 0 {
-        fetch_exact_waits(fetch, first_off, total_bytes)?
-    } else {
-        let mut buf: Bytes = list.with_capacity(total_bytes)
-        let mut idx = 0u64
-        while idx < width {
-            let info0 = g.chunks[p.decode[idx]]
-            let run_start = info0.offset
-            let mut run_len = info0.length
-            let mut next = idx + 1
-            while next < width {
-                let info_next = g.chunks[p.decode[next]]
-                if info_next.offset != run_start + run_len {
-                    break
-                }
-                run_len += info_next.length
-                next += 1
-            }
-            if run_len > 0 {
-                let raw = fetch_exact_waits(fetch, run_start, run_len)?
-                list.append(mut buf, raw)
-            }
-            idx = next
-        }
-        take buf
-    }
-    if check_typed_counts {
-        for s in bound_slots {
-            if s != PAR_NONE_SLOT {
-                let col_idx = p.columns[s]
-                let col_values = g.chunks[col_idx].values
-                if col_values != g.rows {
-                    let cname = f.fields[col_idx].name
-                    return Error(Shape("\(cname) holds \(col_values) values for \(g.rows) rows"))
-                }
-            }
-        }
     }
     let all_pass = match p.filter {
         None => true,
@@ -2695,6 +2642,7 @@ fn fetch_group_raw(
     }
     Ok(GroupRawChunks(
         plan_idx: n,
+        work: ranges.work,
         group_idx: index,
         rows: g.rows,
         all_pass,
@@ -2710,6 +2658,7 @@ fn decode_group_colbufs(
 ) -> Result[List[ColBuf], Fault] {
     let width = list.len(meta.fields)
     let mut budget = meta.limits.group_bytes
+    let mut work = grp.work
     let mut decoded: List[ColBuf] = list.with_capacity(width)
     let mut off = 0u64
     for i in 0u64 .. width {
@@ -2719,7 +2668,7 @@ fn decode_group_colbufs(
             values: grp.chunk_meta[cm + 1],
             offset: grp.chunk_meta[cm + 2],
             length: grp.chunk_meta[cm + 3],
-            stats: Stats(nulls: None, min: None, max: None),
+            stats: Stats(nans: None, nulls: None, min: None, max: None),
         )
         let ln = grp.raw_lens[i]
         let raw_view = list.slice(grp.raw_bytes, off, off + ln)
@@ -2733,38 +2682,35 @@ fn decode_group_colbufs(
                 info,
                 meta.limits,
                 mut budget,
+                mut work,
             )?,
         )
     }
     Ok(take decoded)
 }
 
-fn decode_group_cells(
+fn group_cells(
     meta: UnpackedReadMeta,
     grp: GroupRawChunks,
-) -> Result[List[List[Cell]], Fault] {
-    let width = list.len(meta.fields)
-    let mut budget = meta.limits.group_bytes
-    let mut decoded: List[List[Cell]] = list.with_capacity(width)
-    let mut off = 0u64
-    for i in 0u64 .. width {
-        let cm = i * 4
-        let info = ChunkInfo(
-            codec: grp.chunk_meta[cm],
-            values: grp.chunk_meta[cm + 1],
-            offset: grp.chunk_meta[cm + 2],
-            length: grp.chunk_meta[cm + 3],
-            stats: Stats(nulls: None, min: None, max: None),
-        )
-        let ln = grp.raw_lens[i]
-        let raw_view = list.slice(grp.raw_bytes, off, off + ln)
-        off += ln
-        list.push(
-            mut decoded,
-            decode_chunk(raw_view, meta.fields[i], meta.kinds[i], info, meta.limits, mut budget)?,
-        )
+) -> Result[(List[List[Cell]], u64), Fault] {
+    let cols = decode_group_colbufs(meta, grp)?
+    let pred = if grp.all_pass {
+        None
+    } else {
+        clone(meta.pred)
     }
-    Ok(take decoded)
+    materialize(cols, grp.rows, meta.proj_count, pred, meta.limits)
+}
+
+fn typed_columns(meta: UnpackedReadMeta, grp: GroupRawChunks) -> Result[List[ColBuf], Fault] {
+    let cols = decode_group_colbufs(meta, grp)?
+    let pred = if grp.all_pass {
+        None
+    } else {
+        clone(meta.pred)
+    }
+    let _ = admit_output(cols, grp.rows, meta.proj_count, pred, meta.limits.output_bytes)?
+    Ok(take cols)
 }
 
 // ---------------------------------------------------------------------------
@@ -2818,11 +2764,11 @@ fn fold_group_local[T, C, A](
 ) -> Result[A, Fault] {
     let mut acc = init(grp.group_idx, ctx)
     if let Some((ops, col_slots)) = meta.fast_ops {
-        let decoded = decode_group_colbufs(meta, grp)?
+        let decoded = typed_columns(meta, grp)?
         let gplan = compile_group_plan(ops, col_slots, decoded, meta.nullable)
         if grp.all_pass {
             if gplan.fixed_row_bytes > 0 {
-                let block = 1024u64
+                let block = order.min(1024u64, grp.rows)
                 let stride = gplan.fixed_row_bytes
                 let mut batch_raw: Bytes = list.with_capacity(block * stride)
                 list.fill(mut batch_raw, block * stride, 0u8)
@@ -2842,7 +2788,7 @@ fn fold_group_local[T, C, A](
                 }
                 return Ok(take acc)
             }
-            let block = 256u64
+            let block = order.min(256u64, grp.rows)
             if gplan.all_fast {
                 let mut cursors: List[u64] = list.with_capacity(block)
                 list.fill(mut cursors, block, 0u64)
@@ -2911,21 +2857,13 @@ fn fold_group_local[T, C, A](
         return Ok(take acc)
     }
     // General fallback for non-flat schemas (sums, JSON lists/maps, nested options).
-    let decoded = decode_group_cells(meta, grp)?
+    let (take decoded, selected_rows) = group_cells(meta, grp)?
     let width = list.len(meta.bound_slots)
     let mut row = Row(cells: list.with_capacity(width), under: clone(meta.under))
     let mut raw: Bytes = list.new()
     let mut active: List[u64] = list.new()
     let root = std.codec.schema_root(schema)
-    for r in 0u64 .. grp.rows {
-        if !grp.all_pass {
-            let Some(cp) = meta.pred else {
-                return Error(Decode)
-            }
-            if !holds_cells(cp, decoded, r) {
-                continue
-            }
-        }
+    for r in 0u64 .. selected_rows {
         list.clear(mut row.cells)
         for s in meta.bound_slots {
             match s {
@@ -3011,19 +2949,19 @@ fn fold_rows_serial[T: codec, C, A](
     f: File,
     p: Plan,
     meta: ReadMeta,
-    fetch: FetchWaits,
+    data: Bytes,
+    spans: Spans,
     l: Limits,
     ctx: C,
     init: fn(u64, C) -> A,
     step: fn(mut A, T, C) -> (),
 ) -> Result[List[A], Fault] waits {
     let ng = list.len(p.groups)
-    let bound_slots = clone(meta.bound_slots)
     let umeta = unpack_read_meta(meta)
     let schema = clone(r.layout.versions[0].1)
     let mut out: List[A] = list.with_capacity(ng)
     for n in 0u64 .. ng {
-        let grp = fetch_group_raw(f, p, n, fetch, l, true, bound_slots)?
+        let grp = stage_group(f, p, n, data, spans, l)?
         let acc = fold_group_local::[T, C, A](
             r.codec,
             r.layout,
@@ -3048,7 +2986,8 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
     r: Reader[T],
     f: File,
     p: Plan,
-    fetch: FetchWaits,
+    data: Bytes,
+    spans: Spans,
     l: Limits,
     take ctx: C,
     init: fn(u64, C) -> A,
@@ -3062,15 +3001,14 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
     let desired = order.min(workers, ng)
     let (plan_workers, worker_budget) = choose_pool_plan(desired)
     if plan_workers <= 1 || ng <= 1 {
-        return fold_rows_serial::[T, C, A](r, f, p, meta, fetch, l, ctx, init, step)
+        return fold_rows_serial::[T, C, A](r, f, p, meta, data, spans, l, ctx, init, step)
     }
     let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
     ) = conn.new::[FoldRes[A]](res_slots, bytes res_chan_bytes(res_slots)) else {
-        return fold_rows_serial::[T, C, A](r, f, p, meta, fetch, l, ctx, init, step)
+        return fold_rows_serial::[T, C, A](r, f, p, meta, data, spans, l, ctx, init, step)
     }
-    let bound_slots = clone(meta.bound_slots)
     let meta_sh = shared.new(take meta)
     let ctx_sh = shared.new(take ctx)
     let worker_fn: fn(
@@ -3172,7 +3110,7 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
             while completed < ng && option.is_none(fatal_err) {
                 while list.len(idle) > 0 && next_send < ng && next_send < first_err_idx {
                     let w = option.unwrap(list.pop(mut idle))
-                    match fetch_group_raw(f, p, next_send, fetch, l, true, bound_slots) {
+                    match stage_group(f, p, next_send, data, spans, l) {
                         Ok(take grp) => {
                             let gsh = shared.new(take grp)
                             let st = send_group_to_worker(txs, w, take gsh)
@@ -3270,7 +3208,7 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
         let _ = task.join(take wh)
     }
     if fell_back_serial {
-        return fold_rows_serial::[T, C, A](r, f, p, meta_sh, fetch, l, ctx_sh, init, step)
+        return fold_rows_serial::[T, C, A](r, f, p, meta_sh, data, spans, l, ctx_sh, init, step)
     }
     if let Some(take flt) = take fatal_err {
         return Error(take flt)
@@ -3334,7 +3272,7 @@ fn assemble_group_wire(
     grp: GroupRawChunks,
 ) -> Result[WireGroupOut, Fault] {
     if let Some((ops, col_slots)) = meta.fast_ops {
-        let decoded = decode_group_colbufs(meta, grp)?
+        let decoded = typed_columns(meta, grp)?
         let gplan = compile_group_plan(ops, col_slots, decoded, meta.nullable)
         if grp.all_pass {
             if gplan.fixed_row_bytes > 0 {
@@ -3342,7 +3280,7 @@ fn assemble_group_wire(
                 let total_bytes = grp.rows * stride
                 let mut wire: Bytes = list.with_capacity(total_bytes)
                 list.fill(mut wire, total_bytes, 0u8)
-                let block = 1024u64
+                let block = order.min(1024u64, grp.rows)
                 let mut base = 0u64
                 let mut scratch: Bytes = list.with_capacity(block * stride)
                 list.fill(mut scratch, block * stride, 0u8)
@@ -3354,7 +3292,7 @@ fn assemble_group_wire(
                 }
                 return Ok(WireGroupOut(rows: grp.rows, wire: take wire))
             }
-            let block = 256u64
+            let block = order.min(256u64, grp.rows)
             let mut wire: Bytes = list.with_capacity(grp.rows * 64)
             if gplan.all_fast {
                 let mut cursors: List[u64] = list.with_capacity(block)
@@ -3395,22 +3333,14 @@ fn assemble_group_wire(
         }
         return Ok(WireGroupOut(rows: kept, wire: take wire))
     }
-    let decoded = decode_group_cells(meta, grp)?
+    let (take decoded, selected_rows) = group_cells(meta, grp)?
     let width = list.len(meta.bound_slots)
     let mut row = Row(cells: list.with_capacity(width), under: clone(meta.under))
     let mut wire: Bytes = list.new()
     let mut active: List[u64] = list.new()
     let root = std.codec.schema_root(schema)
     let mut kept = 0u64
-    for r in 0u64 .. grp.rows {
-        if !grp.all_pass {
-            let Some(cp) = meta.pred else {
-                return Error(Decode)
-            }
-            if !holds_cells(cp, decoded, r) {
-                continue
-            }
-        }
+    for r in 0u64 .. selected_rows {
         list.clear(mut row.cells)
         for s in meta.bound_slots {
             match s {
@@ -3491,15 +3421,15 @@ fn read_rows_serial[T](
     f: File,
     p: Plan,
     meta: ReadMeta,
-    fetch: FetchWaits,
+    data: Bytes,
+    spans: Spans,
     l: Limits,
     emit: scoped fn(u64, take List[T]) -> Result[(), Fault] waits,
 ) -> Result[(), Fault] waits {
-    let bound_slots = clone(meta.bound_slots)
     let umeta = unpack_read_meta(meta)
     let schema = clone(r.layout.versions[0].1)
     for n in 0u64 .. list.len(p.groups) {
-        let grp = fetch_group_raw(f, p, n, fetch, l, true, bound_slots)?
+        let grp = stage_group(f, p, n, data, spans, l)?
         let wout = assemble_group_wire(r.layout, schema, umeta, grp)?
         let rows = decode_wire_group(r.codec, wout)?
         emit(p.groups[n], take rows)?
@@ -3516,7 +3446,8 @@ pub fn read_rows_parallel[T: codec](
     r: Reader[T],
     f: File,
     p: Plan,
-    fetch: FetchWaits,
+    data: Bytes,
+    spans: Spans,
     l: Limits,
     emit: scoped fn(u64, take List[T]) -> Result[(), Fault] waits,
 ) -> Result[(), Fault] waits {
@@ -3528,15 +3459,14 @@ pub fn read_rows_parallel[T: codec](
     let desired = order.min(workers, ng)
     let (plan_workers, worker_budget) = choose_pool_plan(desired)
     if plan_workers <= 1 || ng <= 1 {
-        return read_rows_serial(r, f, p, meta, fetch, l, emit)
+        return read_rows_serial(r, f, p, meta, data, spans, l, emit)
     }
     let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
     ) = conn.new::[WireRes](res_slots, bytes res_chan_bytes(res_slots)) else {
-        return read_rows_serial(r, f, p, meta, fetch, l, emit)
+        return read_rows_serial(r, f, p, meta, data, spans, l, emit)
     }
-    let bound_slots = clone(meta.bound_slots)
     let meta_sh = shared.new(take meta)
     let worker_fn: fn(take WireInit) -> () waits = fn(take winit: WireInit) -> () waits {
         wire_read_worker::[T](take winit)
@@ -3634,7 +3564,7 @@ pub fn read_rows_parallel[T: codec](
                     && next_send < first_err_idx
                     && (next_send - next_emit) < window {
                     let w = option.unwrap(list.pop(mut idle))
-                    match fetch_group_raw(f, p, next_send, fetch, l, true, bound_slots) {
+                    match stage_group(f, p, next_send, data, spans, l) {
                         Ok(take grp) => {
                             let gsh = shared.new(take grp)
                             let st = send_group_to_worker(txs, w, take gsh)
@@ -3760,7 +3690,7 @@ pub fn read_rows_parallel[T: codec](
         let _ = task.join(take wh)
     }
     if fell_back_serial {
-        return read_rows_serial(r, f, p, meta_sh, fetch, l, emit)
+        return read_rows_serial(r, f, p, meta_sh, data, spans, l, emit)
     }
     if let Some(take flt) = take failed {
         return Error(take flt)
@@ -3776,7 +3706,8 @@ pub fn read_all_rows_parallel[T: codec](
     r: Reader[T],
     f: File,
     p: Plan,
-    fetch: FetchWaits,
+    data: Bytes,
+    spans: Spans,
     l: Limits,
 ) -> Result[List[T], Fault] waits {
     let mut out: List[T] = list.new()
@@ -3786,7 +3717,8 @@ pub fn read_all_rows_parallel[T: codec](
         r,
         f,
         p,
-        fetch,
+        data,
+        spans,
         l,
         scoped fn(_group: u64, take rows: List[T]) -> Result[(), Fault] {
             for take row in take rows {
@@ -3870,14 +3802,13 @@ fn batch_read_worker(take init: BatchInit) waits {
         return
     }
     let meta = unpack_read_meta(meta_sh)
-    let projected = meta.proj_count
     loop {
         let gsh = match conn.receive(rx) {
             Ok(take g) => take g,
             Error(_) => break,
         }
         let pidx = gsh.plan_idx
-        let decoded = match decode_group_cells(meta, gsh) {
+        let (take cols, kept) = match group_cells(meta, gsh) {
             Ok(take d) => take d,
             Error(take flt) => {
                 if let Error(_) = conn.send(tx, BatchErr(worker_id, pidx, pack_fault(take flt))) {
@@ -3886,35 +3817,7 @@ fn batch_read_worker(take init: BatchInit) waits {
                 continue
             },
         }
-        let bout = if gsh.all_pass {
-            let mut cols: List[List[Cell]] = list.with_capacity(projected)
-            let mut d = take decoded
-            for k in 0u64 .. projected {
-                list.push(mut cols, replace(mut d[k], list.new()))
-            }
-            pack_batch_cells(cols, gsh.rows)
-        } else {
-            let pred_opt = clone(meta.pred)
-            let Some(cp) = pred_opt else {
-                let _ = conn.send(tx, BatchErr(worker_id, pidx, pack_fault(Decode)))
-                continue
-            }
-            let mut d = take decoded
-            let mut cols: List[List[Cell]] = list.with_capacity(projected)
-            for _ in 0u64 .. projected {
-                list.push(mut cols, list.new())
-            }
-            let mut kept = 0u64
-            for r in 0u64 .. gsh.rows {
-                if holds_cells(cp, d, r) {
-                    for k in 0u64 .. projected {
-                        list.push(mut cols[k], replace(mut d[k][r], Missing))
-                    }
-                    kept += 1
-                }
-            }
-            pack_batch_cells(cols, kept)
-        }
+        let bout = pack_batch_cells(cols, kept)
         let sh = shared.new(take bout)
         if let Error(_) = conn.send(tx, BatchOk(worker_id, pidx, take sh)) {
             break
@@ -3925,53 +3828,13 @@ fn batch_read_worker(take init: BatchInit) waits {
 fn read_groups_serial(
     f: File,
     p: Plan,
-    meta: ReadMeta,
-    fetch: FetchWaits,
+    data: Bytes,
+    spans: Spans,
     l: Limits,
     emit: scoped fn(take Batch) -> Result[(), Fault] waits,
 ) -> Result[(), Fault] waits {
-    let projected = list.len(p.columns)
-    let mut proj_fields: List[Field] = list.with_capacity(projected)
-    for i in p.columns {
-        list.push(mut proj_fields, clone(f.fields[i]))
-    }
-    let umeta = unpack_read_meta(meta)
-    let empty_slots: List[u64] = list.new()
     for n in 0u64 .. list.len(p.groups) {
-        let grp = fetch_group_raw(f, p, n, fetch, l, false, empty_slots)?
-        let mut decoded = decode_group_cells(umeta, grp)?
-        let b = if grp.all_pass {
-            let mut cols: List[List[Cell]] = list.with_capacity(projected)
-            for k in 0u64 .. projected {
-                list.push(mut cols, replace(mut decoded[k], list.new()))
-            }
-            Batch(
-                group: p.groups[n],
-                fields: clone(proj_fields),
-                columns: take cols,
-                rows: grp.rows,
-            )
-        } else {
-            let pred_opt = clone(umeta.pred)
-            let Some(cp) = pred_opt else {
-                return Error(Decode)
-            }
-            let mut cols: List[List[Cell]] = list.with_capacity(projected)
-            for _ in 0u64 .. projected {
-                list.push(mut cols, list.new())
-            }
-            let mut kept = 0u64
-            for r in 0u64 .. grp.rows {
-                if holds_cells(cp, decoded, r) {
-                    for k in 0u64 .. projected {
-                        list.push(mut cols[k], replace(mut decoded[k][r], Missing))
-                    }
-                    kept += 1
-                }
-            }
-            Batch(group: p.groups[n], fields: clone(proj_fields), columns: take cols, rows: kept)
-        }
-        emit(take b)?
+        emit(read_group(f, p, n, data, spans, l)?)?
     }
     Ok(())
 }
@@ -3983,7 +3846,8 @@ pub fn read_groups_parallel(
     workers: u64,
     f: File,
     p: Plan,
-    fetch: FetchWaits,
+    data: Bytes,
+    spans: Spans,
     l: Limits,
     emit: scoped fn(take Batch) -> Result[(), Fault] waits,
 ) -> Result[(), Fault] waits {
@@ -3995,13 +3859,13 @@ pub fn read_groups_parallel(
     let desired = order.min(workers, ng)
     let (plan_workers, worker_budget) = choose_pool_plan(desired)
     if plan_workers <= 1 || ng <= 1 {
-        return read_groups_serial(f, p, meta, fetch, l, emit)
+        return read_groups_serial(f, p, data, spans, l, emit)
     }
     let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
     ) = conn.new::[BatchRes](res_slots, bytes res_chan_bytes(res_slots)) else {
-        return read_groups_serial(f, p, meta, fetch, l, emit)
+        return read_groups_serial(f, p, data, spans, l, emit)
     }
     let projected = list.len(p.columns)
     let mut proj_fields: List[Field] = list.with_capacity(projected)
@@ -4087,7 +3951,6 @@ pub fn read_groups_parallel(
             for _ in 0u64 .. ng {
                 list.push(mut ready, None)
             }
-            let empty_slots: List[u64] = list.new()
             let mut next_send = 0u64
             let mut next_emit = 0u64
             let mut in_flight = 0u64
@@ -4103,7 +3966,7 @@ pub fn read_groups_parallel(
                     && next_send < first_err_idx
                     && (next_send - next_emit) < window {
                     let w = option.unwrap(list.pop(mut idle))
-                    match fetch_group_raw(f, p, next_send, fetch, l, false, empty_slots) {
+                    match stage_group(f, p, next_send, data, spans, l) {
                         Ok(take grp) => {
                             let gsh = shared.new(take grp)
                             let st = send_group_to_worker(txs, w, take gsh)
@@ -4222,7 +4085,7 @@ pub fn read_groups_parallel(
         let _ = task.join(take wh)
     }
     if fell_back_serial {
-        return read_groups_serial(f, p, meta_sh, fetch, l, emit)
+        return read_groups_serial(f, p, data, spans, l, emit)
     }
     if let Some(take flt) = take failed {
         return Error(take flt)
@@ -5444,17 +5307,17 @@ fn fold_column_groups_serial[C, A](
     f: File,
     p: Plan,
     meta: ReadMeta,
-    fetch: FetchWaits,
+    data: Bytes,
+    spans: Spans,
     l: Limits,
     ctx: C,
     fold: fn(ColumnGroup, C) -> A,
 ) -> Result[List[A], Fault] waits {
     let ng = list.len(p.groups)
     let umeta = unpack_read_meta(meta)
-    let empty_slots: List[u64] = list.new()
     let mut out: List[A] = list.with_capacity(ng)
     for n in 0u64 .. ng {
-        let grp = fetch_group_raw(f, p, n, fetch, l, false, empty_slots)?
+        let grp = stage_group(f, p, n, data, spans, l)?
         let acc = col_fold_group_local::[C, A](umeta, grp, ctx, fold)?
         list.push(mut out, take acc)
     }
@@ -5470,7 +5333,8 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
     workers: u64,
     f: File,
     p: Plan,
-    fetch: FetchWaits,
+    data: Bytes,
+    spans: Spans,
     l: Limits,
     take ctx: C,
     fold: fn(ColumnGroup, C) -> A,
@@ -5483,13 +5347,13 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
     let desired = order.min(workers, ng)
     let (plan_workers, worker_budget) = choose_pool_plan(desired)
     if plan_workers <= 1 || ng <= 1 {
-        return fold_column_groups_serial::[C, A](f, p, meta, fetch, l, ctx, fold)
+        return fold_column_groups_serial::[C, A](f, p, meta, data, spans, l, ctx, fold)
     }
     let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
     ) = conn.new::[FoldRes[A]](res_slots, bytes res_chan_bytes(res_slots)) else {
-        return fold_column_groups_serial::[C, A](f, p, meta, fetch, l, ctx, fold)
+        return fold_column_groups_serial::[C, A](f, p, meta, data, spans, l, ctx, fold)
     }
     let meta_sh = shared.new(take meta)
     let ctx_sh = shared.new(take ctx)
@@ -5509,7 +5373,6 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
     let mut first_err: Option[Fault] = None
     let mut fatal_err: Option[Fault] = None
     let mut fell_back_serial = false
-    let empty_slots: List[u64] = list.new()
     {
         let rx = take res_rx
         {
@@ -5592,7 +5455,7 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
             while completed < ng && option.is_none(fatal_err) {
                 while list.len(idle) > 0 && next_send < ng && next_send < first_err_idx {
                     let w = option.unwrap(list.pop(mut idle))
-                    match fetch_group_raw(f, p, next_send, fetch, l, false, empty_slots) {
+                    match stage_group(f, p, next_send, data, spans, l) {
                         Ok(take grp) => {
                             let gsh = shared.new(take grp)
                             let st = send_group_to_worker(txs, w, take gsh)
@@ -5690,7 +5553,7 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
         let _ = task.join(take wh)
     }
     if fell_back_serial {
-        return fold_column_groups_serial::[C, A](f, p, meta_sh, fetch, l, ctx_sh, fold)
+        return fold_column_groups_serial::[C, A](f, p, meta_sh, data, spans, l, ctx_sh, fold)
     }
     if let Some(take flt) = take fatal_err {
         return Error(take flt)

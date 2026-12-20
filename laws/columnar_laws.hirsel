@@ -611,12 +611,12 @@ pub fn columnar_validation_and_error_propagation(tasks: Tasks) -> Result[(), Str
         Error(Shape(_)) => (),
         _ => return Error("expected Shape for UTF-8 split offset"),
     }
-    // 9. push_column_group inside an open row fails with RowOpen.
+    // 9. push_column_group inside an open row fails with Shape.
     let mut w = writer(clone(schema2), Uncompressed, 64) ?=> |_| "rowopen writer"
     push_i64(mut w, 42i64)
     match push_column_group(mut w, [Int32Col([1i32], list.new()), BoolCol([1u8], list.new())]) {
-        Error(RowOpen) => (),
-        _ => return Error("expected RowOpen from push_column_group inside open row"),
+        Error(Shape(reason)) if reason == "push_column_group inside a row" => (),
+        _ => return Error("expected Shape from push_column_group inside open row"),
     }
     // 10. Worker failure in write_column_groups_parallel propagates earliest group error.
     let mut junk: Bytes = list.new()
@@ -781,10 +781,7 @@ pub fn columnar_fold_reads_match_row_reads_full_proj_and_pred(
     tasks: Tasks,
 ) -> Result[(), String] waits {
     let data = serial_par_bytes(500, 64, Zstd(3), list.new())?
-    let fetch = scoped fn(off: u64, len: u64) -> Result[Bytes, ()] {
-        slice_of(data, off, len)
-    }
-    let f = open(list.len(data), fetch, limits()) ?=> |_| "open"
+    let f = open(data, limits()) ?=> |_| "open"
     let rd: Reader[ParRow] = reader(f, Exact) ?=> |_| "reader"
 
     // 1. Full scan parity (serial fold_column_groups + parallel w=1, w=4 vs read_rows)
@@ -797,7 +794,7 @@ pub fn columnar_fold_reads_match_row_reads_full_proj_and_pred(
     let mut exp_nb = 0u64
     let mut exp_ts = 0i64
     for g in 0u64 .. list.len(p_full.groups) {
-        let row_full = read_rows(rd, f, p_full, g, fetch, limits()) ?=> |_| "read_rows full"
+        let row_full = read_rows(rd, f, p_full, g, data, [], limits()) ?=> |_| "read_rows full"
         for r in row_full {
             exp_rows += 1
             exp_id += r.id
@@ -811,7 +808,7 @@ pub fn columnar_fold_reads_match_row_reads_full_proj_and_pred(
         }
     }
 
-    let ser_parts = fold_column_groups(f, p_full, fetch, limits(), 0u64, col_fold_full_step)
+    let ser_parts = fold_column_groups(f, p_full, data, [], limits(), 0u64, col_fold_full_step)
         ?=> |_| "fold_column_groups full"
     let ser_sum = merge_col_fold(ser_parts)
     if ser_sum.rows != exp_rows
@@ -831,7 +828,8 @@ pub fn columnar_fold_reads_match_row_reads_full_proj_and_pred(
             workers,
             f,
             p_full,
-            fetch,
+            data,
+            [],
             limits(),
             0u64,
             col_fold_full_step,
@@ -860,7 +858,17 @@ pub fn columnar_fold_reads_match_row_reads_full_proj_and_pred(
     )
         ?=> |_| "plan proj"
     let proj_sum = merge_col_fold(
-        fold_column_groups_parallel(tasks, 4, f, p_proj, fetch, limits(), 0u64, col_fold_proj_step)
+        fold_column_groups_parallel(
+            tasks,
+            4,
+            f,
+            p_proj,
+            data,
+            [],
+            limits(),
+            0u64,
+            col_fold_proj_step,
+        )
             ?=> |_| "fold_column_groups_parallel proj",
     )
     if proj_sum.rows != exp_rows || proj_sum.id_sum != exp_id || proj_sum.amt_sum != exp_amt {
@@ -882,7 +890,7 @@ pub fn columnar_fold_reads_match_row_reads_full_proj_and_pred(
     let mut pr_nb = 0u64
     let mut pr_ts = 0i64
     for g in 0u64 .. list.len(p_pred.groups) {
-        let row_pred = read_rows(rd, f, p_pred, g, fetch, limits()) ?=> |_| "read_rows pred"
+        let row_pred = read_rows(rd, f, p_pred, g, data, [], limits()) ?=> |_| "read_rows pred"
         for r in row_pred {
             pr_rows += 1
             pr_id += r.id
@@ -896,11 +904,21 @@ pub fn columnar_fold_reads_match_row_reads_full_proj_and_pred(
         }
     }
     let col_pred_ser = merge_col_fold(
-        fold_column_groups(f, p_pred, fetch, limits(), 0u64, col_fold_full_step)
+        fold_column_groups(f, p_pred, data, [], limits(), 0u64, col_fold_full_step)
             ?=> |_| "fold_column_groups pred",
     )
     let col_pred_par = merge_col_fold(
-        fold_column_groups_parallel(tasks, 4, f, p_pred, fetch, limits(), 0u64, col_fold_full_step)
+        fold_column_groups_parallel(
+            tasks,
+            4,
+            f,
+            p_pred,
+            data,
+            [],
+            limits(),
+            0u64,
+            col_fold_full_step,
+        )
             ?=> |_| "fold_column_groups_parallel pred",
     )
     if col_pred_ser.rows != pr_rows
@@ -934,7 +952,8 @@ pub fn columnar_fold_reads_match_row_reads_full_proj_and_pred(
         4,
         f,
         p_none,
-        fetch,
+        data,
+        [],
         limits(),
         0u64,
         col_fold_full_step,
@@ -943,21 +962,19 @@ pub fn columnar_fold_reads_match_row_reads_full_proj_and_pred(
     if list.len(empty_parts) != 0 {
         return Error("expected empty parts for pruned query")
     }
-    let bad_fetch = scoped fn(_off: u64, _len: u64) -> Result[Bytes, ()] {
-        Error(())
-    }
     match fold_column_groups_parallel(
         tasks,
         4,
         f,
         p_full,
-        bad_fetch,
+        [],
+        [],
         limits(),
         0u64,
         col_fold_full_step,
     ) {
-        Error(Fetch(..)) => Ok(()),
-        _ => Error("expected Fetch error from fold_column_groups_parallel"),
+        Error(MissingRange(..)) => Ok(()),
+        _ => Error("expected MissingRange error from fold_column_groups_parallel"),
     }
 }
 
@@ -1237,10 +1254,7 @@ pub fn wide_dictionary_width_16_roundtrips_serial_and_parallel(
     }
 
     // 5. Verify all 3 columns in group 0 actually encoded as 40,000-entry dictionaries (width=16).
-    let fetch = scoped fn(off: u64, len: u64) -> Result[Bytes, ()] {
-        slice_of(serial_row, off, len)
-    }
-    let f = open(list.len(serial_row), fetch, limits()) ?=> |_| "open"
+    let f = open(serial_row, limits()) ?=> |_| "open"
     for c in 0u64 .. 3 {
         let ck = f.groups[0].chunks[c]
         let mut at = ck.offset
@@ -1257,7 +1271,8 @@ pub fn wide_dictionary_width_16_roundtrips_serial_and_parallel(
         4,
         f,
         p_all,
-        fetch,
+        serial_row,
+        [],
         limits(),
         0u64,
         fold_wide_dict_group,
@@ -1289,7 +1304,7 @@ pub fn wide_dictionary_width_16_roundtrips_serial_and_parallel(
     let rd: Reader[WideDictRow] = reader(f, Exact) ?=> |_| "reader"
     let mut idx = 0u64
     for g in 0u64 .. list.len(p_all.groups) {
-        let rows = read_rows(rd, f, p_all, g, fetch, limits()) ?=> |_| "read_rows"
+        let rows = read_rows(rd, f, p_all, g, serial_row, [], limits()) ?=> |_| "read_rows"
         for row in rows {
             let exp = make_wide_dict_row(idx)
             if row.k32 != exp.k32 || row.k64 != exp.k64 || row.label != exp.label {
@@ -1430,19 +1445,17 @@ pub fn large_uncompressed_and_wide_parallel_writes_match_serial(
     }
 
     // Verify parallel columnar read decodes all 5 multi-MB groups cleanly.
-    let fetch = scoped fn(off: u64, len: u64) -> Result[Bytes, ()] {
-        slice_of(par_groups, off, len)
-    }
-    let f = open(list.len(par_groups), fetch, limits()) ?=> |_| "open big plain"
+    let f = open(par_groups, limits()) ?=> |_| "open big plain"
     let p = plan(f, everything()) ?=> |_| "plan big plain"
-    let s_parts = fold_column_groups(f, p, fetch, limits(), 0u64, fold_big_plain_sum)
+    let s_parts = fold_column_groups(f, p, par_groups, [], limits(), 0u64, fold_big_plain_sum)
         ?=> |_| "serial fold big plain"
     let p_parts = fold_column_groups_parallel(
         tasks,
         4,
         f,
         p,
-        fetch,
+        par_groups,
+        [],
         limits(),
         0u64,
         fold_big_plain_sum,
@@ -1636,17 +1649,15 @@ pub fn parallel_worker_death_never_deadlocks_and_reports_cause(
 
     // 4. Worker panic in fold_column_groups_parallel and fold_rows_parallel (w=4, 6 groups).
     let data = serial_par_bytes(384, 64, Zstd(3), list.new())?
-    let fetch = scoped fn(off: u64, len: u64) -> Result[Bytes, ()] {
-        slice_of(data, off, len)
-    }
-    let f = open(list.len(data), fetch, limits()) ?=> |_| "open"
+    let f = open(data, limits()) ?=> |_| "open"
     let p_all = plan(f, everything()) ?=> |_| "plan"
     match fold_column_groups_parallel(
         tasks,
         4,
         f,
         p_all,
-        fetch,
+        data,
+        [],
         limits(),
         0u64,
         fold_col_group_panic_on_2,
@@ -1665,7 +1676,8 @@ pub fn parallel_worker_death_never_deadlocks_and_reports_cause(
         rd,
         f,
         p_typed,
-        fetch,
+        data,
+        [],
         limits(),
         0u64,
         fold_row_panic_init,

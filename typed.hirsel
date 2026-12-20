@@ -317,32 +317,19 @@ pub fn read_rows[T](
     f: File,
     p: Plan,
     n: u64,
-    fetch: Fetch,
+    data: Bytes,
+    spans: Spans,
     l: Limits,
 ) -> Result[List[T], Fault] {
     if let Some(ops) = r.fast_assemble {
-        if n >= list.len(p.groups) {
-            return Error(Shape("plan group \(n) is past the plan's \(list.len(p.groups))"))
-        }
-        let index = p.groups[n]
-        let g = f.groups[index]
-        let mut budget = l.group_bytes
-        let width = list.len(p.decode)
-        let mut decoded: List[ColBuf] = list.with_capacity(width)
-        let mut names: List[String] = list.with_capacity(width)
-        let mut col_nullable: List[bool] = list.with_capacity(width)
+        let Decoded(cols: decoded, pred, all_pass) = decode_staged(f, p, n, data, spans, l)?
+        let g = f.groups[p.groups[n]]
+        let projected = list.len(p.columns)
+        let _ = admit_output(decoded, g.rows, projected, pred, l.output_bytes)?
+        let mut col_nullable: List[bool] = list.new()
         for i in p.decode {
-            let info = g.chunks[i]
-            if info.length > l.chunk_bytes {
-                return Error(Over("chunk_bytes"))
-            }
-            let kind = readable(f, i)?
-            let raw = fetch_exact(fetch, info.offset, info.length)?
-            list.push(mut decoded, decode_chunk_buf(raw, f.fields[i], kind, info, l, mut budget)?)
-            list.push(mut names, clone(f.fields[i].name))
             list.push(mut col_nullable, f.fields[i].nullable)
         }
-        let projected = list.len(p.columns)
         let mut slots: List[Option[u64]] = list.with_capacity(list.len(r.names))
         for rn in r.names {
             let Some(name) = rn else {
@@ -358,22 +345,14 @@ pub fn read_rows[T](
             let Some(k) = found else {
                 return Error(Partial(clone(name)))
             }
-            let col_values = g.chunks[p.columns[k]].values
-            if col_values != g.rows {
-                return Error(Shape("\(name) holds \(col_values) values for \(g.rows) rows"))
-            }
             list.push(mut slots, Some(k))
         }
         if let Some(col_slots) = resolve_op_slots(ops, slots) {
             let plan = compile_group_plan(ops, col_slots, decoded, col_nullable)
-            let all_pass = match p.filter {
-                None => true,
-                Some(filter) => must_match(f, index, filter),
-            }
             if all_pass {
                 let mut out: List[T] = list.with_capacity(g.rows)
                 if plan.fixed_row_bytes > 0 {
-                    let block = 1024u64
+                    let block = order.min(1024u64, g.rows)
                     let stride = plan.fixed_row_bytes
                     let mut batch_raw: Bytes = list.with_capacity(block * stride)
                     list.fill(mut batch_raw, block * stride, 0u8)
@@ -395,7 +374,7 @@ pub fn read_rows[T](
                     }
                     return Ok(take out)
                 }
-                let block = 256u64
+                let block = order.min(256u64, g.rows)
                 if plan.all_fast {
                     let mut cursors: List[u64] = list.with_capacity(block)
                     list.fill(mut cursors, block, 0u64)
@@ -448,10 +427,9 @@ pub fn read_rows[T](
                 }
                 return Ok(take out)
             }
-            let Some(filter) = p.filter else {
+            let Some(cp) = pred else {
                 return Error(Decode)
             }
-            let cp = compile_pred(filter, names)
             let mut out: List[T] = list.new()
             let mut raw: Bytes = list.with_capacity(128)
             for row_i in 0u64 .. g.rows {
@@ -468,6 +446,6 @@ pub fn read_rows[T](
             return Ok(take out)
         }
     }
-    let b = read_group(f, p, n, fetch, l)?
+    let b = read_group(f, p, n, data, spans, l)?
     decode_batch(r, b)
 }

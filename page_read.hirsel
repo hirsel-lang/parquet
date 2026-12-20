@@ -165,12 +165,6 @@ fn decompress_into(codec: u64, data: Bytes, plain: u64, mut out: Bytes) -> Resul
     Ok(())
 }
 
-fn decompress(codec: u64, data: Bytes, plain: u64) -> Result[Bytes, Fault] {
-    let mut out: Bytes = list.with_capacity(plain)
-    decompress_into(codec, data, plain, mut out)?
-    Ok(take out)
-}
-
 // Decodes `count` 1-bit values into `out` as 0u8/1u8, returning the count of 1s.
 fn hybrid_decode_u8(
     b: Bytes,
@@ -531,405 +525,8 @@ fn word32(b: Bytes, at: u64, end: u64) -> Result[u32, Fault] {
     Ok(list.word_le(b, at))
 }
 
-fn word64(b: Bytes, at: u64, end: u64) -> Result[u64, Fault] {
-    if at > end || 8 > end - at {
-        return Error(Truncated)
-    }
-    Ok(list.word_le(b, at))
-}
-
 fn out_of_width(name: String) -> Fault {
     Corrupt(joined("value exceeds its declared width in ", name))
-}
-
-// Decodes `count` PLAIN values starting at `b[at..end]`.
-fn plain_values(
-    b: Bytes,
-    start: u64,
-    end: u64,
-    field: Field,
-    kind: Kind,
-    count: u64,
-    mut out: List[Cell],
-) -> Result[(), Fault] {
-    let mut at = start
-    match kind {
-        Bool => {
-            if (count + 7) / 8 > end - at {
-                return Error(Truncated)
-            }
-            for i in 0u64 .. count {
-                list.push(mut out, Flag((b[at + i / 8] >> int.narrow(i % 8)) & 1 == 1))
-            }
-            at += (count + 7) / 8
-        },
-        Int(bits) => if bits <= 32 {
-            for _ in 0u64 .. count {
-                let v = signed32(word32(b, at, end)?)
-                at += 4
-                let limit = 1i64 << int.widen(bits - 1)
-                if v < -limit || v >= limit {
-                    return Error(out_of_width(field.name))
-                }
-                list.push(mut out, Signed(v))
-            }
-        } else {
-            for _ in 0u64 .. count {
-                list.push(mut out, Signed(int.truncate(word64(b, at, end)?)))
-                at += 8
-            }
-        },
-        Micros => {
-            for _ in 0u64 .. count {
-                list.push(mut out, Signed(int.truncate(word64(b, at, end)?)))
-                at += 8
-            }
-        },
-        Uint(bits) => if bits <= 32 {
-            for _ in 0u64 .. count {
-                let v: u64 = int.widen(word32(b, at, end)?)
-                at += 4
-                if bits < 32 && v >> int.widen(bits) != 0 {
-                    return Error(out_of_width(field.name))
-                }
-                list.push(mut out, Unsigned(v))
-            }
-        } else {
-            for _ in 0u64 .. count {
-                list.push(mut out, Unsigned(word64(b, at, end)?))
-                at += 8
-            }
-        },
-        Float => {
-            for _ in 0u64 .. count {
-                list.push(mut out, Real(float.widen(float.from_bits32(word32(b, at, end)?))))
-                at += 4
-            }
-        },
-        Double => {
-            for _ in 0u64 .. count {
-                list.push(mut out, Real(float.from_bits64(word64(b, at, end)?)))
-                at += 8
-            }
-        },
-        Text => {
-            for _ in 0u64 .. count {
-                let n: u64 = int.widen(word32(b, at, end)?)
-                at += 4
-                if n > end - at {
-                    return Error(Truncated)
-                }
-                let raw: Bytes = clone(list.slice(b, at, at + n))
-                at += n
-                match string.from_utf8(take raw) {
-                    Ok(take s) => list.push(mut out, Chars(take s)),
-                    Error(_) => return Error(Corrupt(joined("invalid UTF-8 in ", field.name))),
-                }
-            }
-        },
-        Blob => {
-            for _ in 0u64 .. count {
-                let n: u64 = int.widen(word32(b, at, end)?)
-                at += 4
-                if n > end - at {
-                    return Error(Truncated)
-                }
-                list.push(mut out, Octets(clone(list.slice(b, at, at + n))))
-                at += n
-            }
-        },
-    }
-    Ok(())
-}
-
-// The smallest PLAIN encoding of one value, which bounds a declared count by
-// the bytes that must hold it.
-fn min_plain(kind: Kind) -> u64 {
-    match kind {
-        Bool => 0,
-        Int(bits) => if bits <= 32 {
-            4
-        } else {
-            8
-        },
-        Uint(bits) => if bits <= 32 {
-            4
-        } else {
-            8
-        },
-        Float => 4,
-        Double => 8,
-        Micros => 8,
-        Text => 4,
-        Blob => 4,
-    }
-}
-
-type ChunkState {
-    dictionary: Option[List[Cell]],
-    cells: List[Cell],
-}
-
-// Decodes one data page body (decompressed values, with V1 levels inline).
-fn data_page(
-    mut s: ChunkState,
-    field: Field,
-    kind: Kind,
-    h: Header,
-    levels: Bytes,
-    body: Bytes,
-) -> Result[(), Fault] {
-    let count = h.values
-    let mut present: Bytes = list.new()
-    let mut start = 0u64
-    let mut set = count
-    if field.nullable {
-        if h.kind == DataV2 {
-            set = hybrid_decode_u8(levels, 0u64, list.len(levels), count, mut present)?
-        } else {
-            if h.def_encoding != 3 {
-                return Error(Unsupported(string.from("definition level encoding")))
-            }
-            let n: u64 = int.widen(word32(body, 0, list.len(body))?)
-            if n > list.len(body) - 4 {
-                return Error(Truncated)
-            }
-            set = hybrid_decode_u8(body, 4u64, 4 + n, count, mut present)?
-            start = 4 + n
-        }
-        if let Some(nulls) = h.nulls {
-            if nulls != count - set {
-                return Error(corrupt("page null count"))
-            }
-        }
-    } else if let Some(nulls) = h.nulls {
-        if nulls != 0 {
-            return Error(Corrupt(joined("nulls in required column ", field.name)))
-        }
-    }
-    let end = list.len(body)
-    if !field.nullable {
-        match h.encoding {
-            0 => {
-                if set * min_plain(kind) > end - start {
-                    return Error(Truncated)
-                }
-                plain_values(body, start, end, field, kind, set, mut s.cells)?
-            },
-            2 | 8 => {
-                let Some(dict) = s.dictionary else {
-                    return Error(corrupt("dictionary-encoded page without a dictionary"))
-                }
-                if set > 0 {
-                    if start >= end {
-                        return Error(Truncated)
-                    }
-                    let width: u64 = int.widen(body[start])
-                    let ids = hybrid_decode(body, start + 1, end, width, set)?
-                    let dlen = list.len(dict)
-                    for id in ids {
-                        let i: u64 = int.widen(id)
-                        if i >= dlen {
-                            return Error(corrupt("dictionary index"))
-                        }
-                        list.push(mut s.cells, clone(dict[i]))
-                    }
-                }
-            },
-            3 => {
-                if kind != Bool {
-                    return Error(Unsupported(string.from("RLE values for a non-boolean column")))
-                }
-                let n: u64 = int.widen(word32(body, start, end)?)
-                if n > end - start - 4 {
-                    return Error(Truncated)
-                }
-                let mut bits: Bytes = list.with_capacity(set)
-                let _ = hybrid_decode_u8(body, start + 4, start + 4 + n, set, mut bits)?
-                for x in bits {
-                    list.push(mut s.cells, Flag(x == 1))
-                }
-            },
-            _ => return Error(Unsupported(string.from("value encoding"))),
-        }
-        return Ok(())
-    }
-    let mut values: List[Cell] = list.with_capacity(set)
-    match h.encoding {
-        0 => {
-            if set * min_plain(kind) > end - start {
-                return Error(Truncated)
-            }
-            plain_values(body, start, end, field, kind, set, mut values)?
-        },
-        2 | 8 => {
-            let Some(dict) = s.dictionary else {
-                return Error(corrupt("dictionary-encoded page without a dictionary"))
-            }
-            if set > 0 {
-                if start >= end {
-                    return Error(Truncated)
-                }
-                let width: u64 = int.widen(body[start])
-                let ids = hybrid_decode(body, start + 1, end, width, set)?
-                let dlen = list.len(dict)
-                for id in ids {
-                    let i: u64 = int.widen(id)
-                    if i >= dlen {
-                        return Error(corrupt("dictionary index"))
-                    }
-                    list.push(mut values, clone(dict[i]))
-                }
-            }
-        },
-        3 => {
-            if kind != Bool {
-                return Error(Unsupported(string.from("RLE values for a non-boolean column")))
-            }
-            let n: u64 = int.widen(word32(body, start, end)?)
-            if n > end - start - 4 {
-                return Error(Truncated)
-            }
-            let mut bits: Bytes = list.with_capacity(set)
-            let _ = hybrid_decode_u8(body, start + 4, start + 4 + n, set, mut bits)?
-            for x in bits {
-                list.push(mut values, Flag(x == 1))
-            }
-        },
-        _ => return Error(Unsupported(string.from("value encoding"))),
-    }
-    let mut next = 0u64
-    for p in present {
-        if p == 1 {
-            list.push(mut s.cells, replace(mut values[next], Missing))
-            next += 1
-        } else {
-            list.push(mut s.cells, Missing)
-        }
-    }
-    Ok(())
-}
-
-/// Decodes a fetched column chunk into one cell per row. `budget` is the
-/// decompressed bytes this group may still spend; it shrinks by each page.
-fn decode_chunk(
-    chunk: Bytes,
-    field: Field,
-    kind: Kind,
-    info: ChunkInfo,
-    l: Limits,
-    mut budget: u64,
-) -> Result[List[Cell], Fault] {
-    let rows = info.values
-    let mut s = ChunkState(dictionary: None, cells: list.with_capacity(rows))
-    let mut at = 0u64
-    let end = list.len(chunk)
-    let mut page_buf: Bytes = list.new()
-    while list.len(s.cells) < rows {
-        if at >= end {
-            return Error(Truncated)
-        }
-        let h = parse_page_header(chunk, mut at)?
-        if h.plain > l.page_bytes {
-            return Error(Over("page_bytes"))
-        }
-        if h.plain > budget {
-            return Error(Over("group_bytes"))
-        }
-        if h.stored > end - at {
-            return Error(Truncated)
-        }
-        let stored: View[Bytes] = list.slice(chunk, at, at + h.stored)
-        at += h.stored
-        match h.kind {
-            OtherPage => continue,
-            Dict => {
-                if option.is_some(s.dictionary) || list.len(s.cells) != 0 {
-                    return Error(corrupt("misplaced dictionary page"))
-                }
-                if h.encoding != 0 && h.encoding != 2 {
-                    return Error(Unsupported(string.from("dictionary page encoding")))
-                }
-                budget -= h.plain
-                if info.codec == 0 {
-                    if h.stored != h.plain {
-                        return Error(corrupt("page size differs from its header"))
-                    }
-                    if h.values * min_plain(kind) > h.plain
-                        || (kind == Bool && h.values > h.plain * 8) {
-                        return Error(Truncated)
-                    }
-                    let mut dict: List[Cell] = list.with_capacity(h.values)
-                    plain_values(stored, 0u64, h.plain, field, kind, h.values, mut dict)?
-                    s.dictionary = Some(take dict)
-                } else {
-                    list.clear(mut page_buf)
-                    decompress_into(info.codec, stored, h.plain, mut page_buf)?
-                    if h.values * min_plain(kind) > list.len(page_buf)
-                        || (kind == Bool && h.values > list.len(page_buf) * 8) {
-                        return Error(Truncated)
-                    }
-                    let mut dict: List[Cell] = list.with_capacity(h.values)
-                    plain_values(
-                        page_buf,
-                        0u64,
-                        list.len(page_buf),
-                        field,
-                        kind,
-                        h.values,
-                        mut dict,
-                    )?
-                    s.dictionary = Some(take dict)
-                }
-            },
-            DataV1 => {
-                if h.values > rows - list.len(s.cells) {
-                    return Error(corrupt("page value count"))
-                }
-                budget -= h.plain
-                if info.codec == 0 {
-                    if h.stored != h.plain {
-                        return Error(corrupt("page size differs from its header"))
-                    }
-                    data_page(mut s, field, kind, h, list.new(), stored)?
-                } else {
-                    list.clear(mut page_buf)
-                    decompress_into(info.codec, stored, h.plain, mut page_buf)?
-                    data_page(mut s, field, kind, h, list.new(), page_buf)?
-                }
-            },
-            DataV2 => {
-                if h.values > rows - list.len(s.cells) {
-                    return Error(corrupt("page value count"))
-                }
-                if h.rep_bytes != 0 {
-                    return Error(Unsupported(string.from("repetition levels")))
-                }
-                let lead = h.def_bytes
-                if lead > h.stored || lead > h.plain {
-                    return Error(corrupt("V2 level size"))
-                }
-                if !field.nullable && lead != 0 {
-                    return Error(corrupt("levels in a required column"))
-                }
-                budget -= h.plain
-                let levels: View[Bytes] = list.slice(stored, 0, lead)
-                let rest: View[Bytes] = list.slice(stored, lead, h.stored)
-                if !h.compressed || info.codec == 0 {
-                    if h.stored != h.plain {
-                        return Error(corrupt("page size differs from its header"))
-                    }
-                    data_page(mut s, field, kind, h, levels, rest)?
-                } else {
-                    list.clear(mut page_buf)
-                    decompress_into(info.codec, rest, h.plain - lead, mut page_buf)?
-                    data_page(mut s, field, kind, h, levels, page_buf)?
-                }
-            },
-        }
-    }
-    let ChunkState(dictionary: _, cells) = take s
-    Ok(take cells)
 }
 
 // Compact columnar decode buffers for typed reads (bypasses List[Cell] boxing).
@@ -1085,6 +682,7 @@ fn decode_chunk_raw32(
     info: ChunkInfo,
     l: Limits,
     mut budget: u64,
+    mut work: u64,
 ) -> Result[ColBuf, Fault] {
     let rows = info.values
     let mut raw: Bytes = list.with_capacity(rows * 4)
@@ -1112,6 +710,15 @@ fn decode_chunk_raw32(
         if h.plain > budget {
             return Error(Over("group_bytes"))
         }
+        reserve_work(
+            mut work,
+            h.plain,
+            if h.kind == Dict && field.physical == 0 {
+                10u64
+            } else {
+                4u64
+            },
+        )?
         if h.stored > end - at {
             return Error(Truncated)
         }
@@ -1137,7 +744,7 @@ fn decode_chunk_raw32(
                     decompress_into(info.codec, stored, h.plain, mut page_buf)?
                     list.slice(page_buf, 0, list.len(page_buf))
                 }
-                if h.values * 4 > list.len(body) {
+                if h.values > list.len(body) / 4 {
                     return Error(Truncated)
                 }
                 list.reserve(mut dict, h.values)
@@ -1288,6 +895,7 @@ fn decode_chunk_raw64(
     info: ChunkInfo,
     l: Limits,
     mut budget: u64,
+    mut work: u64,
 ) -> Result[ColBuf, Fault] {
     let rows = info.values
     let mut raw: Bytes = list.with_capacity(rows * 8)
@@ -1315,6 +923,15 @@ fn decode_chunk_raw64(
         if h.plain > budget {
             return Error(Over("group_bytes"))
         }
+        reserve_work(
+            mut work,
+            h.plain,
+            if h.kind == Dict && field.physical == 0 {
+                10u64
+            } else {
+                4u64
+            },
+        )?
         if h.stored > end - at {
             return Error(Truncated)
         }
@@ -1340,7 +957,7 @@ fn decode_chunk_raw64(
                     decompress_into(info.codec, stored, h.plain, mut page_buf)?
                     list.slice(page_buf, 0, list.len(page_buf))
                 }
-                if h.values * 8 > list.len(body) {
+                if h.values > list.len(body) / 8 {
                     return Error(Truncated)
                 }
                 list.reserve(mut dict, h.values)
@@ -1484,6 +1101,7 @@ fn decode_chunk_bool(
     info: ChunkInfo,
     l: Limits,
     mut budget: u64,
+    mut work: u64,
 ) -> Result[ColBuf, Fault] {
     let rows = info.values
     let mut vals: Bytes = list.with_capacity(rows)
@@ -1512,6 +1130,15 @@ fn decode_chunk_bool(
         if h.plain > budget {
             return Error(Over("group_bytes"))
         }
+        reserve_work(
+            mut work,
+            h.plain,
+            if h.kind == Dict && field.physical == 0 {
+                10u64
+            } else {
+                4u64
+            },
+        )?
         if h.stored > end - at {
             return Error(Truncated)
         }
@@ -1658,6 +1285,7 @@ fn decode_chunk_var(
     info: ChunkInfo,
     l: Limits,
     mut budget: u64,
+    mut work: u64,
 ) -> Result[ColBuf, Fault] {
     let rows = info.values
     let mut dict_data: Bytes = list.new()
@@ -1685,6 +1313,15 @@ fn decode_chunk_var(
         if h.plain > budget {
             return Error(Over("group_bytes"))
         }
+        reserve_work(
+            mut work,
+            h.plain,
+            if h.kind == Dict && field.physical == 0 {
+                10u64
+            } else {
+                4u64
+            },
+        )?
         if h.stored > end - at {
             return Error(Truncated)
         }
@@ -1710,7 +1347,7 @@ fn decode_chunk_var(
                     decompress_into(info.codec, stored, h.plain, mut page_buf)?
                     list.slice(page_buf, 0, list.len(page_buf))
                 }
-                if h.values * 4 > list.len(body) {
+                if h.values > list.len(body) / 4 {
                     return Error(Truncated)
                 }
                 list.reserve(mut dict_data, list.len(body))
@@ -1932,14 +1569,19 @@ fn decode_chunk_buf(
     info: ChunkInfo,
     l: Limits,
     mut budget: u64,
+    mut work: u64,
 ) -> Result[ColBuf, Fault] {
     match kind {
-        Bool => decode_chunk_bool(chunk, field, info, l, mut budget),
-        Int(bits) if bits <= 32 => decode_chunk_raw32(chunk, field, kind, info, l, mut budget),
-        Uint(bits) if bits <= 32 => decode_chunk_raw32(chunk, field, kind, info, l, mut budget),
-        Float => decode_chunk_raw32(chunk, field, kind, info, l, mut budget),
-        Text => decode_chunk_var(chunk, field, true, info, l, mut budget),
-        Blob => decode_chunk_var(chunk, field, false, info, l, mut budget),
-        _ => decode_chunk_raw64(chunk, field, kind, info, l, mut budget),
+        Bool => decode_chunk_bool(chunk, field, info, l, mut budget, mut work),
+        Int(
+            bits,
+        ) if bits <= 32 => decode_chunk_raw32(chunk, field, kind, info, l, mut budget, mut work),
+        Uint(
+            bits,
+        ) if bits <= 32 => decode_chunk_raw32(chunk, field, kind, info, l, mut budget, mut work),
+        Float => decode_chunk_raw32(chunk, field, kind, info, l, mut budget, mut work),
+        Text => decode_chunk_var(chunk, field, true, info, l, mut budget, mut work),
+        Blob => decode_chunk_var(chunk, field, false, info, l, mut budget, mut work),
+        _ => decode_chunk_raw64(chunk, field, kind, info, l, mut budget, mut work),
     }
 }

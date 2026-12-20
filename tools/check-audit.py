@@ -7,11 +7,11 @@ with open(sys.argv[1], encoding="utf-8") as source:
 card = card.get("result", card)
 
 packages = {package["id"]: package["card"] for package in card["packages"]}
-if set(packages) - {"hirsel.ai/parquet@1", "hirsel.ai/bitpack@1"}:
+if set(packages) - {"hirsel.ai/parquet@2", "hirsel.ai/bitpack@1"}:
     raise SystemExit(f"unexpected packages: {sorted(packages)}")
 if packages.get("hirsel.ai/bitpack@1", {"verdict": "pure"})["verdict"] != "pure":
     raise SystemExit("bitpack reached authority")
-package = packages["hirsel.ai/parquet@1"]
+package = packages["hirsel.ai/parquet@2"]
 
 # Single-threaded exports hold no authority of their own (only caller-supplied
 # function values). Opt-in `*_parallel` exports may carry and reach `Tasks` only.

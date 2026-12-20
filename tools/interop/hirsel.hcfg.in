@@ -6,7 +6,7 @@ pkg_v1.Package(
     sources: [("main.hirsel", "main")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("parquet", Published(package: "hirsel.ai/parquet", major: 1,
+        ("parquet", Published(package: "hirsel.ai/parquet", major: 2,
             root: "@PARQUET_ROOT@", locator: Archive("parquet.hpkg"), authority: [Tasks])),
     ],
 )

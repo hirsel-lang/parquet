@@ -4,14 +4,14 @@ pkg_v1.Lock(
         ("hirsel.ai/bitpack@1", LockRow(
             kind: Published(
                 version: "1.0.1",
-                root: "sha256:7769b6fbfc53a268f4d10aae89e7ba9e9e9b755396f04efecba3a11bf44be662",
-                source: Git(url: "https://github.com/hirsel-lang/bitpack", rev: "82bd41f6ba36ab00f6061e5ea61afc8c9b6e8b13"),
+                root: "sha256:3892b8b313ed76b5baf34c376a9041c0958f5a094ad3b36b5fb267cd47a324a2",
+                source: Store,
             ),
             edges: ["std@1"],
         )),
-        ("hirsel.ai/parquet@1", LockRow(
+        ("hirsel.ai/parquet@2", LockRow(
             kind: Member(
-                version: "1.1.0",
+                version: "2.0.0",
                 dir: ".",
             ),
             edges: ["hirsel.ai/bitpack@1", "std@1"],

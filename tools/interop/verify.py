@@ -432,6 +432,7 @@ def foreign_table():
 
 
 def foreign_variants():
+    yield "arrow-no-stats", dict(compression="NONE", write_statistics=False, row_group_size=GROUP)
     for compression in ("NONE", "SNAPPY", "GZIP", "ZSTD"):
         for version in ("1.0", "2.0"):
             for dictionary in (True, False):
@@ -499,7 +500,7 @@ REQUIRED_IN_FOREIGN = ("id", "tiny", "score", "at", "big")
 def check_foreign(root):
     out = root / "foreign"
     names = out.joinpath("list.txt").read_text().split()
-    assert len(names) == 20, names
+    assert len(names) == 21, names
     for name in names:
         path = out / name
         assert not root.joinpath(f"dump-{name}.refused").exists(), f"Hirsel refused {name}"
@@ -529,6 +530,7 @@ def check_foreign(root):
         # put them wholly below 500 are skipped and never fetched.
         selected = [[undump(a), undump(b)] for a, b in dump["selected"]]
         assert selected == [[r[0], r[5]] for r in rows if r[0] >= 500], name
+        assert dump["matching"] == [r[0] for r in rows if r[4] >= 0 or r[3] is None or r[3] < 1], name
         metadata = parquet.metadata
         # A group without min/max (DuckDB omits it for UBIGINT) must be read.
         def wholly_below(g):
@@ -546,13 +548,40 @@ def check_foreign(root):
           "every cell, typed value, projection, skipped group and fetched byte agrees")
 
 
+def check_floating(path):
+    data = path.read_bytes()
+    length = struct.unpack_from("<I", data, len(data) - 8)[0]
+    footer, used = decode_struct(data[-8-length:-8])
+    assert used == length and footer[7] == [{1: {}}, {1: {}}]
+    rows = pq.ParquetFile(path).read().to_pylist()
+    expected = [1., 3., 2., 1., math.nan, -math.inf, math.inf, math.nan,
+                *([math.nan] * 4), -0., 0., -0., 0., math.nan, *([None] * 7)]
+    assert len(footer[4]) == 6 and len(rows) == len(expected)
+    for index, row in enumerate(rows):
+        for value in row.values():
+            assert_value(value, expected[index], index)
+    for index, group in enumerate(footer[4]):
+        values = expected[index * 4:index * 4 + 4]
+        numbers = [v for v in values if v is not None and not math.isnan(v)]
+        for chunk, fmt in zip(group[1], ("<f", "<d"), strict=True):
+            stats = chunk[3][12]
+            assert stats[3] == values.count(None)
+            assert stats[9] == len(values) - len(numbers) - stats[3]
+            if numbers:
+                assert stats[6] == struct.pack(fmt, min(numbers) or -0.)
+                assert stats[5] == struct.pack(fmt, max(numbers) or 0.)
+            else:
+                assert 5 not in stats and 6 not in stats
+
+
 def check(root):
     files = {path.name for path in root.glob("*.parquet")}
     assert files == {
-        "plain.parquet", "zstd.parquet", "zstd-wide-input.parquet", "hybrid.parquet",
+        "floating.parquet", "plain.parquet", "zstd.parquet", "zstd-wide-input.parquet", "hybrid.parquet",
         "hybrid-zstd.parquet", "typed.parquet",
         *{f"zstd-level-{level}.parquet" for level in range(1, 20)}
     }, files
+    check_floating(root / "floating.parquet")
     verify_flat(root / "plain.parquet", compressed=False)
     verify_flat(root / "zstd.parquet", compressed=True)
     verify_flat(root / "zstd-wide-input.parquet", compressed=True)

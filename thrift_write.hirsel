@@ -265,6 +265,9 @@ fn chunk_metadata_codec(mut out: Bytes, col: Column, ck: Chunk, codec_id: u64) {
     if let Some(min) = ck.min {
         binary_field(mut out, mut stats, 6, min)
     }
+    if col.kind == Float || col.kind == Double {
+        i64_field(mut out, mut stats, 9, ck.nans)
+    }
     end_struct(mut out)
     end_struct(mut out)
     end_struct(mut out)
@@ -288,23 +291,17 @@ fn row_group_codec(mut out: Bytes, columns: List[Column], group: Group, codec_id
     end_struct(mut out)
 }
 
-fn footer_codec(
-    mut out: Bytes,
-    columns: List[Column],
-    groups: List[Group],
-    codec_id: u64,
-    count: u64,
-    notes: List[Note],
-) {
+fn footer_prefix(mut out: Bytes, columns: List[Column], count: u64, groups: u64) {
     let mut prev = 0u8
     i32_field(mut out, mut prev, 1, 1)
     field(mut out, mut prev, 2, T_LIST)
     schema(mut out, columns)
     i64_field(mut out, mut prev, 3, count)
-    list_field(mut out, mut prev, 4, list.len(groups), T_STRUCT)
-    for group in groups {
-        row_group_codec(mut out, columns, group, codec_id)
-    }
+    list_field(mut out, mut prev, 4, groups, T_STRUCT)
+}
+
+fn footer_suffix(mut out: Bytes, columns: List[Column], notes: List[Note]) {
+    let mut prev = 4u8
     if list.len(notes) != 0 {
         list_field(mut out, mut prev, 5, list.len(notes), T_STRUCT)
         for entry in notes {
@@ -323,6 +320,21 @@ fn footer_codec(
         end_struct(mut out)
     }
     end_struct(mut out)
+}
+
+fn footer_codec(
+    mut out: Bytes,
+    columns: List[Column],
+    groups: List[Group],
+    codec_id: u64,
+    count: u64,
+    notes: List[Note],
+) {
+    footer_prefix(mut out, columns, count, list.len(groups))
+    for group in groups {
+        row_group_codec(mut out, columns, group, codec_id)
+    }
+    footer_suffix(mut out, columns, notes)
 }
 
 fn footer(

@@ -113,13 +113,7 @@ type Fetched {
 }
 
 fn whole(data: Bytes) -> Result[File, Fault] {
-    open(
-        list.len(data),
-        scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-            slice_of(data, offset, length)
-        },
-        limits(),
-    )
+    open(data, limits())
 }
 
 // Reads every planned group and checks each cell against mixed_row.
@@ -131,16 +125,7 @@ fn check_mixed(data: Bytes, rows: u64) -> Result[(), String] {
     let p = plan(f, everything()) ?=> |_| "plan"
     let mut row = 0u64
     for n in 0u64 .. list.len(p.groups) {
-        let b = read_group(
-            f,
-            p,
-            n,
-            scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-                slice_of(data, offset, length)
-            },
-            limits(),
-        )
-            ?=> |e| "read group \(n)"
+        let b = read_group(f, p, n, data, [], limits()) ?=> |e| "read group \(n)"
         for r in 0u64 .. b.rows {
             let want = mixed_row(row)
             for c in 0u64 .. list.len(want) {
@@ -190,18 +175,14 @@ pub fn pruned_groups_are_never_fetched() -> Result[(), String] {
     let mut names: List[String] = list.new()
     let mut smalls: List[Cell] = list.new()
     for n in 0u64 .. list.len(p.groups) {
-        let b = read_group(
-            f,
-            p,
-            n,
-            scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-                list.push(mut seen.ranges, (offset, length))
-                seen.bytes += length
-                slice_of(data, offset, length)
-            },
-            limits(),
-        )
-            ?=> |_| "read"
+        let spans = group_ranges(f, p, n, limits()) ?=> |_| "plan ranges"
+        let mut staged: Bytes = list.new()
+        for (offset, length) in spans {
+            list.push(mut seen.ranges, (offset, length))
+            seen.bytes += length
+            list.append(mut staged, list.slice(data, offset, offset + length))
+        }
+        let b = read_group(f, p, n, staged, spans, limits()) ?=> |_| "read"
         for r in 0u64 .. b.rows {
             list.push(
                 mut names,
@@ -251,4 +232,214 @@ pub fn pruned_groups_are_never_fetched() -> Result[(), String] {
         }
     }
     Ok(())
+}
+
+@test
+pub fn staged_footer_and_payload_require_complete_coverage() -> Result[(), String] {
+    let raw = mixed_file(24, Uncompressed, 8)
+    let size = list.len(raw)
+    let tail = footer_length(raw) + 8
+    let logical = (1u64 << 33) + size
+    let mut l = limits()
+    l.file_bytes = logical
+    l.footer_bytes = tail - 8
+    l.chunk_bytes = 128
+    l.group_bytes = 128
+    let Ok(Need(first)) = open_staged(logical, [], [], l) else {
+        return Error("plan framing")
+    }
+    if first != [(0u64, 4u64), (logical - 8, 8u64)] {
+        return Error("framing offsets")
+    }
+    let suffix = list.slice(raw, size - tail, size)
+    let Ok(Need(head)) = open_staged(logical, suffix, [(logical - tail, tail)], l) else {
+        return Error("leading magic required")
+    }
+    if head != [(0u64, 4u64)] {
+        return Error("missing magic range")
+    }
+    let mut framing = b"PAR1"
+    list.append(mut framing, suffix)
+    let Ok(
+        Ready(f),
+    ) = open_staged(logical, framing, [(0u64, 4u64), (logical - tail, tail)], l) else {
+        return Error("large sparse file")
+    }
+    let p = plan(f, Query(columns: Some(["id"]), groups: Some([2u64]), filter: None)) ?=> |_| "plan"
+    let spans = group_ranges(f, p, 0, l) ?=> |_| "ranges"
+    let (off, len) = spans[0]
+    let window = list.slice(raw, off - 1, off + len + 1)
+    let batch = read_group(f, p, 0, window, [(off - 1, len + 2)], l) ?=> |_| "coalesced"
+    for r in 0u64 .. 8 {
+        if unsigned_cell(batch.columns[0][r]) != Some((16 + r) * 1000003) {
+            return Error("sparse value")
+        }
+    }
+    match read_group(f, p, 0, list.slice(raw, off, off + len - 1), [(off, len - 1)], l) {
+        Error(MissingRange(a, b)) if a == off && b == len => (),
+        _ => return Error("short span"),
+    }
+    match read_group(f, p, 0, window, [(off, len), (off, 2u64)], l) {
+        Error(Shape(_)) => (),
+        _ => return Error("overlap"),
+    }
+    let mut invalid = clone(p)
+    invalid.groups[0] = list.len(f.groups)
+    if let Ok(_) = group_ranges(f, invalid, 0, l) {
+        return Error("past file")
+    }
+    invalid.groups[0] = 0
+    invalid.decode[0] = list.len(f.fields)
+    if let Ok(_) = group_ranges(f, invalid, 0, l) {
+        return Error("past group")
+    }
+    l.work_bytes = 8
+    match group_ranges(f, p, 0, l) {
+        Error(Over(what)) if what == "work_bytes" => Ok(()),
+        _ => Error("work limit"),
+    }
+}
+
+type RepeatedText: codec {
+    id: u64,
+    label: String
+}
+
+@test
+pub fn long_dictionary_values_expand_only_after_selection() -> Result[(), String] {
+    let mut label = string.new()
+    for _ in 0u64 .. 1024 {
+        string.push(mut label, "abcdefgh")
+    }
+    let mut w = writer(
+        [
+            Column(name: "id", kind: Uint(64), nullable: false),
+            Column(name: "label", kind: Text, nullable: false),
+        ],
+        Uncompressed,
+        512,
+    )
+        ?=> |_| "writer"
+    for i in 0u64 .. 512 {
+        push_u64(mut w, i)
+        push_text(mut w, label)
+    }
+    let raw = finish(take w)
+    let f = whole(raw) ?=> |_| "open"
+    if f.groups[0].chunks[1].length > 10000 {
+        return Error("dictionary required")
+    }
+    let mut l = limits()
+    l.work_bytes = 131072
+    l.output_bytes = 32768
+    let r: Reader[RepeatedText] = reader(f, Exact) ?=> |_| "reader"
+    let one = plan(f, typed_query(r, None, Some(Eq("id", Unsigned(223))))) ?=> |_| "one"
+    let rows = read_rows(r, f, one, 0, raw, [], l) ?=> |_| "selective"
+    if list.len(rows) != 1 || rows[0].id != 223 || rows[0].label != label {
+        return Error("selected value")
+    }
+    let all = plan(f, typed_query(r, None, Some(Ge("id", Unsigned(0))))) ?=> |_| "dense"
+    match read_rows(r, f, all, 0, raw, [], l) {
+        Error(Over(what)) if what == "output_bytes" => (),
+        _ => return Error("typed expansion"),
+    }
+    match read_group(f, all, 0, raw, [], l) {
+        Error(Over(what)) if what == "output_bytes" => Ok(()),
+        _ => Error("cell expansion"),
+    }
+}
+
+@test
+pub fn flat_projection_skips_repeated_struct_leaves() -> Result[(), String] {
+    let mut raw: Bytes = list.new()
+    list.append(
+        mut raw,
+        b"\x50\x41\x52\x31\x15\x00\x15\x2c\x15\x2c\x2c\x15\x04\x15\x00\x15\x06\x15\x06\x1c\x00\x00\x00\x02\x00\x00\x00\x04\x01\x01\x00\x00",
+    )
+    list.append(
+        mut raw,
+        b"\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x15\x00\x15\x3c\x15\x3c\x2c\x15\x06\x15\x00\x15\x06\x15\x06\x1c\x00\x00\x00",
+    )
+    list.append(
+        mut raw,
+        b"\x02\x00\x00\x00\x03\x02\x04\x00\x00\x00\x03\x24\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x15\x00",
+    )
+    list.append(
+        mut raw,
+        b"\x15\x3c\x15\x3c\x2c\x15\x06\x15\x00\x15\x06\x15\x06\x1c\x00\x00\x00\x02\x00\x00\x00\x03\x02\x04\x00\x00\x00\x03\x24\x00\x00\x04",
+    )
+    list.append(
+        mut raw,
+        b"\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x15\x00\x15\x2c\x15\x2c\x2c\x15\x04\x15\x00\x15\x06\x15\x06\x1c\x00",
+    )
+    list.append(
+        mut raw,
+        b"\x00\x00\x02\x00\x00\x00\x04\x01\x2a\x00\x00\x00\x00\x00\x00\x00\x39\x00\x00\x00\x00\x00\x00\x00\x15\x04\x19\x8c\x35\x00\x18\x06",
+    )
+    list.append(
+        mut raw,
+        b"\x73\x63\x68\x65\x6d\x61\x15\x06\x00\x15\x04\x25\x02\x18\x06\x62\x65\x66\x6f\x72\x65\x00\x35\x02\x18\x06\x6e\x65\x73\x74\x65\x64",
+    )
+    list.append(
+        mut raw,
+        b"\x15\x02\x15\x06\x4c\x3c\x00\x00\x00\x35\x04\x18\x04\x6c\x69\x73\x74\x15\x02\x00\x35\x02\x18\x07\x65\x6c\x65\x6d\x65\x6e\x74\x15",
+    )
+    list.append(
+        mut raw,
+        b"\x04\x00\x15\x04\x25\x02\x18\x01\x6b\x00\x15\x04\x25\x02\x18\x01\x76\x00\x15\x04\x25\x02\x18\x05\x61\x66\x74\x65\x72\x00\x16\x04",
+    )
+    list.append(
+        mut raw,
+        b"\x19\x1c\x19\x4c\x26\x00\x1c\x15\x04\x19\x25\x06\x00\x19\x18\x06\x62\x65\x66\x6f\x72\x65\x15\x00\x16\x04\x16\x52\x16\x52\x26\x08",
+    )
+    list.append(
+        mut raw,
+        b"\x49\x1c\x15\x00\x15\x00\x15\x02\x00\x3c\x29\x06\x19\x26\x00\x04\x00\x00\x00\x26\x00\x1c\x15\x04\x19\x25\x06\x00\x19\x48\x06\x6e",
+    )
+    list.append(
+        mut raw,
+        b"\x65\x73\x74\x65\x64\x04\x6c\x69\x73\x74\x07\x65\x6c\x65\x6d\x65\x6e\x74\x01\x6b\x15\x00\x16\x06\x16\x62\x16\x62\x26\x5a\x49\x1c",
+    )
+    list.append(
+        mut raw,
+        b"\x15\x00\x15\x00\x15\x02\x00\x3c\x29\x26\x04\x02\x19\x56\x02\x00\x00\x00\x04\x00\x00\x00\x26\x00\x1c\x15\x04\x19\x25\x06\x00\x19",
+    )
+    list.append(
+        mut raw,
+        b"\x48\x06\x6e\x65\x73\x74\x65\x64\x04\x6c\x69\x73\x74\x07\x65\x6c\x65\x6d\x65\x6e\x74\x01\x76\x15\x00\x16\x06\x16\x62\x16\x62\x26",
+    )
+    list.append(
+        mut raw,
+        b"\xbc\x01\x49\x1c\x15\x00\x15\x00\x15\x02\x00\x3c\x29\x26\x04\x02\x19\x56\x02\x00\x00\x00\x04\x00\x00\x00\x26\x00\x1c\x15\x04\x19",
+    )
+    list.append(
+        mut raw,
+        b"\x25\x06\x00\x19\x18\x05\x61\x66\x74\x65\x72\x15\x00\x16\x04\x16\x52\x16\x52\x26\x9e\x02\x49\x1c\x15\x00\x15\x00\x15\x02\x00\x3c",
+    )
+    list.append(
+        mut raw,
+        b"\x29\x06\x19\x26\x00\x04\x00\x00\x00\x16\xe8\x02\x16\x04\x26\x08\x16\xe8\x02\x00\x28\x20\x70\x61\x72\x71\x75\x65\x74\x2d\x63\x70",
+    )
+    list.append(
+        mut raw,
+        b"\x70\x2d\x61\x72\x72\x6f\x77\x20\x76\x65\x72\x73\x69\x6f\x6e\x20\x32\x32\x2e\x30\x2e\x30\x19\x4c\x1c\x00\x00\x1c\x00\x00\x1c\x00",
+    )
+    list.append(mut raw, b"\x00\x1c\x00\x00\x00\x8d\x01\x00\x00\x50\x41\x52\x31")
+    let f = whole(raw) ?=> |_| "mixed schema"
+    let p = plan(f, Query(columns: Some(["after", "before"]), groups: None, filter: None))
+        ?=> |_| "flat siblings"
+    if p.decode != [3u64, 0u64] {
+        return Error("physical leaves")
+    }
+    let b = read_group(f, p, 0, raw, [], limits()) ?=> |_| "flat"
+    if signed_cell(b.columns[0][0]) != Some(42i64)
+        || signed_cell(b.columns[0][1]) != Some(57i64)
+        || signed_cell(b.columns[1][0]) != Some(1i64)
+        || signed_cell(b.columns[1][1]) != Some(2i64) {
+        return Error("wrong leaf")
+    }
+    match plan(f, Query(columns: Some(["nested"]), groups: None, filter: None)) {
+        Error(Unsupported(_)) => Ok(()),
+        _ => Error("nested selection"),
+    }
 }

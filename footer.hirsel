@@ -8,7 +8,7 @@ pub type Fault =
     | Corrupt(String)
     | Unsupported(String)
     | Over(String)
-    | Fetch(u64, u64)
+    | MissingRange(u64, u64)
     | NoColumn(String)
     | MissingColumn(String)
     | Incompatible(String)
@@ -35,6 +35,8 @@ pub type Limits: send {
     chunk_bytes: u64,
     page_bytes: u64,
     group_bytes: u64,
+    work_bytes: u64,
+    output_bytes: u64,
 }
 
 /// 1 GiB files, 16 MiB footers, 4096 columns, 65536 groups, 2^24 rows a group,
@@ -49,6 +51,8 @@ pub fn limits() -> Limits {
         chunk_bytes: 1 << 28,
         page_bytes: 1 << 26,
         group_bytes: 1 << 29,
+        work_bytes: 1 << 29,
+        output_bytes: 1 << 29,
     )
 }
 
@@ -77,6 +81,7 @@ pub type Field: send {
 /// Row-group statistics for one column. Absent bounds are unknown.
 pub type Stats: send {
     nulls: Option[u64],
+    nans: Option[u64],
     min: Option[Cell],
     max: Option[Cell],
 }
@@ -104,33 +109,54 @@ pub type File: send {
     created_by: Option[String],
 }
 
-/// A caller's byte-range read: `fetch(offset, length)` returns exactly that
-/// many bytes or an error. The reader never asks for bytes outside the file.
-pub type Fetch = scoped fn(u64, u64) -> Result[Bytes, ()]
+/// Each pair describes (file offset, length) of the next segment of data.
+/// An empty span list and a complete file borrow the input directly.
+pub type Spans = List[(u64, u64)]
 
-/// Reads `length` bytes at `offset` from an in-memory file, for a Fetch.
-pub fn slice_of(data: Bytes, offset: u64, length: u64) -> Result[Bytes, ()] {
-    if offset > list.len(data) || length > list.len(data) - offset {
-        return Error(())
+pub type Opening = Need(Spans) | Ready(File)
+
+fn check_spans(size: u64, data: Bytes, spans: Spans) -> Result[(), Fault] {
+    if list.len(spans) == 0 && (list.len(data) == size || list.len(data) == 0) {
+        return Ok(())
     }
-    Ok(clone(list.slice(data, offset, offset + length)))
+    let mut at = 0u64
+    for i in 0u64 .. list.len(spans) {
+        let (off, len) = spans[i]
+        if len == 0 || off > size || len > size - off || len > list.len(data) - at {
+            return Error(Shape("invalid byte span"))
+        }
+        for j in 0u64 .. i {
+            let (start, width) = spans[j]
+            if off < start + width && start < off + len {
+                return Error(Shape("overlapping byte spans"))
+            }
+        }
+        at += len
+    }
+    if at != list.len(data) {
+        return Error(Shape("unmapped bytes"))
+    }
+    Ok(())
+}
+
+fn span_at(data: Bytes, spans: Spans, offset: u64, length: u64) -> Result[u64, Fault] {
+    if list.len(spans) == 0 && offset <= list.len(data) && length <= list.len(data) - offset {
+        return Ok(offset)
+    }
+    let mut at = 0u64
+    for (off, len) in spans {
+        if offset >= off && offset - off <= len && length <= len - (offset - off) {
+            return Ok(at + (offset - off))
+        }
+        at += len
+    }
+    Error(MissingRange(offset, length))
 }
 
 fn joined(a: String, b: String) -> String {
     let mut s = string.from(a)
     string.push(mut s, b)
     s
-}
-
-fn fetch_exact(fetch: Fetch, offset: u64, length: u64) -> Result[Bytes, Fault] {
-    match fetch(offset, length) {
-        Ok(take b) => if list.len(b) == length {
-            Ok(take b)
-        } else {
-            Error(Fetch(offset, length))
-        },
-        Error(_) => Error(Fetch(offset, length)),
-    }
 }
 
 type Element {
@@ -368,6 +394,7 @@ fn leaf_kind(e: Element) -> Result[Kind, String] {
 
 type RawStats {
     nulls: Option[u64],
+    nans: Option[u64],
     min: Option[Bytes],
     max: Option[Bytes],
     legacy_min: Option[Bytes],
@@ -376,7 +403,14 @@ type RawStats {
 
 fn parse_stats(b: Bytes, mut at: u64) -> Result[RawStats, Fault] {
     let mut prev = 0i64
-    let mut s = RawStats(nulls: None, min: None, max: None, legacy_min: None, legacy_max: None)
+    let mut s = RawStats(
+        nans: None,
+        nulls: None,
+        min: None,
+        max: None,
+        legacy_min: None,
+        legacy_max: None,
+    )
     loop {
         let (id, kind) = read_field(b, mut at, mut prev)?
         if kind == T_STOP {
@@ -397,6 +431,9 @@ fn parse_stats(b: Bytes, mut at: u64) -> Result[RawStats, Fault] {
             },
             6 if kind == T_BINARY => {
                 s.min = Some(read_binary(b, mut at)?)
+            },
+            9 if kind == T_I64 => {
+                s.nans = Some(read_count(b, mut at)?)
             },
             _ => skip(b, mut at, kind, false, 1)?,
         }
@@ -557,7 +594,7 @@ fn parse_file(b: Bytes, l: Limits) -> Result[RawFile, Fault] {
             2 if kind == T_LIST => {
                 let (count, element) = read_list(b, mut at)?
                 expect(element, T_STRUCT)?
-                if count > l.columns + 1 {
+                if count != 0 && count - 1 > l.columns {
                     return Error(Over("columns"))
                 }
                 for _ in 0u64 .. count {
@@ -606,6 +643,9 @@ fn parse_file(b: Bytes, l: Limits) -> Result[RawFile, Fault] {
             7 if kind == T_LIST => {
                 let (count, element) = read_list(b, mut at)?
                 expect(element, T_STRUCT)?
+                if count > l.columns {
+                    return Error(Over("columns"))
+                }
                 let mut orders: List[bool] = list.with_capacity(count)
                 for _ in 0u64 .. count {
                     let mut o = 0i64
@@ -708,42 +748,58 @@ fn legacy_ordered(kind: Kind) -> bool {
     }
 }
 
-fn stats_of(kind: Option[Kind], raw: Option[RawStats], ordered: bool) -> Stats {
+fn stats_of(kind: Option[Kind], raw: Option[RawStats], ordered: bool, legacy: bool) -> Stats {
     let Some(s) = raw else {
-        return Stats(nulls: None, min: None, max: None)
+        return Stats(nans: None, nulls: None, min: None, max: None)
     }
     let Some(k) = kind else {
-        return Stats(nulls: s.nulls, min: None, max: None)
+        return Stats(nans: s.nans, nulls: s.nulls, min: None, max: None)
     }
     let bounds = if ordered && option.is_some(s.min) && option.is_some(s.max) {
         (clone(s.min), clone(s.max))
-    } else if legacy_ordered(k) {
+    } else if legacy && legacy_ordered(k) {
         (clone(s.legacy_min), clone(s.legacy_max))
     } else {
         (None, None)
     }
     let (Some(lo_raw), Some(hi_raw)) = bounds else {
-        return Stats(nulls: s.nulls, min: None, max: None)
+        return Stats(nans: s.nans, nulls: s.nulls, min: None, max: None)
     }
     let (Some(min), Some(max)) = (stat_cell(k, lo_raw), stat_cell(k, hi_raw)) else {
-        return Stats(nulls: s.nulls, min: None, max: None)
+        return Stats(nans: s.nans, nulls: s.nulls, min: None, max: None)
     }
-    Stats(nulls: s.nulls, min: Some(take min), max: Some(take max))
+    Stats(nans: s.nans, nulls: s.nulls, min: Some(take min), max: Some(take max))
 }
 
-/// Opens a Parquet file of `size` bytes: reads its trailer and footer through
-/// `fetch`, and checks the flat schema, every row group and chunk range.
-/// Fails: NotParquet, Truncated, Corrupt, Over(limit) before fetching or
-/// allocating past a limit, Unsupported for nested or repeated columns and
-/// external chunks.
-pub fn open(size: u64, fetch: Fetch, l: Limits) -> Result[File, Fault] {
+pub fn open(data: Bytes, l: Limits) -> Result[File, Fault] {
+    match open_staged(list.len(data), data, [], l)? {
+        Ready(take f) => Ok(take f),
+        Need(_) => Error(Truncated),
+    }
+}
+
+/// Supply complete ranges or larger spans, including the header and trailer
+/// on subsequent calls. A partial footer suffix can be replaced by its full range.
+pub fn open_staged(size: u64, data: Bytes, spans: Spans, l: Limits) -> Result[Opening, Fault] {
     if size > l.file_bytes {
         return Error(Over("file_bytes"))
     }
     if size < 12 {
         return Error(NotParquet)
     }
-    let trailer = fetch_exact(fetch, size - 8, 8)?
+    check_spans(size, data, spans)?
+    let mut missing: Spans = list.new()
+    match span_at(data, spans, 0, 4) {
+        Ok(pos) => if list.slice(data, pos, pos + 4) != b"PAR1" {
+            return Error(NotParquet)
+        },
+        Error(_) => list.push(mut missing, (0u64, 4u64)),
+    }
+    let Ok(tail) = span_at(data, spans, size - 8, 8) else {
+        list.push(mut missing, (size - 8, 8u64))
+        return Ok(Need(take missing))
+    }
+    let trailer: View[Bytes] = list.slice(data, tail, tail + 8)
     if list.slice(trailer, 4, 8) != b"PAR1" {
         return Error(NotParquet)
     }
@@ -755,43 +811,104 @@ pub fn open(size: u64, fetch: Fetch, l: Limits) -> Result[File, Fault] {
     if length + 12 > size {
         return Error(Truncated)
     }
-    let footer_at = size - 8 - length
-    let head = fetch_exact(fetch, 0, 4)?
-    if head != b"PAR1" {
-        return Error(NotParquet)
+    if length == 0 {
+        return Error(corrupt("empty footer"))
     }
-    let meta = fetch_exact(fetch, footer_at, length)?
+    let footer_at = size - 8 - length
+    let Ok(pos) = span_at(data, spans, footer_at, length) else {
+        list.push(mut missing, (footer_at, length))
+        return Ok(Need(take missing))
+    }
+    if list.len(missing) != 0 {
+        return Ok(Need(take missing))
+    }
+    Ok(Ready(parse_footer(size, footer_at, list.slice(data, pos, pos + length), l)?))
+}
+
+type LeafPath {
+    nodes: List[u64],
+    repeated: bool,
+}
+
+fn schema_children(
+    elements: List[Element],
+    mut at: u64,
+    count: u64,
+    mut path: List[u64],
+    repeated: bool,
+    mut leaves: List[LeafPath],
+) -> Result[(), Fault] {
+    if list.len(path) >= 64 {
+        return Error(Over("schema depth"))
+    }
+    let mut names: Map[String, bool] = map.new()
+    for _ in 0u64 .. count {
+        if at >= list.len(elements) {
+            return Error(corrupt("schema children"))
+        }
+        let e = elements[at]
+        if e.repetition > 2 || map.contains(names, e.name) {
+            return Error(corrupt("invalid or duplicate field"))
+        }
+        let _ = map.insert(mut names, clone(e.name), true)
+        list.push(mut path, at)
+        at += 1
+        let many = repeated || e.repetition == 2
+        if let Some(t) = e.physical {
+            if t > 7 || e.children != 0 {
+                return Error(corrupt("invalid leaf"))
+            }
+            list.push(mut leaves, LeafPath(nodes: clone(path), repeated: many))
+        } else {
+            if e.children == 0 {
+                return Error(corrupt("empty schema group"))
+            }
+            schema_children(elements, mut at, e.children, mut path, many, mut leaves)?
+        }
+        let _ = list.pop(mut path)
+    }
+    Ok(())
+}
+
+fn parse_footer(size: u64, footer_at: u64, meta: Bytes, l: Limits) -> Result[File, Fault] {
     let raw = parse_file(meta, l)?
     let count = list.len(raw.elements)
     if count == 0 {
         return Error(corrupt("empty schema"))
     }
     let root = raw.elements[0]
-    if option.is_some(root.physical) || root.children != count - 1 {
-        return Error(Unsupported(string.from("nested schema")))
+    if option.is_some(root.physical) {
+        return Error(corrupt("schema root"))
     }
-    let mut fields: List[Field] = list.with_capacity(count - 1)
-    let mut names: Map[String, bool] = map.new()
-    for i in 1u64 .. count {
-        let e = raw.elements[i]
-        if e.children != 0 || !option.is_some(e.physical) {
-            return Error(Unsupported(string.from("nested schema")))
+    let mut paths: List[LeafPath] = list.new()
+    let mut path: List[u64] = list.new()
+    let mut cursor = 1u64
+    schema_children(raw.elements, mut cursor, root.children, mut path, false, mut paths)?
+    if cursor != count {
+        return Error(corrupt("extra schema elements"))
+    }
+    let mut fields: List[Field] = list.with_capacity(list.len(paths))
+    let mut name_budget = l.footer_bytes
+    for leaf in paths {
+        let n = list.len(string.as_bytes(raw.elements[leaf.nodes[0]].name))
+        if n > name_budget {
+            return Error(Over("footer_bytes"))
         }
-        if e.repetition > 1 {
-            return Error(Unsupported(string.from("repeated column")))
-        }
-        if map.contains(names, e.name) {
-            return Error(corrupt("duplicate column name"))
-        }
-        let _ = map.insert(mut names, clone(e.name), true)
-        let (kind, why) = match leaf_kind(e) {
-            Ok(k) => (Some(k), string.new()),
-            Error(take reason) => (None, take reason),
+        name_budget -= n
+        let depth = list.len(leaf.nodes)
+        let e = raw.elements[leaf.nodes[depth - 1]]
+        let (kind, why): (Option[Kind], String) = if depth > 1 || leaf.repeated {
+            (None, string.from("nested or repeated column"))
+        } else {
+            match leaf_kind(e) {
+                Ok(k) => (Some(k), string.new()),
+                Error(take reason) => (None, take reason),
+            }
         }
         list.push(
             mut fields,
             Field(
-                name: clone(e.name),
+                name: clone(raw.elements[leaf.nodes[0]].name),
                 kind,
                 nullable: e.repetition == 1,
                 physical: int.narrow(option.unwrap(e.physical)),
@@ -817,6 +934,9 @@ pub fn open(size: u64, fetch: Fetch, l: Limits) -> Result[File, Fault] {
         if g.rows > l.group_rows {
             return Error(Over("group_rows"))
         }
+        if g.rows > raw.rows - total {
+            return Error(corrupt("row count"))
+        }
         total += g.rows
         let mut chunks: List[ChunkInfo] = list.with_capacity(width)
         for i in 0u64 .. width {
@@ -825,7 +945,13 @@ pub fn open(size: u64, fetch: Fetch, l: Limits) -> Result[File, Fault] {
             if c.external {
                 return Error(Unsupported(string.from("external column chunk")))
             }
-            if list.len(c.path) != 1 || c.path[0] != f.name {
+            let nodes = paths[i].nodes
+            for j in 0u64 .. list.len(nodes) {
+                if j >= list.len(c.path) || c.path[j] != raw.elements[nodes[j]].name {
+                    return Error(corrupt("column chunk path"))
+                }
+            }
+            if list.len(c.path) != list.len(nodes) {
                 return Error(corrupt("column chunk path"))
             }
             if c.physical != int.widen(f.physical) {
@@ -835,13 +961,17 @@ pub fn open(size: u64, fetch: Fetch, l: Limits) -> Result[File, Fault] {
                 return Error(corrupt("column chunk without a data page"))
             }
             let offset = match c.dict_at {
-                Some(d) if d > 0 && d < data_at => d,
+                Some(d) if d >= 4 && d < data_at => d,
+                Some(_) => return Error(corrupt("dictionary offset")),
                 _ => data_at,
             }
-            if offset < 4 || offset > footer_at || c.stored > footer_at - offset {
+            if offset < 4
+                || offset > footer_at
+                || c.stored > footer_at - offset
+                || (c.values > 0 && data_at - offset >= c.stored) {
                 return Error(corrupt("column chunk range"))
             }
-            if c.values != g.rows {
+            if c.values < g.rows || (!paths[i].repeated && c.values != g.rows) {
                 return Error(corrupt("column chunk value count"))
             }
             list.push(
@@ -851,7 +981,7 @@ pub fn open(size: u64, fetch: Fetch, l: Limits) -> Result[File, Fault] {
                     values: c.values,
                     offset,
                     length: c.stored,
-                    stats: stats_of(f.kind, c.stats, ordered[i]),
+                    stats: stats_of(f.kind, c.stats, ordered[i], !option.is_some(raw.ordered)),
                 ),
             )
         }

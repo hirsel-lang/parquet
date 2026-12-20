@@ -1,6 +1,6 @@
 # Hirsel parquet
 
-`hirsel.ai/parquet@1.1.0` reads and writes Apache Parquet files in pure Hirsel.
+`hirsel.ai/parquet@2.0.0` reads and writes Apache Parquet files in pure Hirsel.
 One `codec` declaration both writes a table and reads it back. Files from
 other writers are read through the same typed reader or as untyped cells. The
 package depends on toolchain `std@1` and `hirsel.ai/bitpack@1`. The
@@ -25,15 +25,12 @@ fn write(orders: List[Order]) -> Result[Bytes, parquet.Fault] {
 }
 
 fn read(data: Bytes) -> Result[List[Order], parquet.Fault] {
-    let fetch = scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
-        parquet.slice_of(data, offset, length)
-    }
-    let f = parquet.open(list.len(data), fetch, parquet.limits())?
+    let f = parquet.open(data, parquet.limits())?
     let r: parquet.Reader[Order] = parquet.reader(f, Exact)?
     let p = parquet.plan(f, parquet.typed_query(r, None, None))?
     let mut out: List[Order] = list.new()
     for n in 0u64 .. list.len(p.groups) {
-        let rows = parquet.read_rows(r, f, p, n, fetch, parquet.limits())?
+        let rows = parquet.read_rows(r, f, p, n, data, [], parquet.limits())?
         for take o in take rows {
             list.push(mut out, take o)
         }
@@ -82,18 +79,50 @@ A value's codec description maps to flat columns as follows:
 Integer widths are kept: a `u16` field is a `Uint(16)` column, stored as INT32
 with the UINT_16 logical type.
 
+### Bounded files
+
+For a byte-limited stream call `bounded(take w, bounds)` after adding notes
+to a new writer. The `WriteLimits` fields are `row_bytes`, `group_bytes`,
+`footer_bytes`, `row_groups` and `file_bytes`. The last three must fit the
+default reader limits. The row charge counts physical values plus one
+validity byte per column and twelve bytes per variable value for its length
+and offset. The group reserves four times that charge plus 64 bytes per cell
+for encoding and dictionary work, capped at the default page limit. The row
+count supplied to `writer` still cuts a group.
+
+Call `admit(mut part, cells)` once per row. On `Ok(true)` stream
+`drain(mut part)` before continuing. On `Ok(false)` write
+`finish_part(take part)`, open a new file and retry the unchanged row.
+An indivisible excess returns `Over`. Finish the last part even if empty.
+The writer reserves room for the open group's pages and worst-case statistics,
+then retains each closed group's exact encoded metadata. Conservative
+reservations can close a part before it reaches the file limit.
+
 ## Reading
 
-`open(size, fetch, limits)` reads only the footer through `fetch(offset,
-length)`. `plan(f, query)` checks a `Query` against it. A query names
-`columns` (all when None), `groups` (all when None) and a `filter`.
-`read_group(f, plan, n, fetch, limits)` fetches the chunks of only the planned
-columns of one kept group and returns a `Batch` of `Cell`s.
+Use `open(data, limits)` for a complete file. For remote data call
+`open_staged(size, [], [], limits)`. On `Need(ranges)` acquire the requested
+ranges and call again with the available bytes and their spans until
+`Ready(file)`. Keep all reads pinned to the same file revision. The initial
+ranges cover both magic numbers and the trailer length. A supplied suffix can
+include the footer. Replace a partial suffix with the entire requested range.
+
+`plan(f, query)` checks the projection, groups and predicate.
+`group_ranges(f, plan, n, limits)` returns checked (offset, length) pairs
+for the nth surviving group. Pass `read_group(f, plan, n, data, spans, limits)`
+the concatenated bytes in span order. Each requested range must fit inside
+one supplied span. Larger coalesced spans are valid. Include gap bytes in
+your I/O budget. Overlapping spans fail with `Shape` and absent ranges
+with `MissingRange`. A complete local file uses empty spans and the decoder
+borrows its bytes. The typed, columnar and parallel readers take the same
+inputs.
 
 The reader handles PLAIN, dictionary, RLE and bit-packed data in V1 and V2
 pages, compressed with nothing, Snappy, gzip or Zstandard. It refuses INT96,
 fixed-length byte arrays, decimals, dates, non-UTC or non-microsecond
-timestamps, and nested repetition with `Unsupported`.
+timestamps, and nested repetition with `Unsupported` on selection. Flat
+siblings remain readable across an unselected nested subtree. Schema paths
+are limited to 64 components.
 
 The filter is a `Pred`: comparisons, `IsNull`, `NotNull`, `And` and `Or`.
 Comparisons with null are false. A group is skipped only when its statistics
@@ -139,9 +168,18 @@ Field defaults come from the declaration, for example `level: u8 = 7`.
 | Stored column chunk | 256 MiB |
 | Decompressed page | 64 MiB |
 | Decompressed bytes per `read_group` | 512 MiB |
+| Decode work per group | 512 MiB |
+| Materialized output per group | 512 MiB |
 
-Every limit is checked against the declared size before anything is fetched
-or allocated. An input that breaks one fails with `Over("<limit>")`.
+`work_bytes` charges stored ranges, row buffers and page scratch.
+`output_bytes` charges 32 bytes per surviving row plus 64 per projected cell
+and three times its length-prefixed variable payload for copies and assembly.
+These are per-group admission charges. The caller budgets input and accumulated
+results separately. Dictionary IDs survive filtering, so only matching rows
+pay for expansion. FLOAT and DOUBLE statistics count NaNs separately, including
+an explicit zero. Missing counts cannot prove a comparison true for every row.
+
+An input that breaks one fails with `Over("<limit>")`.
 Truncated or malformed input fails with `Truncated`, `NotParquet` or
 `Corrupt`.
 
@@ -163,11 +201,9 @@ zero-authority:
     `release_parallel`, `finish_parallel`) overlap streaming row ingestion with
     parallel row-group encoding and compression.
 - **Reading**:
-  - `fold_rows_parallel[T, C, A](tasks, workers, r, f, p, fetch, l, take ctx, init, step)`
+  - `fold_rows_parallel[T, C, A](tasks, workers, r, f, p, data, spans, l, take ctx, init, step)`
     decompresses, decodes, filters, reassembles and folds surviving planned row
-    groups in parallel without materializing a `List[T]` in memory. `fetch`
-    accepts `FetchWaits` (so both in-memory `Fetch` closures and disk-backed
-    `std.file.read_at` readers stream directly without buffering the whole file).
+    groups in parallel without materializing a `List[T]` in memory.
   - `read_rows_parallel` / `read_all_rows_parallel` decode planned row groups in
     parallel and deliver typed rows in deterministic plan order.
   - `read_groups_parallel` decodes planned row groups into untyped `Batch`es in
@@ -197,9 +233,7 @@ export, uses the layout directly:
 
 ```sh
 hirsel fmt --check .
-hirsel check . --locked
-hirsel test . --locked
-hirsel test . --locked --backend llvm
+hirsel test . --locked --all --grant Tasks
 tools/check-packed
 python -m pip install --require-hashes -r tools/interop/requirements.txt
 mkdir interop-out

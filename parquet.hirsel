@@ -1,8 +1,8 @@
 //! Pure-Hirsel Apache Parquet writer and reader for flat tables.
 //!
 //! The writer emits V1 data pages with PLAIN or dictionary encoding and an
-//! uncompressed or Zstandard body. The reader opens files through a caller's
-//! byte-range fetch, so it reads only the footer and the column chunks a query
+//! uncompressed or Zstandard body. The reader borrows complete or staged
+//! bytes and plans only the footer and column chunks a query
 //! selects. Typed tables derive their columns from a `codec` declaration; see
 //! `layout.hirsel` and `typed.hirsel`.
 
@@ -43,6 +43,7 @@ type Chunk {
     plain_size: u64,
     stored_size: u64,
     nulls: u64,
+    nans: u64,
     min: Option[Bytes],
     max: Option[Bytes],
 }
@@ -974,4 +975,196 @@ pub fn finish(take w0: Writer) -> Bytes {
     list.put_word_le(mut w.out, size32)
     list.append(mut w.out, b"PAR1")
     replace(mut w.out, list.new())
+}
+
+/// Hard part limits. The row charge covers physical values, validity and offsets.
+/// Group admission also reserves space for encoding and dictionary scratch.
+pub type WriteLimits {
+    row_bytes: u64,
+    group_bytes: u64,
+    footer_bytes: u64,
+    row_groups: u64,
+    file_bytes: u64,
+}
+
+pub opaque type Part {
+    w: Writer,
+    bounds: WriteLimits,
+    metadata: Bytes,
+    groups: u64,
+    group_charge: u64,
+    fixed_footer: u64,
+    group_reserve: u64,
+}
+
+fn count_width(rows: u64, groups: u64) -> u64 {
+    let extra = if groups < 15 {
+        0u64
+    } else {
+        result.unwrap(bitpack.uleb128_len(groups, VARINT))
+    }
+    extra + result.unwrap(bitpack.uleb128_len(rows * 2, VARINT))
+}
+
+/// Takes a newly configured writer. Add all notes before bounding it.
+pub fn bounded(take w: Writer, bounds: WriteLimits) -> Result[Part, Fault] {
+    if w.cursor != 0 || w.total_rows != 0 || w.flushed != 0 {
+        return Error(Shape("writer already started"))
+    }
+    let l = limits()
+    if list.len(w.columns) > l.columns {
+        return Error(Over("columns"))
+    }
+    if w.group_rows > l.group_rows {
+        return Error(Over("group_rows"))
+    }
+    if bounds.row_groups > l.row_groups {
+        return Error(Over("row_groups"))
+    }
+    if bounds.file_bytes > l.file_bytes {
+        return Error(Over("file_bytes"))
+    }
+    if bounds.footer_bytes > l.footer_bytes {
+        return Error(Over("footer_bytes"))
+    }
+    let mut group_reserve = 48u64
+    let mut text = 0u64
+    for col in w.columns {
+        let n = list.len(string.as_bytes(col.name))
+        text += n
+        group_reserve += n + 256
+    }
+    for note in w.notes {
+        text += list.len(string.as_bytes(note.key)) + list.len(string.as_bytes(note.value))
+    }
+    if text > bounds.footer_bytes {
+        return Error(Over("footer_bytes"))
+    }
+    let mut base: Bytes = list.new()
+    footer(mut base, w.columns, w.groups, w.compression, 0, w.notes)
+    if list.len(base) > bounds.footer_bytes {
+        return Error(Over("footer_bytes"))
+    }
+    if list.len(base) + 12 > bounds.file_bytes {
+        return Error(Over("file_bytes"))
+    }
+    Ok(Part(
+        w: take w,
+        bounds,
+        metadata: list.new(),
+        groups: 0,
+        group_charge: 0,
+        fixed_footer: list.len(base) - count_width(0, 0),
+        group_reserve,
+    ))
+}
+
+fn cell_charge(col: Column, c: Cell) -> Result[u64, Fault] {
+    let charge = match (col.kind, c) {
+        (_, Missing) if col.nullable => 0u64,
+        (Bool, Flag(_)) => 1u64,
+        (Int(bits), Signed(x)) if signed_fits(x, bits) => if bits <= 32 {
+            4u64
+        } else {
+            8u64
+        },
+        (Uint(bits), Unsigned(x)) if unsigned_fits(x, bits) => if bits <= 32 {
+            4u64
+        } else {
+            8u64
+        },
+        (Micros, Signed(_)) | (Double, Real(_)) => 8u64,
+        (Float, Real(_)) => 4u64,
+        (Text, Chars(x)) => 12 + list.len(string.as_bytes(x)),
+        (Blob, Octets(x)) => 12 + list.len(x),
+        _ => return Error(Shape(clone(col.name))),
+    }
+    Ok(charge + 1)
+}
+
+fn close_group(mut p: Part) {
+    if p.group_charge == 0 {
+        return
+    }
+    finish_group(mut p.w)
+    let group = option.unwrap(list.pop(mut p.w.groups))
+    let codec_id = match p.w.compression {
+        PlainPages => 0u64,
+        ZstdPages(_) => 6u64
+    }
+    row_group_codec(mut p.metadata, p.w.columns, group, codec_id)
+    p.groups += 1
+    p.group_charge = 0
+}
+
+fn part_limit(p: Part, charge: u64) -> Option[String] {
+    if charge > p.bounds.group_bytes || charge > limits().page_bytes {
+        return Some("group_bytes")
+    }
+    if p.groups >= p.bounds.row_groups {
+        return Some("row_groups")
+    }
+    let footer_size = p.fixed_footer
+        + count_width(p.w.total_rows + 1, p.groups + 1)
+        + list.len(p.metadata)
+        + p.group_reserve
+    if footer_size > p.bounds.footer_bytes {
+        return Some("footer_bytes")
+    }
+    let page_reserve = 256 * list.len(p.w.columns) + charge
+    if p.w.flushed + list.len(p.w.out) + page_reserve + footer_size + 8 > p.bounds.file_bytes {
+        return Some("file_bytes")
+    }
+    None
+}
+
+/// True consumes one row. On false finish this part and retry the same row
+/// on a fresh part. An indivisible row that cannot fit fails with Over.
+pub fn admit(mut p: Part, cells: List[Cell]) -> Result[bool, Fault] {
+    if list.len(cells) != list.len(p.w.columns) {
+        return Error(Shape("row width"))
+    }
+    let mut row = 0u64
+    for i in 0u64 .. list.len(cells) {
+        row += cell_charge(p.w.columns[i], cells[i])?
+        if row > p.bounds.row_bytes {
+            return Error(Over("row_bytes"))
+        }
+    }
+    let charge = 4 * row + 64 * list.len(cells)
+    if charge > p.bounds.group_bytes || charge > limits().page_bytes {
+        return Error(Over("group_bytes"))
+    }
+    if option.is_some(part_limit(p, p.group_charge + charge)) {
+        close_group(mut p)
+    }
+    if let Some(reason) = part_limit(p, p.group_charge + charge) {
+        if p.w.total_rows == 0 {
+            return Error(Over(clone(reason)))
+        }
+        return Ok(false)
+    }
+    p.group_charge += charge
+    push_cells(mut p.w, cells)
+    if p.w.pending_rows == 0 {
+        close_group(mut p)
+    }
+    Ok(true)
+}
+
+pub fn drain(mut p: Part) -> Bytes {
+    release(mut p.w)
+}
+
+pub fn finish_part(take part: Part) -> Bytes {
+    let mut p = take part
+    close_group(mut p)
+    let start = list.len(p.w.out)
+    footer_prefix(mut p.w.out, p.w.columns, p.w.total_rows, p.groups)
+    list.append(mut p.w.out, p.metadata)
+    footer_suffix(mut p.w.out, p.w.columns, p.w.notes)
+    let size: u32 = int.narrow(list.len(p.w.out) - start)
+    list.put_word_le(mut p.w.out, size)
+    list.append(mut p.w.out, b"PAR1")
+    replace(mut p.w.out, list.new())
 }
