@@ -47,3 +47,35 @@ jobs:
           name: parquet-interoperability-fixtures
           path: interop-out/
           if-no-files-found: ignore
+
+  consumer:
+    name: packed consumer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hirsel-lang/testing
+          ref: e5cdc5b55c300f0ea3665cba276db0fedf40c428
+          path: ci-testing
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@a64703b894fa2256282d081223bb9d1bc986735d
+      - name: Build the consumer check
+        working-directory: ci-testing/tools/consumer
+        run: hirsel build . --frozen --grant LaunchDir=consumer -o check-tool
+      - name: Pack and stage the archive
+        run: |
+          hirsel pack . --frozen -o examples/consumer/parquet.hpkg > examples/consumer/PARQUET.pack
+          ./ci-testing/tools/consumer/check-tool --hirsel-dir=consumer "$GITHUB_WORKSPACE/examples/consumer" -- stage PARQUET
+      - name: Lock, build, run and audit the consumer
+        working-directory: examples/consumer
+        run: |
+          hirsel lock .
+          hirsel build . --frozen -o check-consumer
+          ./check-consumer
+          hirsel audit . --frozen --json > audit.json
+      - name: Check the audit
+        run: ./ci-testing/tools/consumer/check-tool --hirsel-dir=consumer "$GITHUB_WORKSPACE/examples/consumer" -- audit parquet
