@@ -97,6 +97,7 @@ jobs:
       - name: Lock, build, run and audit the consumer
         working-directory: examples/consumer
         run: |
+          set -x
           hirsel lock . --package-store "${{ steps.store.outputs.path }}"
           hirsel build . --package-store "${{ steps.store.outputs.path }}" --frozen -o check-consumer
           ./check-consumer
