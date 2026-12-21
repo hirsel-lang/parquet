@@ -233,7 +233,7 @@ export, uses the layout directly:
 
 ```sh
 hirsel fmt --check .
-hirsel test . --frozen --all --grant Tasks
+hirsel test . --frozen --all --grant Tasks --grant Fs
 python -m pip install --require-hashes -r tools/interop/requirements.txt
 mkdir interop-out
 python -I tools/interop/verify.py generate interop-out
@@ -253,6 +253,14 @@ The laws cover:
 - hand-built Snappy vectors
 - refusal of every truncated prefix, corrupt framing and every limit before
   its bytes are fetched
+- `parquet_testing_bad_data`: every file in the vendored
+  `apache/parquet-testing` `bad_data/` corpus (`suite/parquet-testing`, at
+  `dd09f35`) is refused, read with the broken column shielded, or read to
+  the values PyArrow reads; a file without a row fails the law
+- `hybrid_streams_read_by_the_format_grammar`: a reference decoder written
+  from the Parquet Encodings grammar agrees with `hybrid_decode` on generated
+  mixed RLE and bit-packed streams from a foreign writer and from this
+  encoder, whose bytes also match `hybrid_size`
 
 The interop job checks both directions:
 

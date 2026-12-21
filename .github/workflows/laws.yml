@@ -17,8 +17,11 @@ jobs:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
     with:
       allow: '{".":"Tasks"}'
-      tests: . --grant Tasks
-      floors: '{". --grant Tasks": 36}'
+      tests: . --grant Tasks --grant Fs
+      floors: '{". --grant Tasks --grant Fs": 38}'
+      required: |
+        hirsel.ai/parquet@2/parquet/parquet_testing_bad_data
+        hirsel.ai/parquet@2/parquet/hybrid_streams_read_by_the_format_grammar
 
   interop:
     runs-on: ubuntu-24.04

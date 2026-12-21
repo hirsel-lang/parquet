@@ -1,0 +1,260 @@
+// The RLE / bit-packed hybrid on generated mixed streams. The oracle is `spec_decode`, written
+// here from the grammar in parquet-format Encodings.md ("Run Length Encoding / Bit-Packing
+// Hybrid"): a ULEB128 header; low bit 0 is a run of `header >> 1` copies of one value in
+// ceil(width / 8) little-endian bytes; low bit 1 is `header >> 1` groups of eight values,
+// each `width` bits, packed from the least significant bit. A final group may hold padding.
+
+type SpecRun = Repeat(u32, u64) | Packed(List[u32])
+
+fn spec_decode(b: Bytes, width: u64, count: u64) -> Option[List[u32]] {
+    let mut out: List[u32] = list.new()
+    let mut at: u64 = 0
+    while list.len(out) < count {
+        let mut header: u64 = 0
+        let mut shift: u64 = 0
+        loop {
+            if at >= list.len(b) || shift > 63 {
+                return None
+            }
+            let x = b[at]
+            at += 1
+            header |= (int.widen(x & 0x7F) : u64) << shift
+            if x < 128 {
+                break
+            }
+            shift += 7
+        }
+        if header % 2 == 0 {
+            let n = header / 2
+            let nbytes = (width + 7) / 8
+            if at + nbytes > list.len(b) {
+                return None
+            }
+            let mut v: u64 = 0
+            let mut i: u64 = 0
+            while i < nbytes {
+                v |= (int.widen(b[at + i]) : u64) << (8 * i)
+                i += 1
+            }
+            at += nbytes
+            let mut k: u64 = 0
+            while k < n && list.len(out) < count {
+                list.push(mut out, int.narrow(v))
+                k += 1
+            }
+        } else {
+            let values = (header / 2) * 8
+            if at + (header / 2) * width > list.len(b) {
+                return None
+            }
+            let mut k: u64 = 0
+            while k < values {
+                let mut v: u64 = 0
+                let mut j: u64 = 0
+                while j < width {
+                    let bit = k * width + j
+                    let byte: u64 = int.widen(b[at + bit / 8])
+                    v |= ((byte >> (bit % 8)) & 1) << j
+                    j += 1
+                }
+                if list.len(out) < count {
+                    list.push(mut out, int.narrow(v))
+                }
+                k += 1
+            }
+            at += (header / 2) * width
+        }
+    }
+    Some(out)
+}
+
+// A spec-valid stream another writer could produce: the runs in order, an RLE run of any
+// length, short ones included, and packed runs of whole groups. Only the last run may be
+// padded; the padding of an earlier packed run is data and joins the values.
+fn spec_encode(runs: List[SpecRun], width: u64) -> (Bytes, List[u32]) {
+    let mut b: Bytes = list.new()
+    let mut values: List[u32] = list.new()
+    let last = list.len(runs)
+    let mut at: u64 = 0
+    for r in runs {
+        at += 1
+        match r {
+            Repeat(v, n) => {
+                spec_varint(mut b, n * 2)
+                let mut i: u64 = 0
+                while i < (width + 7) / 8 {
+                    list.push(mut b, int.truncate((int.widen(v) : u64) >> (8 * i)))
+                    i += 1
+                }
+                let mut k: u64 = 0
+                while k < n {
+                    list.push(mut values, v)
+                    k += 1
+                }
+            },
+            Packed(xs) => {
+                let groups = (list.len(xs) + 7) / 8
+                spec_varint(mut b, groups * 2 + 1)
+                let base = list.len(b)
+                let mut z: u64 = 0
+                while z < groups * width {
+                    list.push(mut b, 0)
+                    z += 1
+                }
+                let mut k: u64 = 0
+                while k < groups * 8 {
+                    // Padding repeats the first value; readers drop it only after the last run.
+                    let v: u64 = int.widen(
+                        if k < list.len(xs) {
+                            xs[k]
+                        } else {
+                            xs[0]
+                        },
+                    )
+                    let mut j: u64 = 0
+                    while j < width {
+                        if (v >> j) & 1 == 1 {
+                            let bit = k * width + j
+                            let i = base + bit / 8
+                            let _ = list.set(mut b, i, b[i] | int.truncate(1u64 << (bit % 8)))
+                        }
+                        j += 1
+                    }
+                    if k < list.len(xs) || at < last {
+                        list.push(mut values, int.narrow(v))
+                    }
+                    k += 1
+                }
+            },
+        }
+    }
+    (b, values)
+}
+
+fn spec_varint(mut b: Bytes, x: u64) {
+    let mut v = x
+    while v >= 128 {
+        list.push(mut b, int.truncate(v % 128 + 128))
+        v /= 128
+    }
+    list.push(mut b, int.truncate(v))
+}
+
+type Mixed {
+    width: u32,
+    runs: List[SpecRun]
+}
+
+fn mixed_gen() -> std.prop.Gen[Mixed] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> Mixed {
+            let width: u32 = int.narrow(std.prop.below(mut s, 33))
+            let mask: u64 = if width == 32 {
+                0xFFFF_FFFF
+            } else {
+                (1u64 << int.widen(width)) - 1
+            }
+            let mut runs: List[SpecRun] = list.new()
+            let n = std.prop.below(mut s, 7) + 1
+            let mut r: u64 = 0
+            while r < n {
+                let pick = std.prop.below(mut s, 4)
+                let v: u32 = int.narrow(
+                    match std.prop.below(mut s, 3) {
+                        0 => 0u64,
+                        1 => mask,
+                        _ => std.prop.word(mut s) & mask,
+                    },
+                )
+                if pick == 0 {
+                    list.push(mut runs, Repeat(v, std.prop.below(mut s, 7) + 1))
+                } else if pick == 1 {
+                    list.push(mut runs, Repeat(v, std.prop.below(mut s, 300) + 8))
+                } else {
+                    let len = std.prop.below(mut s, 40) + 1
+                    let mut xs: List[u32] = list.new()
+                    let mut k: u64 = 0
+                    while k < len {
+                        let x: u32 = if pick == 2 {
+                            int.narrow(std.prop.word(mut s) & mask)
+                        } else {
+                            // Short repeats inside a packed run, which an encoder may split.
+                            if k % 3 == 0 {
+                                v
+                            } else {
+                                int.narrow(std.prop.below(mut s, 3) & mask)
+                            }
+                        }
+                        list.push(mut xs, x)
+                        k += 1
+                    }
+                    list.push(mut runs, Packed(xs))
+                }
+                r += 1
+            }
+            Mixed(width, runs)
+        },
+        fn(m: Mixed, mut out: String) {
+            string.push(mut out, "width \(m.width), \(list.len(m.runs)) runs")
+        },
+    )
+}
+
+fn agree(b: Bytes, width: u32, want: List[u32], what: String) -> Result[(), String] {
+    let w: u64 = int.widen(width)
+    let n = list.len(want)
+    match spec_decode(b, w, n) {
+        Some(got) => {
+            if got != want {
+                return Error("the spec decoder disagrees on \(what)")
+            }
+        },
+        None => return Error("the spec decoder refused \(what)"),
+    }
+    match hybrid_decode(b, 0, list.len(b), w, n) {
+        Ok(got) => {
+            if got != want {
+                return Error("hybrid_decode misread \(what)")
+            }
+        },
+        Error(_) => return Error("hybrid_decode refused \(what)"),
+    }
+    Ok(())
+}
+
+/// Catches a decoder that misreads a short RLE run, a padded final group or a run boundary
+/// another writer chooses, and an encoder whose stream the grammar reads differently, whose
+/// size differs from `hybrid_size`, or whose width-1 u8 path (definition levels) disagrees with the grammar.
+@test
+pub fn hybrid_streams_read_by_the_format_grammar() -> Result[(), String] {
+    let mut cfg = std.prop.config()
+    cfg.cases = 400
+    let law = std.prop.check(
+        cfg,
+        mixed_gen(),
+        fn(m: Mixed) -> Result[(), String] {
+            let (foreign, values) = spec_encode(m.runs, int.widen(m.width))
+            agree(foreign, m.width, values, "a foreign stream")?
+            let mut ours: Bytes = list.new()
+            hybrid(mut ours, values, m.width)
+            agree(ours, m.width, values, "this encoder's stream")?
+            if list.len(ours) != hybrid_size(values, m.width) {
+                return Error("hybrid_size differs from the bytes hybrid writes")
+            }
+            if m.width == 1 {
+                let mut narrow: Bytes = list.new()
+                for v in values {
+                    list.push(mut narrow, int.truncate(v))
+                }
+                let mut ours8: Bytes = list.new()
+                hybrid_u8(mut ours8, narrow, 0, list.len(narrow))
+                agree(ours8, m.width, values, "the u8 encoder's stream")?
+            }
+            Ok(())
+        },
+    )
+    match law {
+        Ok(()) => Ok(()),
+        Error(()) => Error("a hybrid law failed; std.prop printed the shrunk case"),
+    }
+}

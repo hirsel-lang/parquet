@@ -1,0 +1,246 @@
+// apache/parquet-testing `bad_data/` at dd09f35, vendored under suite/parquet-testing
+// (Apache-2.0, NOTICES.md). One row per vendored file; `covered` fails on a file without one.
+//
+// Each row says what the reader must do with the file through the untyped reader:
+// - `Refused`: `open` or `read_group` returns a fault. The corruption is in the footer or in
+//   a column the reader decodes.
+// - `Shielded(column)`: the corruption is only in `column`, whose type the reader does not
+//   map (FIXED_LEN_BYTE_ARRAY or a nested column; README "Reading"). Selecting it is
+//   `Unsupported` before any of its bytes are decoded, and every other column reads.
+// - `Zeros(rows)`: ARROW-GH-43605, a dictionary-index page with RLE bit width 0 and no
+//   dictionary page. PyArrow 21 reads it as `rows` zeros, and so must this reader.
+// - `Variant(metadata, len, crc)`: the malformed structure is inside a variant's binary
+//   `value`. This package does not decode variants, so the two BYTE_ARRAY columns must read
+//   back as the exact bytes PyArrow 21 reads: `metadata` in hex, `value` by length and CRC-32
+//   (Python zlib).
+type BadExpect = Refused | Shielded(String) | Zeros(u64) | Variant(String, u64, u32)
+
+type BadRow {
+    path: String,
+    expect: BadExpect
+}
+
+fn bad_row(path: String, expect: BadExpect) -> BadRow {
+    BadRow(path: string.from(path), expect: clone(expect))
+}
+
+fn vrow(name: String, metadata: String, len: u64, crc: u32) -> BadRow {
+    let mut path = string.from("variants/")
+    string.push(mut path, name)
+    string.push(mut path, ".parquet")
+    BadRow(path, expect: Variant(string.from(metadata), len, crc))
+}
+
+fn bad_data_rows() -> List[BadRow] {
+    let rows: List[BadRow] = [
+        // "all columns have not the same size": chunk paths disagree with the schema.
+        bad_row("ARROW-GH-41317.parquet", Refused),
+        // "decoded rep / def levels is less than num_values in page_header".
+        bad_row("ARROW-GH-41321.parquet", Refused),
+        bad_row("ARROW-GH-43605.parquet", Zeros(21186)),
+        // "repetition levels start with a 1 instead of 0" in the repeated column `x`.
+        bad_row("ARROW-GH-45185.parquet", Shielded("x")),
+        // "a required column contains null values": FIXED_LEN_BYTE_ARRAY `flba_field`.
+        bad_row("ARROW-GH-47662.parquet", Shielded("flba_field")),
+        // BYTE_ARRAY dictionary values under the FIXED_LEN_BYTE_ARRAY column `flat`.
+        bad_row("ARROW-RS-GH-11261-FLBA-DICT.parquet", Shielded("flat")),
+        // "the number of values stored in dictionary page header is negative".
+        bad_row("ARROW-RS-GH-6229-DICTHEADER.parquet", Refused),
+        // "a page has insufficient repetition levels" in the repeated column `outer`.
+        bad_row("ARROW-RS-GH-6229-LEVELS.parquet", Shielded("outer")),
+        // "a schema Thrift value has been corrupted".
+        bad_row("PARQUET-1481.parquet", Refused),
+        vrow("duplicate_field_offsets", "01020001026162", 8, 0x938e15d5),
+        vrow("field_id_out_of_range", "0101000161", 6, 0xefafe86b),
+        vrow("int_overflow_in_bounds_check", "010000", 5, 0xd261b98c),
+        vrow("malformed_child_inside_well_formed_parent", "010000", 10, 0xb3969068),
+        vrow("negative_dictionary_size", "c1ffffffff", 5, 0x2025dbe9),
+        vrow("out_of_range_child_offset", "010000", 5, 0x9ebdef04),
+        vrow("out_of_range_dictionary_size", "01ff00", 5, 0x2025dbe9),
+        vrow("out_of_range_element_count", "010000", 6, 0x7e42c3c7),
+        vrow("over_deep_nested_children", "010000", 3061, 0xac7ccfd0),
+        vrow("oversized_primitive_size", "010000", 5, 0xadd20c97),
+        vrow("short_string_length_exceeds_buffer", "010000", 1, 0xb1048354),
+        vrow("truncated_primitive_size", "010000", 1, 0xa4deae1d),
+        vrow("unknown_primitive_type", "010000", 11, 0x9aaefc1d),
+        vrow("variant_version_2_header", "020000", 5, 0x2025dbe9),
+    ]
+    rows
+}
+
+const BAD_ROOT: String = "suite/parquet-testing/bad_data/"
+
+// Every column the reader maps, in schema order, read through every row group.
+fn read_mapped_cells(data: Bytes, skip: Option[String]) -> Result[List[List[Cell]], Fault] {
+    let f = open(data, limits())?
+    let mut cols: List[String] = list.new()
+    for x in f.fields {
+        match x.kind {
+            Some(_) => list.push(mut cols, string.from(x.name)),
+            None => {},
+        }
+    }
+    match skip {
+        Some(c) => {
+            let mut one: List[String] = list.new()
+            list.push(mut one, string.from(c))
+            match plan(f, Query(columns: Some(one), groups: None, filter: None)) {
+                Error(Unsupported(_)) => {},
+                _ => return Error(Corrupt(string.from("the shielded column was not Unsupported"))),
+            }
+        },
+        None => {},
+    }
+    let p = plan(f, Query(columns: Some(cols), groups: None, filter: None))?
+    let mut out: List[List[Cell]] = list.new()
+    let mut n: u64 = 0
+    while n < list.len(p.groups) {
+        let none: Spans = list.new()
+        let b = read_group(f, p, n, data, none, limits())?
+        let mut c: u64 = 0
+        while c < list.len(b.columns) {
+            if list.len(out) <= c {
+                list.push(mut out, list.new())
+            }
+            for cell in b.columns[c] {
+                list.push(mut out[c], clone(cell))
+            }
+            c += 1
+        }
+        n += 1
+    }
+    Ok(out)
+}
+
+fn hex_of(b: Bytes) -> String {
+    let digits = "0123456789abcdef"
+    let mut s = string.new()
+    for x in b {
+        let hi: u64 = int.widen(x / 16)
+        let lo: u64 = int.widen(x % 16)
+        string.push(mut s, string.slice(digits, hi, hi + 1))
+        string.push(mut s, string.slice(digits, lo, lo + 1))
+    }
+    s
+}
+
+fn check_bad_row(d: Dir, r: BadRow) -> Result[(), String] waits {
+    let mut path = string.from(BAD_ROOT)
+    string.push(mut path, r.path)
+    let mut data: Bytes = list.new()
+    if result.is_err(std.file.read(d, mut data, path)) {
+        return Error(path)
+    }
+    let mut what = string.from(r.path)
+    string.push(mut what, ": ")
+    match r.expect {
+        Refused => match read_mapped_cells(data, None) {
+            Error(_) => Ok(()),
+            Ok(_) => {
+                string.push(mut what, "read where the file is corrupt")
+                Error(what)
+            },
+        },
+        Shielded(c) => match read_mapped_cells(data, Some(string.from(c))) {
+            Ok(_) => Ok(()),
+            Error(_) => {
+                string.push(
+                    mut what,
+                    "the unmapped column was not Unsupported or the rest did not read",
+                )
+                Error(what)
+            },
+        },
+        Zeros(rows) => match read_mapped_cells(data, None) {
+            Ok(cols) => {
+                if list.len(cols) != 1 || list.len(cols[0]) != rows {
+                    string.push(mut what, "not one column of the expected rows")
+                    return Error(what)
+                }
+                for cell in cols[0] {
+                    match cell {
+                        Unsigned(0) => {},
+                        Signed(0) => {},
+                        _ => {
+                            string.push(mut what, "a value is not 0")
+                            return Error(what)
+                        },
+                    }
+                }
+                Ok(())
+            },
+            Error(_) => {
+                string.push(mut what, "refused a file PyArrow reads")
+                Error(what)
+            },
+        },
+        Variant(metadata, len, crc) => match read_mapped_cells(data, None) {
+            Ok(cols) => {
+                if list.len(cols) != 2 || list.len(cols[0]) != 1 || list.len(cols[1]) != 1 {
+                    string.push(mut what, "not one row of metadata and value")
+                    return Error(what)
+                }
+                let ok = match (cols[0][0], cols[1][0]) {
+                    (Octets(m), Octets(v)) => {
+                        hex_of(m) == metadata && list.len(v) == len && std.crc32.hash(v) == crc
+                    },
+                    _ => false,
+                }
+                if ok {
+                    Ok(())
+                } else {
+                    string.push(mut what, "the variant bytes differ from PyArrow's")
+                    Error(what)
+                }
+            },
+            Error(_) => {
+                string.push(mut what, "refused binary columns PyArrow reads")
+                Error(what)
+            },
+        },
+    }
+}
+
+// Every vendored .parquet file has exactly one row.
+fn bad_covered(d: Dir, rows: List[BadRow]) -> Result[(), String] waits {
+    let mut seen: u64 = 0
+    let mut w = std.dir.walk(d, Some("suite/parquet-testing/bad_data"))
+    loop {
+        match std.dir.next(mut w) {
+            Ok(Some(x)) => {
+                if string.ends_with(x.name, ".parquet") {
+                    let mut found = false
+                    for r in rows {
+                        let mut p = string.from(BAD_ROOT)
+                        string.push(mut p, r.path)
+                        if p == x.name {
+                            found = true
+                        }
+                    }
+                    if !found {
+                        let mut e = string.from("no row for ")
+                        string.push(mut e, x.name)
+                        return Error(e)
+                    }
+                    seen += 1
+                }
+            },
+            Ok(None) => break,
+            Error(_) => return Error(string.from("walking the vendored bad_data failed")),
+        }
+    }
+    if seen != list.len(rows) {
+        return Error(string.from("a row names a file that is not vendored"))
+    }
+    Ok(())
+}
+
+@test
+pub fn parquet_testing_bad_data(d: Dir) -> Result[(), String] waits {
+    let rows = bad_data_rows()
+    bad_covered(d, rows)?
+    for r in rows {
+        check_bad_row(d, r)?
+    }
+    Ok(())
+}
