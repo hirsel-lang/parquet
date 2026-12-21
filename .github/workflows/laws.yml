@@ -97,10 +97,9 @@ jobs:
       - name: Lock, build, run and audit the consumer
         working-directory: examples/consumer
         run: |
-          set -x
           hirsel lock . --package-store "${{ steps.store.outputs.path }}"
           hirsel build . --package-store "${{ steps.store.outputs.path }}" --frozen -o check-consumer
           ./check-consumer
-          hirsel audit . --package-store "${{ steps.store.outputs.path }}" --frozen --json > audit.json
+          hirsel audit . --package-store "${{ steps.store.outputs.path }}" --frozen --json > audit.json || { cat audit.json; exit 1; }
       - name: Check the audit
         run: ./ci-testing/tools/consumer/check-tool --hirsel-dir=consumer "$GITHUB_WORKSPACE/examples/consumer" -- audit parquet
