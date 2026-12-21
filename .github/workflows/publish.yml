@@ -23,7 +23,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@bc18c7becac5a04de9eb28b0ba5f44f36de7d43b
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@92df2e6c97a36c79b483ebb8fa65a60a5d415e88
+      - id: store
+        uses: hirsel-lang/.github/.github/actions/hirsel-package-store@92df2e6c97a36c79b483ebb8fa65a60a5d415e88
       - name: Configure the preview registry
         run: |
           XDG_CONFIG_HOME="$RUNNER_TEMP/xdg-config"
@@ -46,9 +48,9 @@ jobs:
       - name: Verify the package
         run: |
           hirsel fmt --check .
-          hirsel check . --locked
-          hirsel test . --locked --rerun --test-timeout 300 -j 2
-          hirsel pack . --locked -o "$RUNNER_TEMP/parquet.hirselpkg"
+          hirsel check . --frozen --package-store "${{ steps.store.outputs.path }}"
+          hirsel test . --all --frozen --package-store "${{ steps.store.outputs.path }}" --grant Tasks --grant Fs --fixture suite=suite --rerun --test-timeout 300 -j 2
+          hirsel pack . --frozen --package-store "${{ steps.store.outputs.path }}" -o "$RUNNER_TEMP/parquet.hirselpkg"
       - id: oidc
         uses: hirsel-lang/.github/.github/actions/oidc-token-command@92df2e6c97a36c79b483ebb8fa65a60a5d415e88
         with:
@@ -60,7 +62,7 @@ jobs:
           OIDC_TOKEN_COMMAND: ${{ steps.oidc.outputs.token-command }}
           SOURCE_COMMIT: ${{ steps.oidc.outputs.source-commit }}
         run: |
-          hirsel registry publish \
+          hirsel publish --package-store "${{ steps.store.outputs.path }}" \
             --oidc-subject "$OIDC_SUBJECT" \
             --oidc-context "$OIDC_CONTEXT" \
             --oidc-token-command "$OIDC_TOKEN_COMMAND" \

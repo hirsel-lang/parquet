@@ -49,7 +49,7 @@ pkg_v1.Package(
             ("laws/hybrid_laws.hirsel", "parquet"),
         ],
         root_limit: Some(268435456),
-        grants: [Tasks, Dir(".")],
+        grants: [Tasks, ReadOnlyDir("suite")],
         runs: [],
     )),
 )

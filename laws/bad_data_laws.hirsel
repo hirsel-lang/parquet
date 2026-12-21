@@ -68,7 +68,7 @@ fn bad_data_rows() -> List[BadRow] {
     rows
 }
 
-const BAD_ROOT: String = "suite/parquet-testing/bad_data/"
+const BAD_ROOT: String = "parquet-testing/bad_data/"
 
 // Every column the reader maps, in schema order, read through every row group.
 fn read_mapped_cells(data: Bytes, skip: Option[String]) -> Result[List[List[Cell]], Fault] {
@@ -204,7 +204,7 @@ fn check_bad_row(d: Dir, r: BadRow) -> Result[(), String] waits {
 // Every vendored .parquet file has exactly one row.
 fn bad_covered(d: Dir, rows: List[BadRow]) -> Result[(), String] waits {
     let mut seen: u64 = 0
-    let mut w = std.dir.walk(d, Some("suite/parquet-testing/bad_data"))
+    let mut w = std.dir.walk(d, Some("parquet-testing/bad_data"))
     loop {
         match std.dir.next(mut w) {
             Ok(Some(x)) => {
@@ -236,11 +236,11 @@ fn bad_covered(d: Dir, rows: List[BadRow]) -> Result[(), String] waits {
 }
 
 @test
-pub fn parquet_testing_bad_data(d: Dir) -> Result[(), String] waits {
+pub fn parquet_testing_bad_data(suite: Dir) -> Result[(), String] waits {
     let rows = bad_data_rows()
-    bad_covered(d, rows)?
+    bad_covered(suite, rows)?
     for r in rows {
-        check_bad_row(d, r)?
+        check_bad_row(suite, r)?
     }
     Ok(())
 }

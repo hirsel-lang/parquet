@@ -233,7 +233,7 @@ export, uses the layout directly:
 
 ```sh
 hirsel fmt --check .
-hirsel test . --frozen --all --grant Tasks --grant Fs
+hirsel test . --frozen --all --grant Tasks --grant Fs --fixture suite=suite
 python -m pip install --require-hashes -r tools/interop/requirements.txt
 mkdir interop-out
 python -I tools/interop/verify.py generate interop-out

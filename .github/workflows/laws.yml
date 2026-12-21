@@ -18,8 +18,8 @@ jobs:
     with:
       allow: '{".":"Tasks"}'
       # Tests run in fresh directories, so the suite reads its corpus through a bound fixture.
-      tests: . --grant Tasks --grant Fs --fixture d=.
-      floors: '{". --grant Tasks --grant Fs --fixture d=.": 38}'
+      tests: . --grant Tasks --grant Fs --fixture suite=suite
+      floors: '{". --grant Tasks --grant Fs --fixture suite=suite": 38}'
       required: |
         hirsel.ai/parquet@2/parquet/parquet_testing_bad_data
         hirsel.ai/parquet@2/parquet/hybrid_streams_read_by_the_format_grammar
