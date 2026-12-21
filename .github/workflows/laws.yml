@@ -27,20 +27,37 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@4c1aaa178ef5ca2d752575631d38dc0d44d7dcda
-      - name: Fetch locked dependencies
-        run: hirsel fetch . --locked
+      - uses: actions/checkout@v4
+        with:
+          repository: hirsel-lang/testing
+          ref: a03116dd644d646ed760ecc7628c8138886d3944
+          path: ci-testing
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@a64703b894fa2256282d081223bb9d1bc986735d
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Install independent readers and writers
         run: python -m pip install --require-hashes -r tools/interop/requirements.txt
-      - name: Check both directions against DuckDB and PyArrow
+      - name: Write the foreign files
         run: |
           mkdir interop-out
           python -I tools/interop/verify.py generate interop-out
-          tools/interop/emit.sh interop-out
-          python -I tools/interop/verify.py check interop-out
+      - name: Build the shared staging tool
+        working-directory: ci-testing/tools/consumer
+        run: hirsel build . --frozen --grant LaunchDir=consumer -o check-tool
+      - name: Pack the archive and stage the interop consumer
+        run: |
+          hirsel pack . --frozen -o tools/interop/parquet.hpkg > tools/interop/PARQUET.pack
+          ./ci-testing/tools/consumer/check-tool --hirsel-dir=consumer "$GITHUB_WORKSPACE/tools/interop" -- stage PARQUET
+          hirsel lock tools/interop
+      - name: Write the Hirsel fixtures and dump the foreign files
+        working-directory: tools/interop
+        run: |
+          hirsel build . --frozen --set build.root_limit=1073741824 --dir "$GITHUB_WORKSPACE/interop-out" -o emit
+          ./emit
+      - name: Check both directions against DuckDB and PyArrow
+        run: python -I tools/interop/verify.py check interop-out
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

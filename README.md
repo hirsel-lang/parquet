@@ -237,9 +237,12 @@ hirsel test . --frozen --all --grant Tasks
 python -m pip install --require-hashes -r tools/interop/requirements.txt
 mkdir interop-out
 python -I tools/interop/verify.py generate interop-out
-tools/interop/emit.sh interop-out
-python -I tools/interop/verify.py check interop-out
 ```
+
+The interop job in [laws.yml](.github/workflows/laws.yml) then packs the
+package, stages `tools/interop` against that archive with the shared staging
+tool from `hirsel-lang/testing`, builds it with `--dir interop-out` and runs
+it, and finishes with `python -I tools/interop/verify.py check interop-out`.
 
 The laws cover:
 

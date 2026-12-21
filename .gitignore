@@ -3,3 +3,6 @@ interop-out/
 __pycache__/
 *.hpkg
 *.hirselpkg
+*.pack
+/tools/interop/hirsel.hdata
+/tools/interop/hirsel.lock
