@@ -37,6 +37,8 @@ jobs:
           path: ci-testing
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@854e8e4ad0c50c3637567632d96903003c388132
+      - id: store
+        uses: hirsel-lang/.github/.github/actions/hirsel-package-store@854e8e4ad0c50c3637567632d96903003c388132
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -51,13 +53,13 @@ jobs:
         run: hirsel build . --frozen --grant LaunchDir=consumer -o check-tool
       - name: Pack the archive and stage the interop consumer
         run: |
-          hirsel pack . --frozen -o tools/interop/parquet.hpkg > tools/interop/PARQUET.pack
+          hirsel pack . --package-store "${{ steps.store.outputs.path }}" --frozen -o tools/interop/parquet.hpkg > tools/interop/PARQUET.pack
           ./ci-testing/tools/consumer/check-tool --hirsel-dir=consumer "$GITHUB_WORKSPACE/tools/interop" -- stage PARQUET
-          hirsel lock tools/interop
+          hirsel lock tools/interop --package-store "${{ steps.store.outputs.path }}"
       - name: Write the Hirsel fixtures and dump the foreign files
         working-directory: tools/interop
         run: |
-          hirsel build . --frozen --set build.root_limit=1073741824 --dir "$GITHUB_WORKSPACE/interop-out" -o emit
+          hirsel build . --package-store "${{ steps.store.outputs.path }}" --frozen --set build.root_limit=1073741824 --dir "$GITHUB_WORKSPACE/interop-out" -o emit
           ./emit
       - name: Check both directions against DuckDB and PyArrow
         run: python -I tools/interop/verify.py check interop-out
@@ -83,19 +85,21 @@ jobs:
           path: ci-testing
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@854e8e4ad0c50c3637567632d96903003c388132
+      - id: store
+        uses: hirsel-lang/.github/.github/actions/hirsel-package-store@854e8e4ad0c50c3637567632d96903003c388132
       - name: Build the consumer check
         working-directory: ci-testing/tools/consumer
         run: hirsel build . --frozen --grant LaunchDir=consumer -o check-tool
       - name: Pack and stage the archive
         run: |
-          hirsel pack . --frozen -o examples/consumer/parquet.hpkg > examples/consumer/PARQUET.pack
+          hirsel pack . --package-store "${{ steps.store.outputs.path }}" --frozen -o examples/consumer/parquet.hpkg > examples/consumer/PARQUET.pack
           ./ci-testing/tools/consumer/check-tool --hirsel-dir=consumer "$GITHUB_WORKSPACE/examples/consumer" -- stage PARQUET
       - name: Lock, build, run and audit the consumer
         working-directory: examples/consumer
         run: |
-          hirsel lock .
-          hirsel build . --frozen -o check-consumer
+          hirsel lock . --package-store "${{ steps.store.outputs.path }}"
+          hirsel build . --package-store "${{ steps.store.outputs.path }}" --frozen -o check-consumer
           ./check-consumer
-          hirsel audit . --frozen --json > audit.json
+          hirsel audit . --package-store "${{ steps.store.outputs.path }}" --frozen --json > audit.json
       - name: Check the audit
         run: ./ci-testing/tools/consumer/check-tool --hirsel-dir=consumer "$GITHUB_WORKSPACE/examples/consumer" -- audit parquet
