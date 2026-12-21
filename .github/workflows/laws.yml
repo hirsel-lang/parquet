@@ -17,8 +17,9 @@ jobs:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@92df2e6c97a36c79b483ebb8fa65a60a5d415e88
     with:
       allow: '{".":"Tasks"}'
-      tests: . --grant Tasks --grant Fs
-      floors: '{". --grant Tasks --grant Fs": 38}'
+      # Tests run in fresh directories, so the suite reads its corpus through a bound fixture.
+      tests: . --grant Tasks --grant Fs --fixture d=.
+      floors: '{". --grant Tasks --grant Fs --fixture d=.": 38}'
       required: |
         hirsel.ai/parquet@2/parquet/parquet_testing_bad_data
         hirsel.ai/parquet@2/parquet/hybrid_streams_read_by_the_format_grammar
