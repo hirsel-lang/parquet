@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Packs the library and stages a dependent package from a directory holding
-# hirsel.hcfg.in and main.hirsel, as a dependent sees the packed archive.
+# hirsel.hdata.in and main.hirsel, as a dependent sees the packed archive.
 
 stage_consumer() {
     local root=$1 fixture=$2 scratch=$3 packed digest
@@ -10,7 +10,7 @@ stage_consumer() {
         printf '%s\n' "$packed" >&2
         return 1
     fi
-    sed "s/@PARQUET_ROOT@/$digest/" "$root/$fixture/hirsel.hcfg.in" > "$scratch/hirsel.hcfg"
+    sed "s/@PARQUET_ROOT@/$digest/" "$root/$fixture/hirsel.hdata.in" > "$scratch/hirsel.hdata"
     cp "$root/$fixture/main.hirsel" "$scratch/"
     hirsel lock "$scratch"
 }

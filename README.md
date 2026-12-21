@@ -233,8 +233,7 @@ export, uses the layout directly:
 
 ```sh
 hirsel fmt --check .
-hirsel test . --locked --all --grant Tasks
-tools/check-packed
+hirsel test . --frozen --all --grant Tasks
 python -m pip install --require-hashes -r tools/interop/requirements.txt
 mkdir interop-out
 python -I tools/interop/verify.py generate interop-out
@@ -262,6 +261,5 @@ The interop job checks both directions:
 - It also checks the groups a selective query skips and the exact bytes it
   fetches.
 
-`tools/check-packed` runs the consumer against the packed archive. It also
-checks that every single-threaded export holds no authority and only the opt-in
-`*_parallel` exports reach `Tasks`.
+`hirsel audit` reports that the single-threaded exports hold no authority and
+only the opt-in `*_parallel` exports reach `Tasks`.
