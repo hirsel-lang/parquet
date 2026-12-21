@@ -50,10 +50,35 @@ fn same(a: Order, b: Order) -> bool {
     x == y
 }
 
+fn fault_text(f: parquet.Fault) -> String {
+    match f {
+        NotParquet => "not parquet",
+        Truncated => "truncated",
+        Corrupt(s) => "corrupt: \(s)",
+        Unsupported(s) => "unsupported: \(s)",
+        Over(s) => "over: \(s)",
+        MissingRange(a, b) => "missing range \(a)..\(b)",
+        NoColumn(s) => "no column \(s)",
+        MissingColumn(s) => "missing column \(s)",
+        Incompatible(s) => "incompatible: \(s)",
+        Nullability(s) => "nullability: \(s)",
+        Narrowing(s) => "narrowing: \(s)",
+        UnexpectedNull(s) => "unexpected null: \(s)",
+        OutOfRange(s) => "out of range: \(s)",
+        Partial(s) => "partial: \(s)",
+        Predicate(s) => "predicate: \(s)",
+        Shape(s) => "shape: \(s)",
+        Rejected(_) => "rejected by the writer",
+        Decode => "decode",
+    }
+}
+
 fn run() -> Result[(), u8] {
     let mut t: parquet.Table[Order] = parquet.table(Zstd(3), 100) ?=> |_| 1
     for i in 0u64 .. 1000 {
-        parquet.append(mut t, order(i)) ?=> |_| 2
+        if let Error(e) = parquet.append(mut t, order(i)) {
+            fail("parquet.append failed on order \(i): \(fault_text(e))")
+        }
     }
     let data = parquet.table_finish(take t)
     let f = parquet.open(data, parquet.limits()) ?=> |_| 3
@@ -155,6 +180,6 @@ fn run() -> Result[(), u8] {
 pub fn main() -> Result[(), Exit] {
     match run() {
         Ok(()) => Ok(()),
-        Error(code) => Error(Exit(status: int.widen(code))),
+        Error(code) => fail("parquet consumer step \(code) failed"),
     }
 }
