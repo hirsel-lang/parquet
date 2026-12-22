@@ -1,0 +1,10 @@
+id	i6	i7
+bool_col	i1	i0
+tinyint_col	i0	i1
+smallint_col	i0	i1
+int_col	i0	i1
+bigint_col	i0	i10
+float_col	f0	f4607632778870128640
+double_col	f0	f4621875412584313651
+date_string_col	b30342f30312f3039	b30342f30312f3039
+string_col	b30	b31

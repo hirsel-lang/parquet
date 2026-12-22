@@ -19,10 +19,48 @@ jobs:
       allow: '{".":"Tasks"}'
       # Tests run in fresh directories, so the suite reads its corpus through a bound fixture.
       tests: . --grant Tasks --grant Fs --fixture suite=suite
-      floors: '{". --grant Tasks --grant Fs --fixture suite=suite": 38}'
+      floors: '{". --grant Tasks --grant Fs --fixture suite=suite": 40}'
       required: |
-        hirsel.ai/parquet@2/parquet/parquet_testing_bad_data
+        hirsel.ai/parquet@2/parquet/a_smaller_declared_type_reads_only_its_columns
+        hirsel.ai/parquet@2/parquet/bitpack_and_hybrid_roundtrip_all_widths_0_through_32
+        hirsel.ai/parquet@2/parquet/bounded_parts_preserve_every_row_and_footer
+        hirsel.ai/parquet@2/parquet/columnar_fold_reads_match_row_reads_full_proj_and_pred
+        hirsel.ai/parquet@2/parquet/columnar_validation_and_error_propagation
+        hirsel.ai/parquet@2/parquet/columnar_write_all_types_bit_identical_to_row_writer
+        hirsel.ai/parquet@2/parquet/columnar_write_high_cardinality_plain_and_empty_bit_identical
+        hirsel.ai/parquet@2/parquet/compact_field_deltas_and_list_sizes
+        hirsel.ai/parquet@2/parquet/corrupt_framing_is_refused
+        hirsel.ai/parquet@2/parquet/damaged_files_read_alike_or_are_refused
+        hirsel.ai/parquet@2/parquet/every_proper_prefix_is_refused
+        hirsel.ai/parquet@2/parquet/evolution_widens_and_refuses_by_rule
+        hirsel.ai/parquet@2/parquet/flat_projection_skips_repeated_struct_leaves
+        hirsel.ai/parquet@2/parquet/floating_filters_equal_full_scan
+        hirsel.ai/parquet@2/parquet/hybrid_keeps_repeated_short_runs_packed_in_a_long_stream
+        hirsel.ai/parquet@2/parquet/hybrid_packs_or_repeats_at_the_eight_value_boundary
+        hirsel.ai/parquet@2/parquet/hybrid_splits_two_long_constant_runs
         hirsel.ai/parquet@2/parquet/hybrid_streams_read_by_the_format_grammar
+        hirsel.ai/parquet@2/parquet/large_uncompressed_and_wide_parallel_writes_match_serial
+        hirsel.ai/parquet@2/parquet/limits_refuse_before_the_bytes_are_fetched
+        hirsel.ai/parquet@2/parquet/long_dictionary_values_expand_only_after_selection
+        hirsel.ai/parquet@2/parquet/nullable_dictionary_page_size_counts_levels_and_omits_null_ids
+        hirsel.ai/parquet@2/parquet/offsets_bodies_and_dictionary_ids_fail_independently
+        hirsel.ai/parquet@2/parquet/parallel_edge_cases_and_error_propagation
+        hirsel.ai/parquet@2/parquet/parallel_reads_handle_complex_wide_and_evolution
+        hirsel.ai/parquet@2/parquet/parallel_reads_match_serial_full_proj_and_pred
+        hirsel.ai/parquet@2/parquet/parallel_worker_death_never_deadlocks_and_reports_cause
+        hirsel.ai/parquet@2/parquet/parallel_write_is_bit_identical_to_serial
+        hirsel.ai/parquet@2/parquet/parquet_testing_bad_data
+        hirsel.ai/parquet@2/parquet/parquet_testing_data
+        hirsel.ai/parquet@2/parquet/pruned_groups_are_never_fetched
+        hirsel.ai/parquet@2/parquet/pruning_keeps_every_matching_row
+        hirsel.ai/parquet@2/parquet/runtime_versions_share_one_widened_layout
+        hirsel.ai/parquet@2/parquet/snappy_streams_decode_by_the_format
+        hirsel.ai/parquet@2/parquet/staged_footer_and_payload_require_complete_coverage
+        hirsel.ai/parquet@2/parquet/typed_values_read_back_as_written
+        hirsel.ai/parquet@2/parquet/wide_dictionary_width_16_roundtrips_serial_and_parallel
+        hirsel.ai/parquet@2/parquet/written_tables_read_back_cell_for_cell
+        hirsel.ai/parquet@2/parquet/zstd_levels_outside_the_encoder_domain_refuse_the_writer
+        hirsel.ai/parquet@2/parquet/zstd_pages_decode_to_their_plain_payload
 
   interop:
     runs-on: ubuntu-24.04
@@ -45,6 +83,10 @@ jobs:
           python-version: '3.12'
       - name: Install independent readers and writers
         run: python -m pip install --require-hashes -r tools/interop/requirements.txt
+      - name: Check that the corpus answers are PyArrow's
+        run: |
+          python -I tools/interop/verify.py corpus suite/parquet-testing
+          git diff --exit-code --stat -- suite/parquet-testing/expected
       - name: Write the foreign files
         run: |
           mkdir interop-out

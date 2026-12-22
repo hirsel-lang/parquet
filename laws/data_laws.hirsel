@@ -1,0 +1,687 @@
+// apache/parquet-testing `data/` at dd09f35, vendored under suite/parquet-testing
+// (Apache-2.0, NOTICES.md).
+//
+// `expected/<file>.txt` holds what PyArrow reads from each flat column, one line per column:
+// the name, then one tab-separated cell per row (`-` null, `i` integer, `f` the bits of the
+// value as f64, `b` hex bytes). `tools/interop/verify.py corpus` writes it. PyArrow 22 stops at
+// the first empty page, so the two empty_data_pages files hold the values their upstream
+// description gives.
+//
+// Each column must read to those cells through both the row and the columnar reader, or be
+// refused for the reason its `Refusal` gives. A column in neither, or a refusal that no longer
+// happens, fails. `*` stands for every column, and an empty name for the whole file.
+//
+// Two refusals are of files whose metadata is wrong: the chunk lengths in nation.dict-malformed
+// leave out the dictionary page header, and the footer of repeated_no_annotation counts no rows.
+//
+// Left out upstream: the encrypted and geospatial files, the *_larger LZ4 files (their codecs
+// are refused in the small ones), and file_reference*, finite_vector*, flba12_timestamp,
+// large_string_map, incorrect_map_schema and nested_structs.rust (only nested or
+// FIXED_LEN_BYTE_ARRAY columns, which other files here cover).
+type Refusal {
+    file: String,
+    column: String,
+    why: String
+}
+
+const DATA_ROOT: String = "parquet-testing/data/"
+
+fn data_refusals() -> List[Refusal] {
+    [
+        Refusal(
+            file: "alltypes_dictionary.parquet",
+            column: "timestamp_col",
+            why: "unsupported timestamp_col: INT96",
+        ),
+        Refusal(
+            file: "alltypes_plain.parquet",
+            column: "timestamp_col",
+            why: "unsupported timestamp_col: INT96",
+        ),
+        Refusal(
+            file: "alltypes_plain.snappy.parquet",
+            column: "timestamp_col",
+            why: "unsupported timestamp_col: INT96",
+        ),
+        Refusal(
+            file: "alltypes_tiny_pages.parquet",
+            column: "timestamp_col",
+            why: "unsupported timestamp_col: INT96",
+        ),
+        Refusal(
+            file: "alltypes_tiny_pages_plain.parquet",
+            column: "timestamp_col",
+            why: "unsupported timestamp_col: INT96",
+        ),
+        Refusal(
+            file: "alp_extended.zstd.parquet",
+            column: "float_alp_1024",
+            why: "unsupported value encoding",
+        ),
+        Refusal(
+            file: "alp_extended.zstd.parquet",
+            column: "double_alp_1024",
+            why: "unsupported value encoding",
+        ),
+        Refusal(
+            file: "alp_extended.zstd.parquet",
+            column: "float_alp_4096",
+            why: "unsupported value encoding",
+        ),
+        Refusal(
+            file: "alp_extended.zstd.parquet",
+            column: "double_alp_4096",
+            why: "unsupported value encoding",
+        ),
+        Refusal(
+            file: "alp_extended.zstd.parquet",
+            column: "float_alp_32",
+            why: "unsupported value encoding",
+        ),
+        Refusal(
+            file: "alp_extended.zstd.parquet",
+            column: "double_alp_32",
+            why: "unsupported value encoding",
+        ),
+        Refusal(
+            file: "bson.parquet",
+            column: "bson_field",
+            why: "unsupported bson_field: annotated BYTE_ARRAY",
+        ),
+        Refusal(
+            file: "byte_array_decimal.parquet",
+            column: "value",
+            why: "unsupported value: annotated BYTE_ARRAY",
+        ),
+        Refusal(
+            file: "byte_stream_split.zstd.parquet",
+            column: "f32",
+            why: "unsupported value encoding",
+        ),
+        Refusal(
+            file: "byte_stream_split.zstd.parquet",
+            column: "f64",
+            why: "unsupported value encoding",
+        ),
+        Refusal(
+            file: "byte_stream_split_extended.gzip.parquet",
+            column: "float16_plain",
+            why: "unsupported float16_plain: FIXED_LEN_BYTE_ARRAY",
+        ),
+        Refusal(
+            file: "byte_stream_split_extended.gzip.parquet",
+            column: "float16_byte_stream_split",
+            why: "unsupported float16_byte_stream_split: FIXED_LEN_BYTE_ARRAY",
+        ),
+        Refusal(
+            file: "byte_stream_split_extended.gzip.parquet",
+            column: "float_byte_stream_split",
+            why: "unsupported value encoding",
+        ),
+        Refusal(
+            file: "byte_stream_split_extended.gzip.parquet",
+            column: "double_byte_stream_split",
+            why: "unsupported value encoding",
+        ),
+        Refusal(
+            file: "byte_stream_split_extended.gzip.parquet",
+            column: "int32_byte_stream_split",
+            why: "unsupported value encoding",
+        ),
+        Refusal(
+            file: "byte_stream_split_extended.gzip.parquet",
+            column: "int64_byte_stream_split",
+            why: "unsupported value encoding",
+        ),
+        Refusal(
+            file: "byte_stream_split_extended.gzip.parquet",
+            column: "flba5_plain",
+            why: "unsupported flba5_plain: FIXED_LEN_BYTE_ARRAY",
+        ),
+        Refusal(
+            file: "byte_stream_split_extended.gzip.parquet",
+            column: "flba5_byte_stream_split",
+            why: "unsupported flba5_byte_stream_split: FIXED_LEN_BYTE_ARRAY",
+        ),
+        Refusal(
+            file: "byte_stream_split_extended.gzip.parquet",
+            column: "decimal_plain",
+            why: "unsupported decimal_plain: FIXED_LEN_BYTE_ARRAY",
+        ),
+        Refusal(
+            file: "byte_stream_split_extended.gzip.parquet",
+            column: "decimal_byte_stream_split",
+            why: "unsupported decimal_byte_stream_split: FIXED_LEN_BYTE_ARRAY",
+        ),
+        Refusal(file: "datapage_v2.snappy.parquet", column: "b", why: "unsupported value encoding"),
+        Refusal(
+            file: "datapage_v2.snappy.parquet",
+            column: "e",
+            why: "unsupported e: nested or repeated column",
+        ),
+        Refusal(
+            file: "delta_binary_packed.parquet",
+            column: "*",
+            why: "unsupported value encoding",
+        ),
+        Refusal(file: "delta_byte_array.parquet", column: "*", why: "unsupported value encoding"),
+        Refusal(
+            file: "delta_encoding_optional_column.parquet",
+            column: "*",
+            why: "unsupported value encoding",
+        ),
+        Refusal(
+            file: "delta_encoding_required_column.parquet",
+            column: "*",
+            why: "unsupported value encoding",
+        ),
+        Refusal(
+            file: "delta_length_byte_array.parquet",
+            column: "*",
+            why: "unsupported value encoding",
+        ),
+        Refusal(
+            file: "fixed_length_byte_array.parquet",
+            column: "flba_field",
+            why: "unsupported flba_field: FIXED_LEN_BYTE_ARRAY",
+        ),
+        Refusal(
+            file: "fixed_length_decimal.parquet",
+            column: "value",
+            why: "unsupported value: FIXED_LEN_BYTE_ARRAY",
+        ),
+        Refusal(
+            file: "fixed_length_decimal_legacy.parquet",
+            column: "value",
+            why: "unsupported value: FIXED_LEN_BYTE_ARRAY",
+        ),
+        Refusal(
+            file: "float16_nonzeros_and_nans.parquet",
+            column: "x",
+            why: "unsupported x: FIXED_LEN_BYTE_ARRAY",
+        ),
+        Refusal(
+            file: "float16_zeros_and_nans.parquet",
+            column: "x",
+            why: "unsupported x: FIXED_LEN_BYTE_ARRAY",
+        ),
+        Refusal(
+            file: "floating_orders_nan_count.parquet",
+            column: "float16_ieee754",
+            why: "unsupported float16_ieee754: FIXED_LEN_BYTE_ARRAY",
+        ),
+        Refusal(
+            file: "floating_orders_nan_count.parquet",
+            column: "float16_typedef",
+            why: "unsupported float16_typedef: FIXED_LEN_BYTE_ARRAY",
+        ),
+        Refusal(
+            file: "hadoop_lz4_compressed.parquet",
+            column: "*",
+            why: "unsupported LZ4 compression",
+        ),
+        Refusal(
+            file: "int32_decimal.parquet",
+            column: "value",
+            why: "unsupported value: annotated integer type",
+        ),
+        Refusal(
+            file: "int32_with_uuid_logical_type.parquet",
+            column: "int32_uuid",
+            why: "unsupported int32_uuid: annotated integer type",
+        ),
+        Refusal(
+            file: "int64_decimal.parquet",
+            column: "value",
+            why: "unsupported value: annotated integer type",
+        ),
+        Refusal(file: "int96_from_spark.parquet", column: "a", why: "unsupported a: INT96"),
+        Refusal(file: "int96_timestamp_order.parquet", column: "ts", why: "unsupported ts: INT96"),
+        Refusal(
+            file: "list_columns.parquet",
+            column: "int64_list",
+            why: "unsupported int64_list: nested or repeated column",
+        ),
+        Refusal(
+            file: "list_columns.parquet",
+            column: "utf8_list",
+            why: "unsupported utf8_list: nested or repeated column",
+        ),
+        Refusal(
+            file: "lz4_raw_compressed.parquet",
+            column: "*",
+            why: "unsupported LZ4_RAW compression",
+        ),
+        Refusal(
+            file: "map_no_value.parquet",
+            column: "my_map",
+            why: "unsupported my_map: nested or repeated column",
+        ),
+        Refusal(
+            file: "map_no_value.parquet",
+            column: "my_map_no_v",
+            why: "unsupported my_map_no_v: nested or repeated column",
+        ),
+        Refusal(
+            file: "map_no_value.parquet",
+            column: "my_list",
+            why: "unsupported my_list: nested or repeated column",
+        ),
+        Refusal(file: "nation.dict-malformed.parquet", column: "name", why: "truncated"),
+        Refusal(file: "nation.dict-malformed.parquet", column: "comment_col", why: "truncated"),
+        Refusal(
+            file: "nested_lists.snappy.parquet",
+            column: "a",
+            why: "unsupported a: nested or repeated column",
+        ),
+        Refusal(
+            file: "nested_maps.snappy.parquet",
+            column: "a",
+            why: "unsupported a: nested or repeated column",
+        ),
+        Refusal(
+            file: "non_hadoop_lz4_compressed.parquet",
+            column: "*",
+            why: "unsupported LZ4 compression",
+        ),
+        Refusal(
+            file: "nonnullable.impala.parquet",
+            column: "Int_Array",
+            why: "unsupported Int_Array: nested or repeated column",
+        ),
+        Refusal(
+            file: "nonnullable.impala.parquet",
+            column: "int_array_array",
+            why: "unsupported int_array_array: nested or repeated column",
+        ),
+        Refusal(
+            file: "nonnullable.impala.parquet",
+            column: "Int_Map",
+            why: "unsupported Int_Map: nested or repeated column",
+        ),
+        Refusal(
+            file: "nonnullable.impala.parquet",
+            column: "int_map_array",
+            why: "unsupported int_map_array: nested or repeated column",
+        ),
+        Refusal(
+            file: "nonnullable.impala.parquet",
+            column: "nested_Struct",
+            why: "unsupported nested_Struct: nested or repeated column",
+        ),
+        Refusal(
+            file: "null_list.parquet",
+            column: "emptylist",
+            why: "unsupported emptylist: nested or repeated column",
+        ),
+        Refusal(
+            file: "nullable.impala.parquet",
+            column: "int_array",
+            why: "unsupported int_array: nested or repeated column",
+        ),
+        Refusal(
+            file: "nullable.impala.parquet",
+            column: "int_array_Array",
+            why: "unsupported int_array_Array: nested or repeated column",
+        ),
+        Refusal(
+            file: "nullable.impala.parquet",
+            column: "int_map",
+            why: "unsupported int_map: nested or repeated column",
+        ),
+        Refusal(
+            file: "nullable.impala.parquet",
+            column: "int_Map_Array",
+            why: "unsupported int_Map_Array: nested or repeated column",
+        ),
+        Refusal(
+            file: "nullable.impala.parquet",
+            column: "nested_struct",
+            why: "unsupported nested_struct: nested or repeated column",
+        ),
+        Refusal(
+            file: "nulls.snappy.parquet",
+            column: "b_struct",
+            why: "unsupported b_struct: nested or repeated column",
+        ),
+        Refusal(
+            file: "old_list_structure.parquet",
+            column: "a",
+            why: "unsupported a: nested or repeated column",
+        ),
+        Refusal(file: "repeated_no_annotation.parquet", column: "", why: "corrupt row count"),
+        Refusal(
+            file: "repeated_primitive_no_list.parquet",
+            column: "Int32_list",
+            why: "unsupported Int32_list: nested or repeated column",
+        ),
+        Refusal(
+            file: "repeated_primitive_no_list.parquet",
+            column: "String_list",
+            why: "unsupported String_list: nested or repeated column",
+        ),
+        Refusal(
+            file: "repeated_primitive_no_list.parquet",
+            column: "group_of_lists",
+            why: "unsupported group_of_lists: nested or repeated column",
+        ),
+        Refusal(
+            file: "unknown-logical-type.parquet",
+            column: "column with unknown type",
+            why: "unsupported column with unknown type: annotated BYTE_ARRAY",
+        ),
+    ]
+}
+
+fn cell_text(c: Cell) -> String {
+    match c {
+        Missing => "-",
+        Flag(x) => if x {
+            "i1"
+        } else {
+            "i0"
+        },
+        Signed(x) => "i\(x)",
+        Unsigned(x) => "i\(x)",
+        Real(x) => "f\(float.to_bits64(x))",
+        Chars(x) => "b\(std.hex.encode(string.as_bytes(x)))",
+        Octets(x) => "b\(std.hex.encode(x))",
+    }
+}
+
+fn row_cells(data: Bytes, f: File, column: String, l: Limits) -> Result[List[String], Fault] {
+    let p = plan(f, Query(columns: Some([string.from(column)]), groups: None, filter: None))?
+    let mut out: List[String] = list.new()
+    for n in 0u64 .. list.len(p.groups) {
+        let b = read_group(f, p, n, data, [], l)?
+        for c in b.columns[0] {
+            list.push(mut out, cell_text(c))
+        }
+    }
+    Ok(take out)
+}
+
+fn var_cell(g: ColumnGroup, index: u64) -> Cell {
+    let mut b: Bytes = list.new()
+    list.append(mut b, col_var_bytes(g, 0, index))
+    Octets(take b)
+}
+
+fn group_texts(g: ColumnGroup, _ctx: u64) -> List[String] {
+    let raw = col_raw_bytes(g, 0)
+    let valid = col_valid(g, 0)
+    let ids = col_dict_ids(g, 0)
+    let kind = option.unwrap(group_fields(g)[0].kind)
+    let mut out: List[String] = list.new()
+    for r in 0u64 .. group_rows(g) {
+        if list.len(valid) != 0 && valid[r] == 0 {
+            list.push(mut out, "-")
+            continue
+        }
+        let cell = match col_layout(g, 0) {
+            BoolLayout => Flag(raw[r] == 1),
+            Fixed32Layout => {
+                let w: u32 = list.word_le(raw, r * 4)
+                match kind {
+                    Float => Real(float.widen(float.from_bits32(w))),
+                    Uint(_) => Unsigned(int.widen(w)),
+                    _ => {
+                        let s: i32 = int.truncate(w)
+                        Signed(int.widen(s))
+                    },
+                }
+            },
+            Fixed64Layout => {
+                let w: u64 = list.word_le(raw, r * 8)
+                match kind {
+                    Double => Real(float.from_bits64(w)),
+                    Uint(_) => Unsigned(w),
+                    _ => Signed(int.truncate(w)),
+                }
+            },
+            VarLayout => var_cell(g, r),
+            DictVarLayout => if ids[r] == 0xffffffff {
+                Missing
+            } else {
+                var_cell(g, int.widen(ids[r]))
+            },
+        }
+        list.push(mut out, cell_text(cell))
+    }
+    out
+}
+
+fn columnar_cells(data: Bytes, f: File, column: String, l: Limits) -> Result[List[String], Fault] {
+    let p = plan(f, Query(columns: Some([string.from(column)]), groups: None, filter: None))?
+    let mut out: List[String] = list.new()
+    for take part in fold_column_groups(f, p, data, [], l, 0u64, group_texts)? {
+        for take cell in part {
+            list.push(mut out, take cell)
+        }
+    }
+    Ok(take out)
+}
+
+fn reason(f: Fault) -> String {
+    match f {
+        Unsupported(w) => "unsupported \(w)",
+        Corrupt(w) => "corrupt \(w)",
+        Truncated => "truncated",
+        Over(w) => "over \(w)",
+        NoColumn(w) => "no column \(w)",
+        _ => "another fault",
+    }
+}
+
+fn refused(rows: List[Refusal], file: String, column: String) -> Option[String] {
+    for r in rows {
+        if r.file == file && (r.column == column || r.column == "*") {
+            return Some(string.from(r.why))
+        }
+    }
+    None
+}
+
+fn expected_cells(text: String, column: String) -> Option[List[String]] {
+    let mut at = 0u64
+    while let Some((line, next)) = std.string.next_line(text, at) {
+        at = next
+        let Some((name, after)) = std.string.next_split(line, 0, "\t") else {
+            continue
+        }
+        if name != column {
+            continue
+        }
+        let mut cells: List[String] = list.new()
+        let mut from = after
+        while let Some((cell, to)) = std.string.next_split(line, from, "\t") {
+            list.push(mut cells, string.from(cell))
+            from = to
+        }
+        return Some(take cells)
+    }
+    None
+}
+
+// The differences between one file and its expected cells.
+fn check_data_file(d: Dir, name: String, rows: List[Refusal], mut wrong: List[String]) waits {
+    let mut data: Bytes = list.new()
+    let mut raw: Bytes = list.new()
+    let stored = std.file.read(d, mut data, "\(DATA_ROOT)\(name)")
+    let answers = std.file.read(d, mut raw, "parquet-testing/expected/\(name).txt")
+    if result.is_err(stored) || result.is_err(answers) {
+        list.push(mut wrong, "\(name): not readable")
+        return
+    }
+    let text = result.unwrap(string.from_utf8(raw))
+    let f = match open(data, limits()) {
+        Ok(f) => f,
+        Error(e) => {
+            if refused(rows, name, "") != Some(reason(e)) {
+                list.push(mut wrong, "\(name) open: \(reason(e))")
+            }
+            return
+        },
+    }
+    for x in f.fields {
+        let want = expected_cells(text, x.name)
+        for (
+            reader,
+            got,
+        ) in [
+            ("rows", row_cells(data, f, x.name, limits())),
+            ("columnar", columnar_cells(data, f, x.name, limits())),
+        ] {
+            let label = "\(name) \(x.name) \(reader)"
+            match (got, refused(rows, name, x.name)) {
+                (Error(e), Some(why)) => if reason(e) != why {
+                    list.push(mut wrong, "\(label): \(reason(e)), not \(why)")
+                },
+                (Error(e), None) => list.push(mut wrong, "\(label): \(reason(e))"),
+                (Ok(_), Some(why)) => list.push(mut wrong, "\(label): read, not \(why)"),
+                (Ok(cells), None) => match want {
+                    None => list.push(mut wrong, "\(label): no expected cells"),
+                    Some(w) => if list.len(w) != list.len(cells) {
+                        list.push(
+                            mut wrong, "\(label): \(list.len(cells)) rows, not \(list.len(w))",
+                        )
+                    } else {
+                        for r in 0u64 .. list.len(w) {
+                            if w[r] != cells[r] {
+                                list.push(mut wrong, "\(label) row \(r): \(cells[r]), not \(w[r])")
+                                break
+                            }
+                        }
+                    },
+                },
+            }
+        }
+    }
+}
+
+@test
+pub fn parquet_testing_data(suite: Dir) -> Result[(), String] waits {
+    let rows = data_refusals()
+    let mut names: List[String] = list.new()
+    let mut w = std.dir.walk(suite, Some("parquet-testing/data"))
+    loop {
+        match std.dir.next(mut w) {
+            Ok(Some(x)) => if string.ends_with(x.name, ".parquet") {
+                list.push(
+                    mut names,
+                    string
+                        .from(string.slice(
+                        x.name,
+                        string.byte_len(DATA_ROOT),
+                        string.byte_len(x.name),
+                    )),
+                )
+            },
+            Ok(None) => break,
+            Error(_) => return Error("walking the vendored data failed"),
+        }
+    }
+    if list.len(names) == 0 {
+        return Error("no vendored data")
+    }
+    for r in rows {
+        if !list.contains(names, r.file) {
+            return Error("a refusal names \(r.file), which is not vendored")
+        }
+    }
+    let mut wrong: List[String] = list.new()
+    for name in names {
+        check_data_file(suite, name, rows, mut wrong)
+    }
+    if list.len(wrong) != 0 {
+        let mut report = string.new()
+        std.string.join(mut report, wrong, "\n")
+        return Error(take report)
+    }
+    Ok(())
+}
+
+fn small_limits() -> Limits {
+    let mut l = limits()
+    l.group_rows = 4096
+    l.page_bytes = 1 << 20
+    l.group_bytes = 1 << 22
+    l.work_bytes = 1 << 22
+    l.output_bytes = 1 << 22
+    l
+}
+
+// How many columns both readers accept. They must accept the same columns with the same cells.
+fn agreed_columns(data: Bytes) -> Result[u64, String] {
+    let l = small_limits()
+    let Ok(f) = open(data, l) else {
+        return Ok(0)
+    }
+    let mut read = 0u64
+    for x in f.fields {
+        match (row_cells(data, f, x.name, l), columnar_cells(data, f, x.name, l)) {
+            (Ok(a), Ok(b)) => {
+                if a != b {
+                    return Error("\(x.name): the readers return different cells")
+                }
+                read += 1
+            },
+            (Error(_), Error(_)) => (),
+            (
+                Ok(_),
+                Error(e)
+            ) => return Error("\(x.name): only the row reader accepts: \(reason(e))"),
+            (
+                Error(e),
+                Ok(_)
+            ) => return Error("\(x.name): only the columnar reader accepts: \(reason(e))"),
+        }
+    }
+    Ok(read)
+}
+
+// Every byte damaged two ways, which reaches each size, count and offset in the footer and
+// page headers. The test's memory limit stops a reader that allocates what a header claims.
+fn check_damage(name: String, data: Bytes, mut wrong: List[String]) {
+    match agreed_columns(data) {
+        Ok(0) => list.push(mut wrong, "\(name): no column reads undamaged"),
+        Ok(_) => (),
+        Error(e) => list.push(mut wrong, "\(name): \(e)"),
+    }
+    let mut hurt = clone(data)
+    for at in 0u64 .. list.len(data) {
+        for mask in [0x01u8, 0xffu8] {
+            hurt[at] = data[at] ^ mask
+            if let Error(e) = agreed_columns(hurt) {
+                list.push(mut wrong, "\(name) byte \(at) mask \(mask): \(e)")
+            }
+        }
+        hurt[at] = data[at]
+    }
+}
+
+@test
+pub fn damaged_files_read_alike_or_are_refused(suite: Dir) -> Result[(), String] waits {
+    let mut wrong: List[String] = list.new()
+    for name in [
+        "concatenated_gzip_members.parquet",
+        "datapage_v2.snappy.parquet",
+        "page_v2_empty_compressed.parquet",
+        "rle-dict-snappy-checksum.parquet",
+        "rle_boolean_encoding.parquet",
+        "single_nan.parquet",
+    ] {
+        let mut data: Bytes = list.new()
+        if let Error(_) = std.file.read(suite, mut data, "\(DATA_ROOT)\(name)") {
+            return Error("\(name): not readable")
+        }
+        check_damage(name, data, mut wrong)
+    }
+    check_damage("Zstandard", mixed_file(20, Zstd(3), 8), mut wrong)
+    if list.len(wrong) != 0 {
+        let mut report = string.new()
+        std.string.join(mut report, wrong, "\n")
+        return Error(take report)
+    }
+    Ok(())
+}

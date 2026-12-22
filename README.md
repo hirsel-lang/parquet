@@ -118,8 +118,9 @@ borrows its bytes. The typed, columnar and parallel readers take the same
 inputs.
 
 The reader handles PLAIN, dictionary, RLE and bit-packed data in V1 and V2
-pages, compressed with nothing, Snappy, gzip or Zstandard. It refuses INT96,
-fixed-length byte arrays, decimals, dates, non-UTC or non-microsecond
+pages, compressed with nothing, Snappy, gzip or Zstandard. Page checksums are
+not verified. It refuses INT96, fixed-length byte arrays, the DELTA,
+BYTE_STREAM_SPLIT and ALP encodings, decimals, dates, non-UTC or non-microsecond
 timestamps, and nested repetition with `Unsupported` on selection. Flat
 siblings remain readable across an unselected nested subtree. Schema paths
 are limited to 64 components.
@@ -257,6 +258,12 @@ The laws cover:
   `apache/parquet-testing` `bad_data/` corpus (`suite/parquet-testing`, at
   `dd09f35`) is refused, read with the broken column shielded, or read to
   the values PyArrow reads; a file without a row fails the law
+- `parquet_testing_data`: 67 files of the same corpus's `data/`. Every column
+  reads to PyArrow's cells through the row and the columnar reader, or is
+  refused for the reason listed in `laws/data_laws.hirsel`
+- `damaged_files_read_alike_or_are_refused`: with any one byte of a small file
+  damaged, both readers refuse it or return the same cells within the test's
+  memory limit
 - `hybrid_streams_read_by_the_format_grammar`: a reference decoder written
   from the Parquet Encodings grammar agrees with `hybrid_decode` on generated
   mixed RLE and bit-packed streams from a foreign writer and from this

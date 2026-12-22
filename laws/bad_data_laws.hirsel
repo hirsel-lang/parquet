@@ -112,18 +112,6 @@ fn read_mapped_cells(data: Bytes, skip: Option[String]) -> Result[List[List[Cell
     Ok(out)
 }
 
-fn hex_of(b: Bytes) -> String {
-    let digits = "0123456789abcdef"
-    let mut s = string.new()
-    for x in b {
-        let hi: u64 = int.widen(x / 16)
-        let lo: u64 = int.widen(x % 16)
-        string.push(mut s, string.slice(digits, hi, hi + 1))
-        string.push(mut s, string.slice(digits, lo, lo + 1))
-    }
-    s
-}
-
 fn check_bad_row(d: Dir, r: BadRow) -> Result[(), String] waits {
     let mut path = string.from(BAD_ROOT)
     string.push(mut path, r.path)
@@ -182,7 +170,9 @@ fn check_bad_row(d: Dir, r: BadRow) -> Result[(), String] waits {
                 }
                 let ok = match (cols[0][0], cols[1][0]) {
                     (Octets(m), Octets(v)) => {
-                        hex_of(m) == metadata && list.len(v) == len && std.crc32.hash(v) == crc
+                        std.hex.encode(m) == metadata
+                            && list.len(v) == len
+                            && std.crc32.hash(v) == crc
                     },
                     _ => false,
                 }

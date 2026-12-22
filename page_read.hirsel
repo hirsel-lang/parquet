@@ -131,7 +131,51 @@ fn parse_page_header(b: Bytes, mut at: u64) -> Result[Header, Fault] {
     Ok(take h)
 }
 
+// A gzip page may hold several members, which decode to one body.
+fn gunzip(data: Bytes, plain: u64, mut out: Bytes) -> Result[(), Fault] {
+    let entry = list.len(out)
+    list.reserve(mut out, plain)
+    match std.flate.decode(mut out, std.flate.Gzip, data, plain) {
+        Ok(()) => return Ok(()),
+        Error(std.flate.Data(std.flate.TrailingData(_))) => (),
+        Error(_) => return Error(corrupt("gzip page")),
+    }
+    let mut d = std.flate.decoder(std.flate.Gzip)
+    let mut at = 0u64
+    while at < list.len(data) {
+        std.flate.next_member(mut d)
+        let room = plain - (list.len(out) - entry)
+        match std.flate.decode_step_bounded(mut d, mut out, data, at, list.len(data), room) {
+            Ok(step) if step.stop == std.flate.Done => {
+                at += step.consumed
+            },
+            _ => return Error(corrupt("gzip page")),
+        }
+    }
+    Ok(())
+}
+
+// Where a V2 page's definition levels start and end in its stored bytes. Repetition levels of a
+// flat column are all zero, but some writers store them.
+fn level_range(field: Field, h: Header) -> Result[(u64, u64), Fault] {
+    if h.kind != DataV2 {
+        return Ok((0, 0))
+    }
+    let lead = h.rep_bytes + h.def_bytes
+    if lead > h.stored || lead > h.plain {
+        return Error(corrupt("V2 level size"))
+    }
+    if !field.nullable && h.def_bytes != 0 {
+        return Error(corrupt("levels in a required column"))
+    }
+    Ok((h.rep_bytes, lead))
+}
+
 fn decompress_into(codec: u64, data: Bytes, plain: u64, mut out: Bytes) -> Result[(), Fault] {
+    // A page of nulls has an empty body, which writers store without compressing it.
+    if list.len(data) == 0 && plain == 0 {
+        return Ok(())
+    }
     let before = list.len(out)
     match codec {
         0 => list.append(mut out, data),
@@ -140,11 +184,7 @@ fn decompress_into(codec: u64, data: Bytes, plain: u64, mut out: Bytes) -> Resul
             list.append(mut out, decoded)
         },
         2 => {
-            list.reserve(mut out, plain)
-            match std.flate.decode(mut out, std.flate.Gzip, data, plain) {
-                Ok(()) => (),
-                Error(_) => return Error(corrupt("gzip page")),
-            }
+            gunzip(data, plain, mut out)?
         },
         6 => {
             list.reserve(mut out, plain)
@@ -759,27 +799,10 @@ fn decode_chunk_raw32(
                 if h.values > rows - decoded {
                     return Error(corrupt("page value count"))
                 }
-                let is_v2 = h.kind == DataV2
-                let mut lead = 0u64
-                if is_v2 {
-                    if h.rep_bytes != 0 {
-                        return Error(Unsupported(string.from("repetition levels")))
-                    }
-                    lead = h.def_bytes
-                    if lead > h.stored || lead > h.plain {
-                        return Error(corrupt("V2 level size"))
-                    }
-                    if !field.nullable && lead != 0 {
-                        return Error(corrupt("levels in a required column"))
-                    }
-                }
+                let (levels, lead) = level_range(field, h)?
                 budget -= h.plain
                 let data_plain = h.plain - lead
-                let need_decomp = if is_v2 {
-                    h.compressed && info.codec != 0
-                } else {
-                    info.codec != 0
-                }
+                let need_decomp = info.codec != 0 && (h.kind == DataV1 || h.compressed)
                 // Direct decompress into `raw` for non-nullable PLAIN pages!
                 if !field.nullable && h.encoding == 0 && data_plain == h.values * 4 {
                     check_page_nulls(field, h, h.values, h.values)?
@@ -801,7 +824,7 @@ fn decode_chunk_raw32(
                     decoded += h.values
                     continue
                 }
-                let levels_view = list.slice(stored, 0, lead)
+                let levels_view = list.slice(stored, levels, lead)
                 let rest_view = list.slice(stored, lead, h.stored)
                 let body = if need_decomp {
                     list.clear(mut page_buf)
@@ -971,27 +994,10 @@ fn decode_chunk_raw64(
                 if h.values > rows - decoded {
                     return Error(corrupt("page value count"))
                 }
-                let is_v2 = h.kind == DataV2
-                let mut lead = 0u64
-                if is_v2 {
-                    if h.rep_bytes != 0 {
-                        return Error(Unsupported(string.from("repetition levels")))
-                    }
-                    lead = h.def_bytes
-                    if lead > h.stored || lead > h.plain {
-                        return Error(corrupt("V2 level size"))
-                    }
-                    if !field.nullable && lead != 0 {
-                        return Error(corrupt("levels in a required column"))
-                    }
-                }
+                let (levels, lead) = level_range(field, h)?
                 budget -= h.plain
                 let data_plain = h.plain - lead
-                let need_decomp = if is_v2 {
-                    h.compressed && info.codec != 0
-                } else {
-                    info.codec != 0
-                }
+                let need_decomp = info.codec != 0 && (h.kind == DataV1 || h.compressed)
                 // Direct decompress into `raw` for non-nullable PLAIN pages!
                 if !field.nullable && h.encoding == 0 && data_plain == h.values * 8 {
                     check_page_nulls(field, h, h.values, h.values)?
@@ -1011,7 +1017,7 @@ fn decode_chunk_raw64(
                     decoded += h.values
                     continue
                 }
-                let levels_view = list.slice(stored, 0, lead)
+                let levels_view = list.slice(stored, levels, lead)
                 let rest_view = list.slice(stored, lead, h.stored)
                 let body = if need_decomp {
                     list.clear(mut page_buf)
@@ -1177,28 +1183,11 @@ fn decode_chunk_bool(
                 if h.values > rows - decoded {
                     return Error(corrupt("page value count"))
                 }
-                let is_v2 = h.kind == DataV2
-                let mut lead = 0u64
-                if is_v2 {
-                    if h.rep_bytes != 0 {
-                        return Error(Unsupported(string.from("repetition levels")))
-                    }
-                    lead = h.def_bytes
-                    if lead > h.stored || lead > h.plain {
-                        return Error(corrupt("V2 level size"))
-                    }
-                    if !field.nullable && lead != 0 {
-                        return Error(corrupt("levels in a required column"))
-                    }
-                }
+                let (levels, lead) = level_range(field, h)?
                 budget -= h.plain
                 let data_plain = h.plain - lead
-                let need_decomp = if is_v2 {
-                    h.compressed && info.codec != 0
-                } else {
-                    info.codec != 0
-                }
-                let levels_view = list.slice(stored, 0, lead)
+                let need_decomp = info.codec != 0 && (h.kind == DataV1 || h.compressed)
+                let levels_view = list.slice(stored, levels, lead)
                 let rest_view = list.slice(stored, lead, h.stored)
                 let body = if need_decomp {
                     list.clear(mut page_buf)
@@ -1368,28 +1357,11 @@ fn decode_chunk_var(
                 if h.values > rows - decoded {
                     return Error(corrupt("page value count"))
                 }
-                let is_v2 = h.kind == DataV2
-                let mut lead = 0u64
-                if is_v2 {
-                    if h.rep_bytes != 0 {
-                        return Error(Unsupported(string.from("repetition levels")))
-                    }
-                    lead = h.def_bytes
-                    if lead > h.stored || lead > h.plain {
-                        return Error(corrupt("V2 level size"))
-                    }
-                    if !field.nullable && lead != 0 {
-                        return Error(corrupt("levels in a required column"))
-                    }
-                }
+                let (levels, lead) = level_range(field, h)?
                 budget -= h.plain
                 let data_plain = h.plain - lead
-                let need_decomp = if is_v2 {
-                    h.compressed && info.codec != 0
-                } else {
-                    info.codec != 0
-                }
-                let levels_view = list.slice(stored, 0, lead)
+                let need_decomp = info.codec != 0 && (h.kind == DataV1 || h.compressed)
+                let levels_view = list.slice(stored, levels, lead)
                 let rest_view = list.slice(stored, lead, h.stored)
                 let body = if need_decomp {
                     list.clear(mut page_buf)

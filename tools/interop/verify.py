@@ -4,6 +4,8 @@
 `check DIR` checks the Hirsel-written fixtures with both readers and an
 independent page walk, and checks the Hirsel reader's dumps of the foreign
 files against PyArrow's own reading of them.
+`corpus SUITE` writes the cells PyArrow reads from each flat column of
+SUITE/data into SUITE/expected, for laws/data_laws.hirsel.
 """
 
 import base64
@@ -592,6 +594,63 @@ def check(root):
     check_foreign(root)
 
 
+# --- Upstream corpus --------------------------------------------------------
+
+FLAT_PHYSICAL = {"BOOLEAN", "INT32", "INT64", "FLOAT", "DOUBLE", "BYTE_ARRAY"}
+FLAT_CONVERTED = {"NONE", "UTF8", "JSON", "ENUM", "TIMESTAMP_MICROS",
+                  *(f"{sign}INT_{bits}" for sign in ("", "U") for bits in (8, 16, 32, 64))}
+# PyArrow 22 ends the column at the first empty page. data/empty_data_pages.md gives the values.
+DESCRIBED = {name: "int64\ti1\ti2\ti3\n"
+             for name in ("empty_data_pages_v1.parquet", "empty_data_pages_v2.parquet")}
+
+
+def cell_text(value):
+    match value:
+        case None:
+            return "-"
+        case bool() | int():
+            return f"i{int(value)}"
+        case float() if math.isnan(value):
+            return "f9221120237041090560"  # Hirsel has one NaN
+        case float():
+            return f"f{struct.unpack('<Q', struct.pack('<d', value))[0]}"
+        case str():
+            return "b" + value.encode().hex()
+        case bytes():
+            return "b" + value.hex()
+        case dt.datetime():
+            return f"i{micros(value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc))}"
+    raise AssertionError(type(value))
+
+
+def corpus(suite):
+    out = suite / "expected"
+    out.mkdir(exist_ok=True)
+    for path in sorted((suite / "data").glob("*.parquet")):
+        text = DESCRIBED.get(path.name)
+        if text is None:
+            text = ""
+            try:
+                parquet = pq.ParquetFile(path)
+            except OSError as error:
+                print(f"{path.name}: PyArrow refuses it: {error}")
+                (out / f"{path.name}.txt").write_text(text)
+                continue
+            for index in range(parquet.metadata.num_columns):
+                column = parquet.metadata.schema.column(index)
+                if (column.max_repetition_level or "." in column.path
+                        or column.physical_type not in FLAT_PHYSICAL
+                        or column.converted_type not in FLAT_CONVERTED):
+                    continue
+                try:
+                    cells = parquet.read(columns=[column.path]).column(0).to_pylist()
+                except OSError as error:
+                    print(f"{path.name} {column.path}: PyArrow refuses it: {error}")
+                    continue
+                text += "\t".join([column.path, *map(cell_text, cells)]) + "\n"
+        (out / f"{path.name}.txt").write_text(text)
+
+
 if __name__ == "__main__":
     mode, directory = sys.argv[1], Path(sys.argv[2])
-    {"generate": generate, "check": check}[mode](directory)
+    {"generate": generate, "check": check, "corpus": corpus}[mode](directory)

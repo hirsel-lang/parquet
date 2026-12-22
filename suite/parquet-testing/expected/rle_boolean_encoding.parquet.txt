@@ -1,0 +1,1 @@
+datatype_boolean	i1	i0	-	i1	i1	i0	i0	i1	i1	i1	i0	i0	i1	i1	i0	-	i1	i1	i0	i0	i1	i1	i0	-	i1	i1	i0	i0	i1	i1	i1	i0	i0	i0	i0	i1	i1	i0	-	i1	i1	i0	i0	i1	i1	i1	i0	i0	-	i1	i1	i0	i0	i1	i1	i1	i0	i1	i1	i0	-	i1	i1	i0	i0	i1	i1	i1

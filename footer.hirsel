@@ -961,9 +961,11 @@ fn parse_footer(size: u64, footer_at: u64, meta: Bytes, l: Limits) -> Result[Fil
                 return Error(corrupt("column chunk without a data page"))
             }
             let offset = match c.dict_at {
-                Some(d) if d >= 4 && d < data_at => d,
+                // Some writers store zero for "no dictionary", or for "no data page" in an
+                // empty chunk.
+                None | Some(0) => data_at,
+                Some(d) if d >= 4 && (d < data_at || c.values == 0) => d,
                 Some(_) => return Error(corrupt("dictionary offset")),
-                _ => data_at,
             }
             if offset < 4
                 || offset > footer_at
