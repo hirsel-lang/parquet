@@ -277,7 +277,7 @@ fn join_error_fault(je: JoinError) -> FaultMsg {
 
 fn worker_down_fault(take opt: Option[FaultMsg]) -> Fault {
     match opt {
-        Some(take fm) => unpack_fault(take fm),
+        Some(take fm) => unpack_fault(fm),
         None => Shape(string.from("worker exited unexpectedly")),
     }
 }
@@ -313,7 +313,7 @@ fn run_supervised_worker[X: cross, R: cross](take sup: SupervisedInit[X, R]) wai
     let opt = match task.spawn_unit(tasks, bytes worker_budget, take init, worker) {
         Ok(take h) => match task.join(take h) {
             Ok(()) => None,
-            Error(take je) => Some(join_error_fault(take je)),
+            Error(take je) => Some(join_error_fault(je)),
         },
         Error((cap, take back)) => {
             if cap.available > PAR_MIN_WORKER_BYTES + 4096 {
@@ -321,7 +321,7 @@ fn run_supervised_worker[X: cross, R: cross](take sup: SupervisedInit[X, R]) wai
                 match task.spawn_unit(tasks, bytes retry, take back, worker) {
                     Ok(take h) => match task.join(take h) {
                         Ok(()) => None,
-                        Error(take je) => Some(join_error_fault(take je)),
+                        Error(take je) => Some(join_error_fault(je)),
                     },
                     Error(_) => None,
                 }
@@ -621,7 +621,7 @@ fn gen_write_worker[T: codec, C: shareable + cross](take init: GenWriteInit[T, C
     let mut tbl = match table::[T](comp, group_rows) {
         Ok(take t) => take t,
         Error(take f) => {
-            let msg = pack_fault(take f)
+            let msg = pack_fault(f)
             loop {
                 match conn.receive(rx) {
                     Ok(g) => {
@@ -677,7 +677,7 @@ fn gen_write_worker[T: codec, C: shareable + cross](take init: GenWriteInit[T, C
                 }
             },
             Error(take f) => {
-                let _ = conn.send(tx, GenWriteErr(worker_id, g, pack_fault(take f)))
+                let _ = conn.send(tx, GenWriteErr(worker_id, g, pack_fault(f)))
             },
         }
     }
@@ -896,7 +896,7 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
                         list.push(mut idle, w)
                         if g < first_err_idx {
                             first_err_idx = g
-                            first_err = Some(unpack_fault(take fm))
+                            first_err = Some(unpack_fault(fm))
                         }
                     },
                     Ok(GenWriteDown(_, take opt)) => {
@@ -924,7 +924,7 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
                             list.push(mut idle, w)
                             if g < first_err_idx {
                                 first_err_idx = g
-                                first_err = Some(unpack_fault(take fm))
+                                first_err = Some(unpack_fault(fm))
                             }
                         },
                         Ok(GenWriteDown(_, take opt)) => {
@@ -1628,7 +1628,7 @@ fn poll_parallel_writer(mut w: ParallelWriter) {
                         w.seq_done_cols[seq] += 1
                     },
                     Ok(ColWriteDown(_, take opt)) => {
-                        err_msg = Some(col_write_down_message(take opt))
+                        err_msg = Some(col_write_down_message(opt))
                         break
                     },
                     Error(Capacity(_)) => {
@@ -1661,7 +1661,7 @@ fn wait_one_parallel_writer(mut w: ParallelWriter) waits {
                 w.seq_done_cols[seq] += 1
             },
             Ok(ColWriteDown(_, take opt)) => {
-                err_msg = Some(col_write_down_message(take opt))
+                err_msg = Some(col_write_down_message(opt))
             },
             Error(e) => {
                 err_msg = Some(
@@ -2899,7 +2899,7 @@ fn fold_worker[T: codec, C: shareable + cross, A: cross](take init: FoldInit[T, 
     let layout = match layout_of(codec) {
         Ok(take l) => take l,
         Error(take f) => {
-            let msg = pack_fault(take f)
+            let msg = pack_fault(f)
             loop {
                 match conn.receive(rx) {
                     Ok(take gsh) => {
@@ -2936,7 +2936,7 @@ fn fold_worker[T: codec, C: shareable + cross, A: cross](take init: FoldInit[T, 
                 }
             },
             Error(take f) => {
-                if let Error(_) = conn.send(tx, FoldErr(worker_id, pidx, pack_fault(take f))) {
+                if let Error(_) = conn.send(tx, FoldErr(worker_id, pidx, pack_fault(f))) {
                     break
                 }
             },
@@ -3156,7 +3156,7 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
                         list.push(mut idle, w)
                         if pidx < first_err_idx {
                             first_err_idx = pidx
-                            first_err = Some(unpack_fault(take fm))
+                            first_err = Some(unpack_fault(fm))
                         }
                     },
                     Ok(FoldDown(_, take opt)) => {
@@ -3186,7 +3186,7 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
                             list.push(mut idle, w)
                             if pidx < first_err_idx {
                                 first_err_idx = pidx
-                                first_err = Some(unpack_fault(take fm))
+                                first_err = Some(unpack_fault(fm))
                             }
                         },
                         Ok(FoldDown(_, take opt)) => {
@@ -3367,7 +3367,7 @@ fn wire_read_worker[T: codec](take init: WireInit) waits {
     let layout = match layout_of(codec) {
         Ok(take l) => take l,
         Error(take f) => {
-            let msg = pack_fault(take f)
+            let msg = pack_fault(f)
             loop {
                 match conn.receive(rx) {
                     Ok(take gsh) => {
@@ -3396,7 +3396,7 @@ fn wire_read_worker[T: codec](take init: WireInit) waits {
                 }
             },
             Error(take f) => {
-                if let Error(_) = conn.send(tx, WireErr(worker_id, pidx, pack_fault(take f))) {
+                if let Error(_) = conn.send(tx, WireErr(worker_id, pidx, pack_fault(f))) {
                     break
                 }
             },
@@ -3615,7 +3615,7 @@ pub fn read_rows_parallel[T: codec](
                         list.push(mut idle, w)
                         if pidx < first_err_idx {
                             first_err_idx = pidx
-                            first_err = Some(unpack_fault(take fm))
+                            first_err = Some(unpack_fault(fm))
                         }
                     },
                     Ok(WireDown(_, take opt)) => {
@@ -3643,7 +3643,7 @@ pub fn read_rows_parallel[T: codec](
                             list.push(mut idle, w)
                             if pidx < first_err_idx {
                                 first_err_idx = pidx
-                                first_err = Some(unpack_fault(take fm))
+                                first_err = Some(unpack_fault(fm))
                             }
                         },
                         Ok(WireDown(_, take opt)) => {
@@ -3811,7 +3811,7 @@ fn batch_read_worker(take init: BatchInit) waits {
         let (take cols, kept) = match group_cells(meta, gsh) {
             Ok(take d) => take d,
             Error(take flt) => {
-                if let Error(_) = conn.send(tx, BatchErr(worker_id, pidx, pack_fault(take flt))) {
+                if let Error(_) = conn.send(tx, BatchErr(worker_id, pidx, pack_fault(flt))) {
                     break
                 }
                 continue
@@ -4017,7 +4017,7 @@ pub fn read_groups_parallel(
                         list.push(mut idle, w)
                         if pidx < first_err_idx {
                             first_err_idx = pidx
-                            first_err = Some(unpack_fault(take fm))
+                            first_err = Some(unpack_fault(fm))
                         }
                     },
                     Ok(BatchDown(_, take opt)) => {
@@ -4045,7 +4045,7 @@ pub fn read_groups_parallel(
                             list.push(mut idle, w)
                             if pidx < first_err_idx {
                                 first_err_idx = pidx
-                                first_err = Some(unpack_fault(take fm))
+                                first_err = Some(unpack_fault(fm))
                             }
                         },
                         Ok(BatchDown(_, take opt)) => {
@@ -4169,7 +4169,7 @@ fn col_group_write_worker[C: shareable + cross](take init: ColGroupWriteInit[C])
                 }
             },
             Error(take f) => {
-                let _ = conn.send(tx, GenWriteErr(worker_id, g, pack_fault(take f)))
+                let _ = conn.send(tx, GenWriteErr(worker_id, g, pack_fault(f)))
             },
         }
     }
@@ -4394,7 +4394,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                         list.push(mut idle, w)
                         if g < first_err_idx {
                             first_err_idx = g
-                            first_err = Some(unpack_fault(take fm))
+                            first_err = Some(unpack_fault(fm))
                         }
                     },
                     Ok(GenWriteDown(_, take opt)) => {
@@ -4422,7 +4422,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                             list.push(mut idle, w)
                             if g < first_err_idx {
                                 first_err_idx = g
-                                first_err = Some(unpack_fault(take fm))
+                                first_err = Some(unpack_fault(fm))
                             }
                         },
                         Ok(GenWriteDown(_, take opt)) => {
@@ -4681,7 +4681,7 @@ fn col_slice_write_worker(take init: ColSliceWriteInit) waits {
             }
         }
         if let Some(take f) = take range_err {
-            let _ = conn.send(tx, ColSliceErr(worker_id, g, pack_fault(take f)))
+            let _ = conn.send(tx, ColSliceErr(worker_id, g, pack_fault(f)))
             continue
         }
         list.clear(mut out)
@@ -5036,7 +5036,7 @@ pub fn write_columns_parallel(
                         list.push(mut idle, w)
                         if g < first_err_idx {
                             first_err_idx = g
-                            first_err = Some(unpack_fault(take fm))
+                            first_err = Some(unpack_fault(fm))
                         }
                     },
                     Ok(ColSliceDown(_, take opt)) => {
@@ -5061,7 +5061,7 @@ pub fn write_columns_parallel(
                             list.push(mut idle, w)
                             if g < first_err_idx {
                                 first_err_idx = g
-                                first_err = Some(unpack_fault(take fm))
+                                first_err = Some(unpack_fault(fm))
                             }
                         },
                         Ok(ColSliceDown(_, take opt)) => {
@@ -5295,7 +5295,7 @@ fn col_fold_worker[C: shareable + cross, A: cross](take init: ColFoldInit[C, A])
                 }
             },
             Error(take f) => {
-                if let Error(_) = conn.send(tx, FoldErr(worker_id, pidx, pack_fault(take f))) {
+                if let Error(_) = conn.send(tx, FoldErr(worker_id, pidx, pack_fault(f))) {
                     break
                 }
             },
@@ -5501,7 +5501,7 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
                         list.push(mut idle, w)
                         if pidx < first_err_idx {
                             first_err_idx = pidx
-                            first_err = Some(unpack_fault(take fm))
+                            first_err = Some(unpack_fault(fm))
                         }
                     },
                     Ok(FoldDown(_, take opt)) => {
@@ -5531,7 +5531,7 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
                             list.push(mut idle, w)
                             if pidx < first_err_idx {
                                 first_err_idx = pidx
-                                first_err = Some(unpack_fault(take fm))
+                                first_err = Some(unpack_fault(fm))
                             }
                         },
                         Ok(FoldDown(_, take opt)) => {

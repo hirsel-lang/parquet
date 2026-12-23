@@ -366,7 +366,7 @@ fn json_leaf(
         None => Missing,
         Some(body) => Chars(json_text(s, expr, at, body, mut w.pos)?),
     }
-    visit(leaf_name(path), shown, "json", Text, optional, take value)
+    visit(leaf_name(path), shown, "json", Text, optional, value)
 }
 
 fn take_tag_of(raw: Option[Bytes], mut w: Walk, count: u32) -> Result[Option[u32], Fault] {
@@ -401,7 +401,7 @@ fn walk_expr(
             encoding,
             kind,
             optional,
-            take value,
+            value,
         )
     }
     if op == 14 && expr[next] == 3 {
@@ -421,7 +421,7 @@ fn walk_expr(
             "bytes",
             Blob,
             optional,
-            take value,
+            value,
         )
     }
     if op == 14 || op == 15 {
@@ -454,7 +454,7 @@ fn walk_expr(
                 "presence",
                 Bool,
                 true,
-                take present,
+                present,
             )?
         }
         let inner = if expr[next] == 16 {
@@ -477,7 +477,7 @@ fn walk_expr(
             "tag",
             Text,
             optional,
-            take label,
+            label,
         )?
         if tag != Some(1u32) {
             walk_expr(s, expr, next, raw, mut w, child(path, "Ok.0"), None, true, visit)?
