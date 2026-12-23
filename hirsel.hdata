@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/parquet",
-    version: "2.0.1",
+    version: "2.0.2",
     min_hirsel: "0.5.1",
     description: Some("Typed Apache Parquet reading and writing derived from codec declarations."),
     topics: Some(["parquet", "columnar", "storage", "analytics", "codec"]),
@@ -24,10 +24,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/bitpack",
                 major: 1,
-                root: "sha256:b6d1d3d7d874d5b52da18e06d1849a47140833cc071ba9ae295b9b292e9f1eb5",
+                root: "sha256:e6b28211153315640fa2714d25e006781507a5a3558fdad70bd1ad792d6a1ef4",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/bitpack",
-                    rev: "5ff00efa6d3eda4a9b9acc9011947a9250e8f645",
+                    rev: "1f33848e7f2552d5308958957f74b801f6893886",
                     reference: None,
                     dir: None,
                 ),
