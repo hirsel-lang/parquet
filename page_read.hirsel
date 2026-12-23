@@ -171,6 +171,16 @@ fn level_range(field: Field, h: Header) -> Result[(u64, u64), Fault] {
     Ok((h.rep_bytes, lead))
 }
 
+fn snappy_fault(fault: snappy.Fault) -> Fault {
+    match fault {
+        Truncated => Truncated,
+        LengthOverflow => corrupt("snappy length overflow"),
+        OutputLimit => corrupt("snappy length differs from its page header"),
+        InvalidOffset => corrupt("snappy copy offset"),
+        LengthMismatch => corrupt("snappy output differs from its declared length"),
+    }
+}
+
 fn decompress_into(codec: u64, data: Bytes, plain: u64, mut out: Bytes) -> Result[(), Fault] {
     // A page of nulls has an empty body, which writers store without compressing it.
     if list.len(data) == 0 && plain == 0 {
@@ -180,7 +190,11 @@ fn decompress_into(codec: u64, data: Bytes, plain: u64, mut out: Bytes) -> Resul
     match codec {
         0 => list.append(mut out, data),
         1 => {
-            let decoded = snappy_decode(data, plain)?
+            let declared = snappy.declared_length(data) ?=> |e| snappy_fault(e)
+            if declared != plain {
+                return Error(corrupt("snappy length differs from its page header"))
+            }
+            let decoded = snappy.decode(data, plain) ?=> |e| snappy_fault(e)
             list.append(mut out, decoded)
         },
         2 => {

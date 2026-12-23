@@ -2,15 +2,21 @@
 // Snappy and Parquet formats, from the rows each law writes, or from a
 // brute-force evaluation over those rows; never from the reader under test.
 
+fn decode_page(data: Bytes, plain: u64) -> Result[Bytes, Fault] {
+    let mut out: Bytes = list.new()
+    decompress_into(1, data, plain, mut out)?
+    Ok(take out)
+}
+
 @test
 pub fn snappy_streams_decode_by_the_format() -> Result[(), String] {
     // 12 = varint length; 0x08 = literal of 3; 0x15 = copy-1 of 9 at offset 3.
-    let one = snappy_decode([0x0cu8, 0x08, 0x61, 0x62, 0x63, 0x15, 0x03], 12) ?=> |_| "copy-1"
+    let one = decode_page([0x0cu8, 0x08, 0x61, 0x62, 0x63, 0x15, 0x03], 12) ?=> |_| "copy-1"
     if one != string.as_bytes("abcabcabcabc") {
         return Error("copy-1 output")
     }
     // 0x0e 0x02 0x00 = copy-2 of 4 at offset 2 (overlapping).
-    let two = snappy_decode([0x07u8, 0x08, 0x78, 0x79, 0x7a, 0x0e, 0x02, 0x00], 7) ?=> |_| "copy-2"
+    let two = decode_page([0x07u8, 0x08, 0x78, 0x79, 0x7a, 0x0e, 0x02, 0x00], 7) ?=> |_| "copy-2"
     if two != string.as_bytes("xyzyzyz") {
         return Error("copy-2 output")
     }
@@ -21,8 +27,18 @@ pub fn snappy_streams_decode_by_the_format() -> Result[(), String] {
         list.push(mut plain, int.narrow(k + 32))
         list.push(mut long, int.narrow(k + 32))
     }
-    if snappy_decode(long, 61) ?=> |_| "long literal" != plain {
+    if decode_page(long, 61) ?=> |_| "long literal" != plain {
         return Error("long literal output")
+    }
+    let mut out: Bytes = [17]
+    for plain in [11u64, 13u64] {
+        match decompress_into(1, [12u8, 8], plain, mut out) {
+            Error(Corrupt(reason)) if reason == "snappy length differs from its page header" => (),
+            _ => return Error("page length must be checked before decoding the body"),
+        }
+        if out != [17u8] {
+            return Error("a refused page changed the output")
+        }
     }
     // An offset past the output, an offset of zero, a declared length other
     // than the page's and a literal past the input are all refused.
@@ -35,7 +51,7 @@ pub fn snappy_streams_decode_by_the_format() -> Result[(), String] {
         ([0x05u8, 0x10u8, 0x61u8, 0x62u8], 5u64),
     ]
     for (stream, size) in malformed {
-        if let Ok(_) = snappy_decode(stream, size) {
+        if let Ok(_) = decode_page(stream, size) {
             return Error("a malformed stream decoded")
         }
     }
