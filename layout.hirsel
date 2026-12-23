@@ -2,7 +2,8 @@
 // shredding of a codec-encoded value into one cell per column.
 //
 // A record field is `path.name`, a tuple element `path.i`, a sum's chosen
-// variant name is Text at `path.$tag` with payloads at `path.Variant.j`, a
+// variant name is Text at `path.$tag` with payloads at `path.Variant.j` or
+// `path.Variant.field` for named arguments, a
 // Result's tag at `path.$tag` with payloads at `path.Ok.0` and
 // `path.Error.0`. An Option of a scalar is a nullable column at the same path;
 // an Option of a composite adds a Bool `path.$present` (and an Option of an
@@ -12,7 +13,7 @@
 // The JSON form keeps every value exact: u64 and i64 are decimal strings,
 // NaN and infinities are "NaN", "Infinity" and "-Infinity", Bytes is base64,
 // Option is {"None":[]} or {"Some":[v]}, Result is {"Ok":[v]} or
-// {"Error":[v]}, a sum variant is {"Name":[payload...]}, a tuple is an
+// {"Error":[v]}, a variant is {"Name":[...]} or {"Name":{"field":...}}, a tuple is an
 // array, a map an array of [key, value] arrays and a record an object.
 
 /// One flat column of a codec layout: its column name, the Hirsel type text
@@ -198,8 +199,7 @@ fn json_atom(op: u8, raw: Bytes, mut pos: u64, mut out: std.json.Builder) -> Res
     Ok(())
 }
 
-fn entry_name(s: std.codec.Schema, def: u64, name_at: u64) -> Result[String, Fault] {
-    let body = std.codec.schema_definition(s, def)
+fn entry_name(body: Bytes, name_at: u64) -> Result[String, Fault] {
     let n = std.codec.schema_word(body, name_at)
     match string.view_utf8(list.slice(body, name_at + 4, name_at + 4 + n)) {
         Some(name) => Ok(clone(name)),
@@ -208,7 +208,7 @@ fn entry_name(s: std.codec.Schema, def: u64, name_at: u64) -> Result[String, Fau
 }
 
 fn json_step(
-    s: std.codec.Schema,
+    body: Bytes,
     raw: Bytes,
     step: std.codec_walk.Step,
     mut frames: List[JsonFrame],
@@ -233,8 +233,8 @@ fn json_step(
                 JRecord => std.json.end_object(mut out),
             }
         },
-        Field(def, name_at) => {
-            std.json.builder_key(mut out, entry_name(s, def, name_at)?)
+        Field(_, name_at) => {
+            std.json.builder_key(mut out, entry_name(body, name_at)?)
             return Ok(())
         },
         _ => {
@@ -273,6 +273,17 @@ fn json_step(
                         Group(_) => JArray,
                         Pairs(_) => JMap(false),
                         Record(_, _) => JRecord,
+                        Variant(_, name_at, _) => {
+                            let (live, named) = entry_flags(body[name_at - 1], true)?
+                            if !live {
+                                return Error(Decode)
+                            }
+                            if named {
+                                JRecord
+                            } else {
+                                JParts
+                            }
+                        },
                         _ => JParts,
                     }
                     let opens = if opened == JParts {
@@ -287,7 +298,12 @@ fn json_step(
                     match opened {
                         JArray => std.json.begin_array(mut out),
                         JMap(_) => std.json.begin_array(mut out),
-                        JRecord => std.json.begin_object(mut out),
+                        JRecord => {
+                            std.json.begin_object(mut out)
+                            if let Variant(_, name_at, _) = step {
+                                std.json.builder_key(mut out, entry_name(body, name_at)?)
+                            }
+                        },
                         JParts => {
                             std.json.begin_object(mut out)
                             match step {
@@ -301,10 +317,10 @@ fn json_step(
                                     },
                                 ),
                                 Variant(
-                                    def,
+                                    _,
                                     name_at,
                                     _,
-                                ) => jopen(mut out, entry_name(s, def, name_at)?),
+                                ) => jopen(mut out, entry_name(body, name_at)?),
                                 _ => return Error(bad()),
                             }
                         },
@@ -334,6 +350,7 @@ fn json_text(
     let mut out = std.json.builder()
     let mut frames: List[JsonFrame] = list.new()
     let mut depth = 0u64
+    let empty = b""
     let walked = std.codec_walk.walk(
         s,
         expr,
@@ -341,7 +358,12 @@ fn json_text(
         raw,
         mut pos,
         scoped fn(step: std.codec_walk.Step) -> Result[(), Fault] {
-            json_step(s, raw, step, mut frames, mut depth, mut out)
+            let body = match step {
+                Variant(def, _, _) => std.codec.schema_definition(s, def),
+                Field(def, _) => std.codec.schema_definition(s, def),
+                _ => view empty,
+            }
+            json_step(body, raw, step, mut frames, mut depth, mut out)
         },
     )
     match walked {
@@ -513,16 +535,78 @@ fn walk_expr(
             return json_leaf(s, expr, at, shown, raw, mut w, path, optional, visit)
         }
         list.push(mut w.active, id)
-        walk_definition(s, id, shown, raw, mut w, path, optional, visit)?
+        walk_definition(
+            s,
+            id,
+            std.codec.schema_definition(s, id),
+            shown,
+            raw,
+            mut w,
+            path,
+            optional,
+            visit,
+        )?
         let _ = list.pop(mut w.active)
         return Ok(())
     }
     Error(bad())
 }
 
+fn entry_flags(marker: u8, sum: bool) -> Result[(bool, bool), Fault] {
+    match marker {
+        0 => Ok((true, false)),
+        1 => Ok((false, false)),
+        2 if sum => Ok((true, true)),
+        3 if sum => Ok((false, true)),
+        _ => Error(Unsupported("codec entry marker \(marker)")),
+    }
+}
+
+type CodecEntry {
+    live: bool,
+    named: bool,
+    name: String,
+    width: u64,
+}
+
+fn next_entry(def: Bytes, mut field: u64) -> Result[CodecEntry, Fault] {
+    let sum = def[0] == 1
+    let (live, named) = entry_flags(def[field], sum)?
+    field += 1
+    let name = std.codec.take_string(def, mut field) ?=> |_| Decode
+    let width = if sum {
+        let n = std.codec.schema_word(def, field)
+        field += 4
+        n
+    } else {
+        1u64
+    }
+    Ok(CodecEntry(live, named, name: take name, width))
+}
+
+fn next_argument(def: Bytes, mut field: u64, named: bool) -> Result[(String, u64), Fault] {
+    let label = if named {
+        std.codec.take_string(def, mut field) ?=> |_| Decode
+    } else {
+        ""
+    }
+    let at = field
+    field = std.codec.schema_next(def, at)
+    Ok((take label, at))
+}
+
+fn argument_path(path: String, entry: CodecEntry, label: String, index: u64) -> String {
+    if entry.named {
+        child(path, "\(entry.name).\(label)")
+    } else {
+        child(path, "\(entry.name).\(index)")
+    }
+}
+
 fn walk_definition(
     s: std.codec.Schema,
     id: u64,
+    def: Bytes,
     shown: String,
     raw: Option[Bytes],
     mut w: Walk,
@@ -530,7 +614,6 @@ fn walk_definition(
     optional: bool,
     visit: Visit,
 ) -> Result[(), Fault] {
-    let def = std.codec.schema_definition(s, id)
     if def[0] == 2 {
         return walk_expr(s, def, 1, raw, mut w, path, Some(clone(shown)), optional, visit)
     }
@@ -546,47 +629,37 @@ fn walk_definition(
     }
     let mut field = 5u64
     for i in 0u64 .. n {
-        let live = def[field] == 0
-        let mut label = field + 1
-        let name = std.codec.take_string(def, mut label) ?=> |_| bad()
-        field = label
-        if !sum {
-            if live {
-                let p = child(path, name)
-                if !option.is_some(raw) {
-                    if let Some(d) = std.codec.schema_default(s, id, name) {
-                        let _ = map.insert(mut w.defaults, clone(p), clone(d))
-                    }
-                }
-                walk_expr(s, def, field, raw, mut w, p, None, optional, visit)?
-            }
-            field = std.codec.schema_next(def, field)
-            continue
-        }
-        let width = std.codec.schema_word(def, field)
-        field += 4
+        let entry = next_entry(def, mut field)?
         let picked = selected == Some(int.narrow(i))
         if picked {
-            if !live {
+            if !entry.live {
                 return Error(bad())
             }
-            visit(child(path, "$tag"), clone(shown), "tag", Text, optional, Chars(clone(name)))?
+            visit(
+                child(path, "$tag"),
+                clone(shown),
+                "tag",
+                Text,
+                optional,
+                Chars(clone(entry.name)),
+            )?
         }
-        for j in 0u64 .. width {
-            if live && (selected == None || picked) {
-                walk_expr(
-                    s,
-                    def,
-                    field,
-                    raw,
-                    mut w,
-                    child(path, "\(name).\(j)"),
-                    None,
-                    true,
-                    visit,
-                )?
+        for j in 0u64 .. entry.width {
+            let (label, at) = next_argument(def, mut field, entry.named)?
+            if !entry.live || (selected != None && !picked) {
+                continue
             }
-            field = std.codec.schema_next(def, field)
+            let p = if sum {
+                argument_path(path, entry, label, j)
+            } else {
+                child(path, entry.name)
+            }
+            if !sum && !option.is_some(raw) {
+                if let Some(d) = std.codec.schema_default(s, id, entry.name) {
+                    let _ = map.insert(mut w.defaults, clone(p), clone(d))
+                }
+            }
+            walk_expr(s, def, at, raw, mut w, p, None, sum || optional, visit)?
         }
     }
     Ok(())
@@ -883,20 +956,17 @@ fn compile_shred_expr(
             let mut field = 5u64
             let mut all_ok = true
             for _ in 0u64 .. n {
-                let live = def[field] == 0
-                let mut label = field + 1
-                let Ok(name) = std.codec.take_string(def, mut label) else {
+                let Ok(entry) = next_entry(def, mut field) else {
                     all_ok = false
                     break
                 }
-                field = label
-                if live {
+                if entry.live {
                     if !compile_shred_expr(
                         s,
                         def,
                         field,
                         l,
-                        child(path, name),
+                        child(path, entry.name),
                         false,
                         mut active,
                         mut ops,

@@ -65,8 +65,8 @@ pairs.
 A value's codec description maps to flat columns as follows:
 
 - A record field is `path.name` and a tuple element is `path.i`.
-- A sum writes its variant name as Text at `path.$tag`, with payloads at
-  `path.Variant.j`. A `Result` uses `path.$tag` with `path.Ok.0` and
+- A sum writes its variant name as Text at `path.$tag`, with positional arguments at
+  `path.Variant.j` and named arguments at `path.Variant.field`. A `Result` uses `path.$tag` with `path.Ok.0` and
   `path.Error.0`.
 - An `Option` of a scalar, `Bytes`, list or map is a nullable column at the
   same path. An `Option` of a tuple or record adds a Bool `path.$present`, and
@@ -74,7 +74,8 @@ A value's codec description maps to flat columns as follows:
 - `Bytes` is Blob and unit is Text `"null"`.
 - Lists, maps and recursive types are one JSON Text column. The JSON keeps
   every value exact: 64-bit integers as decimal strings, NaN and the
-  infinities as strings, `Bytes` as base64, and sums as `{"Name":[...]}`.
+  infinities as strings, `Bytes` as base64, and positional variants as `{"Name":[...]}`.
+  Named variants use `{"Name":{"field":...}}` even for a single field.
 
 Integer widths are kept: a `u16` field is a `Uint(16)` column, stored as INT32
 with the UINT_16 logical type.

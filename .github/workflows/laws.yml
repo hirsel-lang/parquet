@@ -21,8 +21,9 @@ jobs:
       allow: '{".":"Tasks"}'
       # Tests run in fresh directories, so the suite reads its corpus through a bound fixture.
       tests: . --grant Tasks --grant Fs --fixture suite=suite
-      floors: '{". --grant Tasks --grant Fs --fixture suite=suite": 40}'
+      floors: '{". --grant Tasks --grant Fs --fixture suite=suite": 41}'
       required: |
+        hirsel.ai/parquet@2/parquet/variant_arguments_keep_their_names_and_tag_numbers
         hirsel.ai/parquet@2/parquet/a_smaller_declared_type_reads_only_its_columns
         hirsel.ai/parquet@2/parquet/bitpack_and_hybrid_roundtrip_all_widths_0_through_32
         hirsel.ai/parquet@2/parquet/bounded_parts_preserve_every_row_and_footer

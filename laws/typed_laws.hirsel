@@ -484,3 +484,202 @@ pub fn evolution_widens_and_refuses_by_rule() -> Result[(), String] {
         _ => Error("a null read as a required u16"),
     }
 }
+
+// Sum definition with two tombstones and three live tags. The two Pair
+// fields have the same type so interchanging their values would still decode.
+fn variant_definition() -> Bytes {
+    let mut def = b"\x01\x05\x00\x00\x00"
+    list.append(mut def, b"\x01\x04\x00\x00\x00Gone\x01\x00\x00\x00\x03")
+    list.append(
+        mut def,
+        b"\x02\x04\x00\x00\x00Pair\x02\x00\x00\x00\x01\x00\x00\x00x\x03\x01\x00\x00\x00y\x03",
+    )
+    list.append(mut def, b"\x03\x04\x00\x00\x00Lost\x01\x00\x00\x00\x03\x00\x00\x00old\x03")
+    list.append(mut def, b"\x02\x04\x00\x00\x00Solo\x01\x00\x00\x00\x01\x00\x00\x00v\x03")
+    list.append(mut def, b"\x00\x03\x00\x00\x00Pos\x01\x00\x00\x00\x03")
+    take def
+}
+
+fn variant_cells(
+    s: std.codec.Schema,
+    def: Bytes,
+    mut l: Layout,
+    raw: Option[Bytes],
+) -> Result[List[Cell], Fault] {
+    let mut w = Walk(pos: 0, active: list.new(), defaults: map.new())
+    let mut cells: List[Cell] = list.new()
+    for _ in l.leaves {
+        list.push(mut cells, Missing)
+    }
+    walk_definition(
+        s,
+        0,
+        def,
+        "Choice",
+        raw,
+        mut w,
+        "v",
+        false,
+        scoped fn(
+            path: String,
+            shown: String,
+            encoding: String,
+            kind: Kind,
+            opt: bool,
+            cell: Cell,
+        ) -> Result[(), Fault] {
+            if option.is_some(raw) {
+                let Some(i) = map.get(l.by_path, path) else {
+                    return Error(Shape(clone(path)))
+                }
+                cells[clone(i)] = clone(cell)
+            } else {
+                let _ = map.insert(mut l.by_path, clone(path), list.len(l.leaves))
+                list.push(
+                    mut l.leaves,
+                    Leaf(
+                        path: clone(path),
+                        type_text: clone(shown),
+                        encoding: clone(encoding),
+                        kind: clone(kind),
+                        nullable: opt,
+                    ),
+                )
+            }
+            Ok(())
+        },
+    )?
+    Ok(take cells)
+}
+
+fn variant_json(s: std.codec.Schema, def: Bytes, text: String) -> Result[Bytes, String] {
+    let mut out: Bytes = list.new()
+    std.json.decode(
+        text,
+        scoped fn(t: String, mut k: std.json.Cursor) -> Result[(), std.json.Error] {
+            json_definition(s, def, t, mut k, mut out, 0) ?=> |_| Depth
+            Ok(())
+        },
+    )
+        ?=> |_| "variant JSON"
+    Ok(take out)
+}
+
+@test
+pub fn variant_arguments_keep_their_names_and_tag_numbers() -> Result[(), String] {
+    let s = std.codec.restore_schema(b"\x03\x00\x00\x00\x00\x03", []) ?=> |_| "scalar schema"
+    let def = variant_definition()
+    let mut l = Layout(root: "v", leaves: [], by_path: map.new(), versions: [], defaults: map.new())
+    let _ = variant_cells(s, def, mut l, None) ?=> |_| "layout"
+    let paths = ["v.$tag", "v.Pair.x", "v.Pair.y", "v.Solo.v", "v.Pos.0"]
+    if list.len(l.leaves) != 5 {
+        return Error("tombstone column")
+    }
+    for i in 0u64 .. 5 {
+        if l.leaves[i].path != paths[i]
+            || l.leaves[i].nullable != (i != 0)
+            || l.leaves[i].kind
+                != (
+                    if i == 0 {
+                        Text
+                    } else {
+                        Uint(8)
+                    }
+                ) {
+            return Error("column \(i)")
+        }
+    }
+    let raw = [b"\x01\x00\x00\x00\x07\x09", b"\x03\x00\x00\x00\x0b", b"\x04\x00\x00\x00\x0d"]
+    let want: List[
+        List[Cell],
+    ] = [
+        [Chars("Pair"), Unsigned(7), Unsigned(9), Missing, Missing],
+        [Chars("Solo"), Missing, Missing, Unsigned(11), Missing],
+        [Chars("Pos"), Missing, Missing, Missing, Unsigned(13)],
+    ]
+    let json = ["{\"Pair\":{\"x\":7,\"y\":9}}", "{\"Solo\":{\"v\":11}}", "{\"Pos\":[13]}"]
+    let events: List[
+        List[std.codec_walk.Step],
+    ] = [
+        [
+            Variant(0, 20, 1),
+            Record(0, 2),
+            Field(0, 32),
+            Scalar(3, 4),
+            Field(0, 38),
+            Scalar(3, 5),
+            Close,
+            Close,
+        ],
+        [Variant(0, 66, 1), Record(0, 1), Field(0, 78), Scalar(3, 4), Close, Close],
+        [Variant(0, 85, 1), Scalar(3, 4), Close],
+    ]
+    let mut cols = columns(l)
+    list.push(mut cols, Column(name: "json", kind: Text, nullable: false))
+    let mut w = writer(take cols, Uncompressed, 3) ?=> |_| "writer"
+    for r in 0u64 .. 3 {
+        let cells = variant_cells(s, def, mut l, Some(clone(raw[r]))) ?=> |_| "shred"
+        let mut frames: List[JsonFrame] = list.new()
+        let mut depth = 0u64
+        let mut out = std.json.builder()
+        for step in events[r] {
+            json_step(def, raw[r], step, mut frames, mut depth, mut out) ?=> |_| "JSON write"
+        }
+        for cell in cells {
+            push_cell(mut w, cell)
+        }
+        push_text(mut w, std.json.finish_builder(take out))
+    }
+    let data = finish(take w)
+    let f = whole(data) ?=> |_| "open"
+    let p = plan(f, everything()) ?=> |_| "plan"
+    let b = read_group(f, p, 0, data, [], limits()) ?=> |_| "read"
+    if b.rows != 3 {
+        return Error("rows")
+    }
+    for r in 0u64 .. 3 {
+        let mut cells: List[Cell] = list.new()
+        for i in 0u64 .. 5 {
+            if !same_cell(b.columns[i][r], want[r][i]) {
+                return Error("row \(r) column \(i)")
+            }
+            list.push(mut cells, clone(b.columns[i][r]))
+        }
+        let row = Row(cells: take cells, under: map.new())
+        let mut active: List[u64] = list.new()
+        let mut out: Bytes = list.new()
+        build_definition(l, s, def, row, "v", mut active, mut out) ?=> |_| "assemble"
+        if out != raw[r] {
+            return Error("wire \(r)")
+        }
+        let Chars(text) = b.columns[5][r] else {
+            return Error("missing JSON")
+        }
+        if text != json[r] || variant_json(s, def, text)? != raw[r] {
+            return Error("JSON \(r)")
+        }
+    }
+    for removed in [b"\x00\x00\x00\x00\x01", b"\x02\x00\x00\x00\x01"] {
+        if let Ok(_) = variant_cells(s, def, mut l, Some(clone(removed))) {
+            return Error("removed tag")
+        }
+    }
+    for invalid in [
+        "{\"Gone\":[1]}",
+        "{\"Lost\":{\"old\":1}}",
+        "{\"Solo\":[11]}",
+        "{\"Solo\":{\"x\":11}}",
+        "{\"Pair\":{\"x\":7,\"x\":9}}",
+        "{\"Pos\":{\"v\":13}}",
+    ] {
+        if let Ok(_) = variant_json(s, def, invalid) {
+            return Error("accepted \(invalid)")
+        }
+    }
+    let mut unknown = clone(def)
+    unknown[44] = 4
+    match variant_cells(s, unknown, mut l, None) {
+        Error(Unsupported(msg)) if msg == "codec entry marker 4" => Ok(()),
+        _ => Error("unknown marker"),
+    }
+}

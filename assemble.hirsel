@@ -249,7 +249,7 @@ fn build_expr(
             return json_cell(s, expr, at, row_cell(l, row, path)?, path, mut out)
         }
         list.push(mut active, id)
-        build_definition(l, s, id, row, path, mut active, mut out)?
+        build_definition(l, s, std.codec.schema_definition(s, id), row, path, mut active, mut out)?
         let _ = list.pop(mut active)
         Ok(())
     } else {
@@ -260,13 +260,12 @@ fn build_expr(
 fn build_definition(
     l: Layout,
     s: std.codec.Schema,
-    id: u64,
+    def: Bytes,
     row: Row,
     path: String,
     mut active: List[u64],
     mut out: Bytes,
 ) -> Result[(), Fault] {
-    let def = std.codec.schema_definition(s, id)
     if def[0] == 2 {
         return build_expr(l, s, def, 1, row, path, mut active, mut out)
     }
@@ -274,12 +273,9 @@ fn build_definition(
     if def[0] == 0 {
         let mut field = 5u64
         for _ in 0u64 .. n {
-            let live = def[field] == 0
-            let mut label = field + 1
-            let name = std.codec.take_string(def, mut label) ?=> |_| Decode
-            field = label
-            if live {
-                let p = child(path, name)
+            let entry = next_entry(def, mut field)?
+            if entry.live {
+                let p = child(path, entry.name)
                 match map.get(l.defaults, p) {
                     Some(d) if !has_bound_under(row, p) => list.append(mut out, d),
                     _ => build_expr(l, s, def, field, row, p, mut active, mut out)?,
@@ -297,21 +293,25 @@ fn build_definition(
     }
     let mut field = 5u64
     for i in 0u64 .. n {
-        let live = def[field] == 0
-        let mut label = field + 1
-        let name = std.codec.take_string(def, mut label) ?=> |_| Decode
-        field = label
-        let width = std.codec.schema_word(def, field)
-        field += 4
-        let picked = live && name == chosen
+        let entry = next_entry(def, mut field)?
+        let picked = entry.live && entry.name == chosen
         if picked {
             std.codec.put_tag(mut out, int.narrow(i))
         }
-        for j in 0u64 .. width {
+        for j in 0u64 .. entry.width {
+            let (label, at) = next_argument(def, mut field, entry.named)?
             if picked {
-                build_expr(l, s, def, field, row, child(path, "\(name).\(j)"), mut active, mut out)?
+                build_expr(
+                    l,
+                    s,
+                    def,
+                    at,
+                    row,
+                    argument_path(path, entry, label, j),
+                    mut active,
+                    mut out,
+                )?
             }
-            field = std.codec.schema_next(def, field)
         }
         if picked {
             return Ok(())
@@ -436,8 +436,7 @@ fn json_text_of(text: String, mut c: std.json.Cursor) -> Result[String, Fault] {
     Ok(take s)
 }
 
-// One tagged JSON object {"Name":[payload...]}: `body` gets the name and
-// the payload array.
+// One tagged JSON object with an array or object payload.
 fn json_tagged(
     text: String,
     mut c: std.json.Cursor,
@@ -483,6 +482,87 @@ fn json_payload(
         return Error(Decode)
     }
     Ok(())
+}
+
+fn json_fields(
+    s: std.codec.Schema,
+    def: Bytes,
+    names: List[String],
+    types: List[u64],
+    text: String,
+    mut c: std.json.Cursor,
+    mut out: Bytes,
+    depth: u64,
+) -> Result[(), Fault] {
+    let count = json_members(
+        text,
+        mut c,
+        scoped fn(i: u64, key: String, t: String, mut k: std.json.Cursor) -> Result[(), Fault] {
+            if i >= list.len(names) || names[i] != key {
+                return Error(Decode)
+            }
+            json_into(s, def, types[i], t, mut k, mut out, depth + 1)
+        },
+    )?
+    if count != list.len(names) {
+        return Error(Decode)
+    }
+    Ok(())
+}
+
+fn json_definition(
+    s: std.codec.Schema,
+    def: Bytes,
+    text: String,
+    mut c: std.json.Cursor,
+    mut out: Bytes,
+    depth: u64,
+) -> Result[(), Fault] {
+    let n = std.codec.schema_word(def, 1)
+    if def[0] == 0 {
+        let mut names: List[String] = list.new()
+        let mut types: List[u64] = list.new()
+        let mut field = 5u64
+        for _ in 0u64 .. n {
+            let entry = next_entry(def, mut field)?
+            if entry.live {
+                list.push(mut names, clone(entry.name))
+                list.push(mut types, field)
+            }
+            field = std.codec.schema_next(def, field)
+        }
+        return json_fields(s, def, names, types, text, mut c, mut out, depth)
+    }
+    json_tagged(
+        text,
+        mut c,
+        scoped fn(key: String, t: String, mut k: std.json.Cursor) -> Result[(), Fault] {
+            let mut field = 5u64
+            for i in 0u64 .. n {
+                let entry = next_entry(def, mut field)?
+                let picked = entry.live && entry.name == key
+                let mut names: List[String] = list.new()
+                let mut types: List[u64] = list.new()
+                for _ in 0u64 .. entry.width {
+                    let (label, at) = next_argument(def, mut field, entry.named)?
+                    if picked {
+                        list.push(mut types, at)
+                        if entry.named {
+                            list.push(mut names, take label)
+                        }
+                    }
+                }
+                if picked {
+                    std.codec.put_tag(mut out, int.narrow(i))
+                    if entry.named {
+                        return json_fields(s, def, names, types, t, mut k, mut out, depth + 1)
+                    }
+                    return json_payload(s, def, types, t, mut k, mut out, depth)
+                }
+            }
+            Error(Decode)
+        },
+    )
 }
 
 fn json_into(
@@ -681,69 +761,7 @@ fn json_into(
             if def[0] == 2 {
                 return json_into(s, def, 1, text, mut c, mut out, depth + 1)
             }
-            let n = std.codec.schema_word(def, 1)
-            // Each live entry: its name, its tag and the offsets of its types.
-            let mut names: List[String] = list.new()
-            let mut tags: List[u32] = list.new()
-            let mut types: List[List[u64]] = list.new()
-            let mut field = 5u64
-            for i in 0u64 .. n {
-                let live = def[field] == 0
-                let mut label = field + 1
-                let name = std.codec.take_string(def, mut label) ?=> |_| Decode
-                field = label
-                let width = if def[0] == 0 {
-                    1u64
-                } else {
-                    let w = std.codec.schema_word(def, field)
-                    field += 4
-                    w
-                }
-                let mut offsets: List[u64] = list.with_capacity(width)
-                for _ in 0u64 .. width {
-                    list.push(mut offsets, field)
-                    field = std.codec.schema_next(def, field)
-                }
-                if live {
-                    list.push(mut names, take name)
-                    list.push(mut tags, int.narrow(i))
-                    list.push(mut types, take offsets)
-                }
-            }
-            if def[0] == 0 {
-                let count = json_members(
-                    text,
-                    mut c,
-                    scoped fn(
-                        i: u64,
-                        key: String,
-                        t: String,
-                        mut k: std.json.Cursor,
-                    ) -> Result[(), Fault] {
-                        if i >= list.len(names) || names[i] != key {
-                            return Error(Decode)
-                        }
-                        json_into(s, def, types[i][0], t, mut k, mut out, depth + 1)
-                    },
-                )?
-                if count != list.len(names) {
-                    return Error(Decode)
-                }
-            } else {
-                json_tagged(
-                    text,
-                    mut c,
-                    scoped fn(key: String, t: String, mut k: std.json.Cursor) -> Result[(), Fault] {
-                        for i in 0u64 .. list.len(names) {
-                            if names[i] == key {
-                                std.codec.put_tag(mut out, tags[i])
-                                return json_payload(s, def, types[i], t, mut k, mut out, depth)
-                            }
-                        }
-                        Error(Decode)
-                    },
-                )?
-            }
+            json_definition(s, def, text, mut c, mut out, depth)?
         },
         _ => return Error(Decode),
     }
@@ -928,15 +946,12 @@ fn compile_fast_assemble_expr(
         let n = std.codec.schema_word(def, 1)
         let mut field = 5u64
         for _ in 0u64 .. n {
-            let live = def[field] == 0
-            let mut label = field + 1
-            let Ok(name) = std.codec.take_string(def, mut label) else {
+            let Ok(entry) = next_entry(def, mut field) else {
                 let _ = list.pop(mut active)
                 return false
             }
-            field = label
-            if live {
-                let p = child(path, name)
+            if entry.live {
+                let p = child(path, entry.name)
                 match map.get(l.defaults, p) {
                     Some(d) if !has_bound_under_map(under, p) => {
                         list.push(
