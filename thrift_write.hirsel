@@ -347,7 +347,7 @@ fn footer(
 ) {
     let codec_id = match compression {
         PlainPages => 0u64,
-        ZstdPages(_) => 6u64,
+        ZstdPages(_, _) => 6u64,
     }
     footer_codec(mut out, columns, groups, codec_id, count, notes)
 }

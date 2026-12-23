@@ -841,9 +841,10 @@ fn write_page(
     let plain = list.len(payload)
     let stored = match compression {
         PlainPages => take payload,
-        ZstdPages(mut encoder) => {
-            // A raw Zstandard block adds three bytes per 128 KiB, plus frame overhead.
-            let limit = plain + 3 * ((plain + 131071) / 131072) + 32
+        ZstdPages(profile, mut encoder) => {
+            let Some(limit) = std.zstd.encode_bound(profile, plain) else {
+                fail("Zstandard frame exceeds its Parquet page bound")
+            }
             let mut packed: Bytes = list.with_capacity(limit)
             if let Over = std.zstd.encode_bounded(mut encoder, mut packed, payload, limit) {
                 fail("Zstandard frame exceeds its Parquet page bound")
@@ -1651,8 +1652,10 @@ fn write_page_buf(
             list.append(mut out, payload)
             header + plain
         },
-        ZstdPages(mut encoder) => {
-            let limit = plain + 3 * ((plain + 131071) / 131072) + 32
+        ZstdPages(profile, mut encoder) => {
+            let Some(limit) = std.zstd.encode_bound(profile, plain) else {
+                fail("Zstandard frame exceeds its Parquet page bound")
+            }
             list.clear(mut zstd_buf)
             list.reserve(mut zstd_buf, limit)
             if let Over = std.zstd.encode_bounded(mut encoder, mut zstd_buf, payload, limit) {

@@ -19,7 +19,7 @@ pub type Column: send {
 
 pub type Compression: send + key = Uncompressed | Zstd(u8)
 
-type PageCompression = PlainPages | ZstdPages(std.zstd.Encoder)
+type PageCompression = PlainPages | ZstdPages(std.zstd.Profile, std.zstd.Encoder)
 
 pub type Error =
     NoColumns
@@ -235,7 +235,7 @@ pub fn writer(
             }
             let profile = std.zstd.Profile(level: checked, window_log: 18, checksum: true)
             let encoder = std.zstd.try_encoder(profile, 0x7fffffff) ?=> |_| EncoderCapacity
-            ZstdPages(take encoder)
+            ZstdPages(profile, take encoder)
         },
     }
     let mut names: Map[String, bool] = map.new()
@@ -1090,7 +1090,7 @@ fn close_group(mut p: Part) {
     let group = option.unwrap(list.pop(mut p.w.groups))
     let codec_id = match p.w.compression {
         PlainPages => 0u64,
-        ZstdPages(_) => 6u64
+        ZstdPages(_, _) => 6u64
     }
     row_group_codec(mut p.metadata, p.w.columns, group, codec_id)
     p.groups += 1

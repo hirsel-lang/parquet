@@ -1307,7 +1307,7 @@ fn col_write_worker(take init: ColWriteInit) waits {
             let checked = option.unwrap(std.zstd.checked_level(lv))
             let profile = std.zstd.Profile(level: checked, window_log: 18, checksum: true)
             let encoder = result.unwrap(std.zstd.try_encoder(profile, 0x7fffffff))
-            ZstdPages(take encoder)
+            ZstdPages(profile, take encoder)
         },
     }
     let mut page_buf: Bytes = list.new()
@@ -4650,7 +4650,7 @@ fn col_slice_write_worker(take init: ColSliceWriteInit) waits {
             let checked = option.unwrap(std.zstd.checked_level(lv))
             let profile = std.zstd.Profile(level: checked, window_log: 18, checksum: true)
             let encoder = result.unwrap(std.zstd.try_encoder(profile, 0x7fffffff))
-            ZstdPages(take encoder)
+            ZstdPages(profile, take encoder)
         },
     }
     let mut cols: List[Shared[ColumnInput]] = list.with_capacity(num_cols)

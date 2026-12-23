@@ -33,8 +33,9 @@ pub fn zstd_levels_outside_the_encoder_domain_refuse_the_writer() -> Result[(), 
 }
 
 // A Zstd page stores one zstd frame after its header, and that frame decodes to the
-// exact plain payload at every legal level. The payload repeats a 16-byte stride, so a
-// working encoder also stores fewer bytes than it was given.
+// exact plain payload at every legal level. The first payload repeats a 16-byte stride, so a
+// working encoder also stores fewer bytes than it was given. An empty payload and one with
+// nothing to compress, longer than a 128 KiB block, must still fit the page's frame bound.
 fn stride_payload() -> Bytes {
     let mut payload: Bytes = list.new()
     for i in 0u64 .. 512 {
@@ -43,11 +44,30 @@ fn stride_payload() -> Bytes {
     take payload
 }
 
+fn noise_payload() -> Bytes {
+    let mut payload: Bytes = list.new()
+    let mut x = 1u32
+    for _ in 0u64 .. 131073 {
+        x ^= x << 13
+        x ^= x >> 17
+        x ^= x << 5
+        list.push(mut payload, int.narrow(x & 255))
+    }
+    take payload
+}
+
 @test
 pub fn zstd_pages_decode_to_their_plain_payload() -> Result[(), String] {
-    let payload = stride_payload()
-    // Parquet PLAIN BYTE_ARRAY starts with its four-byte little-endian length (512).
-    let mut expected = b"\x00\x02\x00\x00"
+    check_zstd_pages(stride_payload(), true)?
+    check_zstd_pages(b"", false)?
+    check_zstd_pages(noise_payload(), false)
+}
+
+fn check_zstd_pages(payload: Bytes, shrinks: bool) -> Result[(), String] {
+    // Parquet PLAIN BYTE_ARRAY starts with its four-byte little-endian length.
+    let mut expected: Bytes = list.new()
+    let word: u32 = int.narrow(list.len(payload))
+    list.put_word_le(mut expected, word)
     list.append(mut expected, payload)
     for level in 1u64 .. 20 {
         let mut w = result.unwrap(writer(one_column(), Zstd(int.narrow(level)), 1))
@@ -63,11 +83,13 @@ pub fn zstd_pages_decode_to_their_plain_payload() -> Result[(), String] {
         if at + 4 > end {
             return Error("a Zstd page must store a zstd frame")
         }
-        if end - at >= list.len(expected) {
+        if shrinks && end - at >= list.len(expected) {
             return Error("a Zstd page must store fewer bytes than a repetitive payload")
         }
         let mut plain: Bytes = list.new()
-        if let Error(_) = std.zstd.decode(mut plain, list.slice(file, at, end), 4096, 1 << 20) {
+        if let Error(
+            _,
+        ) = std.zstd.decode(mut plain, list.slice(file, at, end), list.len(expected), 1 << 20) {
             return Error("a Zstd page frame must decode")
         }
         if plain != expected {
