@@ -526,7 +526,7 @@ pub fn parallel_reads_handle_complex_wide_and_evolution(tasks: Tasks) -> Result[
         if i == 160 {
             row.id = 70000
         }
-        append(mut t_big, take row) ?=> |_| "append t_big"
+        append(mut t_big, row) ?=> |_| "append t_big"
     }
     let big_bytes = table_finish(take t_big)
     let bf = open(big_bytes, limits()) ?=> |_| "open big"

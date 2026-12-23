@@ -2779,7 +2779,7 @@ fn fold_group_local[T, C, A](
                     let mut at = 0u64
                     for _ in 0u64 .. cnt {
                         let v = std.codec.take_with(batch_raw, mut at, codec) ?=> |_| Decode
-                        step(mut acc, take v, ctx)
+                        step(mut acc, v, ctx)
                     }
                     if at != cnt * stride {
                         return Error(Decode)
@@ -2808,7 +2808,7 @@ fn fold_group_local[T, C, A](
                     let mut at = 0u64
                     for _ in 0u64 .. cnt {
                         let v = std.codec.take_with(batch_raw, mut at, codec) ?=> |_| Decode
-                        step(mut acc, take v, ctx)
+                        step(mut acc, v, ctx)
                     }
                     if at != total {
                         return Error(Decode)
@@ -2828,7 +2828,7 @@ fn fold_group_local[T, C, A](
                 let mut at = 0u64
                 for _ in 0u64 .. cnt {
                     let v = std.codec.take_with(batch_raw, mut at, codec) ?=> |_| Decode
-                    step(mut acc, take v, ctx)
+                    step(mut acc, v, ctx)
                 }
                 if at != list.len(batch_raw) {
                     return Error(Decode)
@@ -2851,7 +2851,7 @@ fn fold_group_local[T, C, A](
                 if at != list.len(raw) {
                     return Error(Decode)
                 }
-                step(mut acc, take v, ctx)
+                step(mut acc, v, ctx)
             }
         }
         return Ok(take acc)
@@ -2875,7 +2875,7 @@ fn fold_group_local[T, C, A](
         list.clear(mut active)
         build_expr(layout, schema, root, 0, row, "", mut active, mut raw)?
         let v = std.codec.decode(codec, raw) ?=> |_| Decode
-        step(mut acc, take v, ctx)
+        step(mut acc, v, ctx)
     }
     Ok(take acc)
 }
