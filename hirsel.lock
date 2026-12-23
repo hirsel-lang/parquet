@@ -11,7 +11,7 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/parquet@2", LockRow(
             kind: Member(
-                version: "2.0.2",
+                version: "2.0.3",
                 dir: ".",
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/snappy@1", "std@1"],

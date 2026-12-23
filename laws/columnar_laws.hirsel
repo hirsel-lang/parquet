@@ -1319,11 +1319,6 @@ pub fn wide_dictionary_width_16_roundtrips_serial_and_parallel(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Regression laws: large uncompressed multi-MB parallel writes, wide schemas,
-// and worker panic / Capacity termination (no deadlock, accurate Fault).
-// ---------------------------------------------------------------------------
-
 type BigPlainCtx: shareable + cross {
     group_rows: u64,
     num_cols: u64,

@@ -27,8 +27,6 @@ from thrift.transport.TTransport import TMemoryBuffer
 
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
 
-# --- Hirsel-written flat fixtures ------------------------------------------
-
 FIELDS = (
     ("event_us", "event_alt", pa.timestamp("us", tz="UTC"), "TIMESTAMP WITH TIME ZONE"),
     ("u", "u_alt", pa.uint64(), "UBIGINT"),
@@ -321,8 +319,6 @@ def check_zstd_levels(root):
     print("zstd levels 1..19: every nonempty group decodes in DuckDB and PyArrow")
 
 
-# --- Hirsel typed table -----------------------------------------------------
-
 def shipment(i):
     """The columns of tools/interop/main.hirsel's shipment(i), derived by hand
     from the layout rules in layout.hirsel."""
@@ -391,8 +387,6 @@ def check_typed(path):
     print("typed.parquet: 100 typed rows in 3 streamed groups agree in PyArrow and DuckDB, "
           "including sum tags, Result payloads and JSON lists")
 
-
-# --- Foreign files read by Hirsel ------------------------------------------
 
 FOREIGN_SCHEMA = pa.schema([
     pa.field("id", pa.uint64(), nullable=False),
@@ -593,8 +587,6 @@ def check(root):
     check_typed(root / "typed.parquet")
     check_foreign(root)
 
-
-# --- Upstream corpus --------------------------------------------------------
 
 FLAT_PHYSICAL = {"BOOLEAN", "INT32", "INT64", "FLOAT", "DOUBLE", "BYTE_ARRAY"}
 FLAT_CONVERTED = {"NONE", "UTF8", "JSON", "ENUM", "TIMESTAMP_MICROS",

@@ -411,10 +411,6 @@ fn send_group_to_worker(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Packed cross payloads for parallel write
-// ---------------------------------------------------------------------------
-
 type EncodedGroups: shareable + cross {
     bytes: Bytes,
     group_rows: List[u64],
@@ -571,10 +567,6 @@ fn validate_compression(c: Compression) -> Result[(), Fault] {
         },
     }
 }
-
-// ---------------------------------------------------------------------------
-// Parallel typed write: write_groups_parallel
-// ---------------------------------------------------------------------------
 
 type GenWriteInit[T, C: shareable + cross]: cross {
     worker_id: u64,
@@ -1106,10 +1098,6 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
     }
     Ok(total_rows)
 }
-
-// ---------------------------------------------------------------------------
-// Streaming ParallelWriter & ParallelTable[T]
-// ---------------------------------------------------------------------------
 
 type ColSchemaPack: shareable + cross {
     names_bytes: Bytes,
@@ -2177,10 +2165,6 @@ pub fn table_finish_parallel[T](take t: ParallelTable[T]) -> Bytes waits {
     finish_parallel(take writer)
 }
 
-// ---------------------------------------------------------------------------
-// Packed cross payloads for parallel read
-// ---------------------------------------------------------------------------
-
 fn pack_cell_bin(mut out: Bytes, c: Cell) {
     match c {
         Missing => list.push(mut out, 0u8),
@@ -2713,10 +2697,6 @@ fn typed_columns(meta: UnpackedReadMeta, grp: GroupRawChunks) -> Result[List[Col
     Ok(take cols)
 }
 
-// ---------------------------------------------------------------------------
-// Parallel typed fold: fold_rows_parallel (highest throughput, lowest RSS)
-// ---------------------------------------------------------------------------
-
 type FoldInit[T, C: shareable + cross, A: cross]: cross {
     worker_id: u64,
     meta: Shared[ReadMeta],
@@ -3226,10 +3206,6 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
     Ok(take out)
 }
 
-// ---------------------------------------------------------------------------
-// Parallel typed read: read_rows_parallel & read_all_rows_parallel
-// ---------------------------------------------------------------------------
-
 type WireGroupOut: shareable + cross {
     rows: u64,
     wire: Bytes,
@@ -3730,10 +3706,6 @@ pub fn read_all_rows_parallel[T: codec](
     Ok(take out)
 }
 
-// ---------------------------------------------------------------------------
-// Parallel untyped read: read_groups_parallel
-// ---------------------------------------------------------------------------
-
 type BatchGroupOut: shareable + cross {
     rows: u64,
     data: Bytes,
@@ -4092,10 +4064,6 @@ pub fn read_groups_parallel(
     }
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Parallel zero-copy columnar write: write_column_groups_parallel
-// ---------------------------------------------------------------------------
 
 type ColGroupWriteInit[C: shareable + cross]: cross {
     worker_id: u64,
@@ -4592,10 +4560,6 @@ pub fn write_column_groups_parallel[C: shareable + cross](
     }
     Ok(total_rows)
 }
-
-// ---------------------------------------------------------------------------
-// Parallel zero-copy whole-table columnar write: write_columns_parallel
-// ---------------------------------------------------------------------------
 
 type ColSliceMsg: cross = ColSliceAdd(Shared[ColumnInput]) | ColSliceRun(u64)
 
@@ -5241,10 +5205,6 @@ pub fn write_columns_parallel(
     }
     Ok(written_rows)
 }
-
-// ---------------------------------------------------------------------------
-// Parallel zero-copy columnar fold: fold_column_groups_parallel
-// ---------------------------------------------------------------------------
 
 type ColFoldInit[C: shareable + cross, A: cross]: cross {
     worker_id: u64,

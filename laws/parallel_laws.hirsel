@@ -282,7 +282,6 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
     let data = serial_par_bytes(total_rows, group_rows, comp, list.new())?
     let f = open(data, limits()) ?=> |_| "open"
 
-    // --- Full typed read ---
     let r_full: Reader[ParRow] = reader(f, Exact) ?=> |_| "reader full"
     let p_full = plan(f, typed_query(r_full, None, None)) ?=> |_| "plan full"
     let mut serial_full: List[ParRow] = list.new()
@@ -295,7 +294,6 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
         }
     }
 
-    // --- Projected typed read ---
     let r_proj: Reader[ParProj] = reader(f, Exact) ?=> |_| "reader proj"
     let p_proj = plan(f, typed_query(r_proj, None, None)) ?=> |_| "plan proj"
     let mut serial_proj: List[ParProj] = list.new()
@@ -308,7 +306,6 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
         }
     }
 
-    // --- Predicate-pruned read (prunes early groups, filters boundary group, passes late groups) ---
     let filt = And([Ge("amount", Unsigned(2000)), NotNull("note")])
     let p_pred = plan(f, typed_query(r_full, None, Some(filt))) ?=> |_| "plan pred"
     if list.len(p_pred.skipped) == 0 {
@@ -324,7 +321,6 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
         }
     }
 
-    // --- Untyped batch read with projection + predicate ---
     let p_untyped = plan(
         f,
         Query(
