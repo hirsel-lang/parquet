@@ -296,18 +296,23 @@ fn validate_dict_ids_range(
     if dlen == 0 {
         return Error(corrupt("dictionary index"))
     }
-    if width < 32 && (1u64 << width) <= dlen {
+    if (1u64 << order.min(width, 32u64)) <= dlen {
         return Ok(())
     }
-    let mut mx = 0u32
-    for k in lo .. hi {
-        let id = ids[k]
-        if id > mx {
-            mx = id
+    let limit: Simd[u32, 8] = simd.splat(int.narrow(dlen))
+    let mut k = lo
+    while hi - k >= 8 {
+        let v: Simd[u32, 8] = list.lanes(ids, k)
+        if simd.bitmask(simd.lt(v, limit)) != 0xff {
+            return Error(corrupt("dictionary index"))
         }
+        k += 8
     }
-    if int.widen(mx) >= dlen {
-        return Error(corrupt("dictionary index"))
+    while k < hi {
+        if int.widen(ids[k]) >= dlen {
+            return Error(corrupt("dictionary index"))
+        }
+        k += 1
     }
     Ok(())
 }
@@ -4143,6 +4148,14 @@ fn decode_chunk_var(
                                 if base_id >= 0xffffffffu64 || set >= 0xffffffffu64 - base_id {
                                     return Error(corrupt("dictionary too large"))
                                 }
+                                // Reserve once on the first PLAIN fallback, within the remaining page charges.
+                                if info.codec == 0
+                                    && base_id == orig_dict_len
+                                    && set > 0
+                                    && h.values < rows - decoded {
+                                    let extra = order.min(end - at, order.min(budget, work / 4))
+                                    list.reserve(mut dict_data, bend - start + extra)
+                                }
                                 parse_var_entries(
                                     body,
                                     start,
@@ -4153,7 +4166,7 @@ fn decode_chunk_var(
                                     mut dict_data,
                                     mut dict_offsets,
                                 )?
-                                if !field.nullable {
+                                if set == h.values {
                                     for k in 0u64 .. set {
                                         list.push(mut ids, int.narrow(base_id + k))
                                     }

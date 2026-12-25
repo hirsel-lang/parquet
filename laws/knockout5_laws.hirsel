@@ -1614,6 +1614,144 @@ fn k5_make_wide_table(ncols: u64, nrows: u64) -> (List[Column], List[ColumnInput
 }
 
 @test
+fn mixed_pages_validate_only_live_ids_against_the_original_dictionary() -> Result[(), String] {
+    let mut dict: Bytes = list.new()
+    for value in [b"a", b"b", b"c"] {
+        fz_push_plain_bytes(mut dict, value)
+    }
+    let mut prefix: Bytes = list.new()
+    page_header(mut prefix, list.len(dict), list.len(dict), 3, true, 2)
+    list.append(mut prefix, dict)
+    let data_at = list.len(prefix)
+    for count in [2u64, 3u64] {
+        let mut plain: Bytes = if count == 2 {
+            [2u8, 0, 0, 0, 4, 1]
+        } else {
+            [2u8, 0, 0, 0, 3, 5]
+        }
+        fz_push_plain_bytes(mut plain, b"x")
+        fz_push_plain_bytes(mut plain, b"y")
+        page_header(mut prefix, list.len(plain), list.len(plain), count, false, 0)
+        list.append(mut prefix, plain)
+    }
+    let alphabet: List[String] = ["a", "b", "c"]
+    for width in [2u64, 17u64, 32u64] {
+        for n in [7u64, 8u64, 9u64, 17u64] {
+            let groups = (n + 7) / 8
+            for bad in 0u64 .. n + 1 {
+                let mut ids: List[u32] = list.new()
+                for i in 0u64 .. groups * 8 {
+                    if i == bad || i >= n {
+                        list.push(
+                            mut ids,
+                            if width == 32 {
+                                0xffffffffu32
+                            } else {
+                                3u32
+                            },
+                        )
+                    } else {
+                        list.push(mut ids, int.narrow(i % 3))
+                    }
+                }
+                let mut body: Bytes = [2u8, 0, 0, 0, int.narrow(n * 2), 1, int.narrow(width)]
+                k5_put_varint(mut body, groups * 2 + 1)
+                list.append(mut body, k5_pack_bits_ref(ids, width))
+                let mut chunk = clone(prefix)
+                page_header(mut chunk, list.len(body), list.len(body), n, false, 8)
+                list.append(mut chunk, body)
+                let data = fz_single_col_file(
+                    Column(name: "label", kind: Text, nullable: true),
+                    0,
+                    n + 5,
+                    n + 5,
+                    chunk,
+                    data_at,
+                    Some(0),
+                )
+                let f = open(data, limits()) ?=> |_| "open mixed pages"
+                let p = plan(f, Query(columns: Some(["label"]), groups: None, filter: None))
+                    ?=> |_| "plan mixed pages"
+                let mut l = limits()
+                l.page_bytes = order.max(16u64, list.len(body))
+                let got = read_group(f, p, 0, data, [], l)
+                if bad < n {
+                    fz_expect_corrupt(got, "invalid dictionary id \(bad) at width \(width)")?
+                    continue
+                }
+                let b = got ?=> |_| "valid mixed pages at page limit"
+                let mut want: List[Cell] = [Chars("x"), Chars("y"), Chars("x"), Missing, Chars("y")]
+                for i in 0u64 .. n {
+                    list.push(mut want, Chars(clone(alphabet[i % 3])))
+                }
+                if b.rows != list.len(want) {
+                    return Error("mixed page row count")
+                }
+                for i in 0u64 .. b.rows {
+                    if !same_cell(b.columns[0][i], want[i]) {
+                        return Error("mixed page value at width \(width), row \(i)")
+                    }
+                }
+                l.page_bytes -= 1
+                fz_expect_over(read_group(f, p, 0, data, [], l), "mixed page limit")?
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn disjoint_projection_reads_single_spans_in_projection_order(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let rows = 9216u64
+    let (take schema, take cols) = k5_make_wide_table(9, rows * 4)
+    let data = write_columns(schema, Uncompressed, rows, [], cols) ?=> |_| "write"
+    let f = open(data, limits()) ?=> |_| "open"
+    let p = plan(f, Query(columns: Some(["i_8", "i_0", "i_4"]), groups: None, filter: None))
+        ?=> |_| "plan"
+    let mut pool = open_fold_pool_parallel::[u64, K5MorselAcc](tasks, 4) ?=> |_| "open pool"
+    let got = pool_fold_morsels_batch_io_parallel(
+        mut pool,
+        f,
+        p,
+        limits(),
+        0u64,
+        scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
+            for spans in batches {
+                if list.len(spans) != 1 {
+                    return Error(Shape("disjoint spans require a staging copy"))
+                }
+            }
+            k5_load_batch_from_bytes(data, batches)
+        },
+        k5_fold_morsel_step,
+    )
+    close_fold_pool_parallel(take pool)
+    let parts = got ?=> |_| "disjoint read"
+    if list.len(parts) != 12 {
+        return Error("missing projected columns")
+    }
+    let factors: List[i64] = [9, 1, 5]
+    for k in 0u64 .. list.len(parts) {
+        let start = (k / 3) * rows
+        let mut want = 0i64
+        for r in start .. start + rows {
+            want += (int.narrow(r) : i64) * factors[k % 3] - 500
+        }
+        let counted = if k % 3 == 0 {
+            rows
+        } else {
+            0u64
+        }
+        if parts[k].rows != counted || parts[k].col_hits != 1 || parts[k].i64_sum != want {
+            return Error("wrong group, column or values at slot \(k)")
+        }
+    }
+    Ok(())
+}
+
+@test
 fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[(), String] waits {
     // Regime A: Multi-RG (10 RGs x 8 cols)
     // Regime B: Few-RG wide-column (2 RGs x 32 cols, > 400 KiB per RG -> forces intra-RG sharding!)

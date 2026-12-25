@@ -117,6 +117,47 @@ fn split_weighted_ranges(weights: List[u64], max_shards: u64) -> List[(u64, u64)
     take out
 }
 
+fn split_fold_ranges(
+    weights: List[u64],
+    spans: Spans,
+    target: u64,
+    max_shards: u64,
+) -> List[(u64, u64)] {
+    let ranges = split_weighted_ranges(weights, target)
+    if list.len(ranges) >= max_shards || list.len(ranges) == list.len(weights) {
+        return take ranges
+    }
+    // Spend spare batch slots on gaps that would force a concatenation copy.
+    let mut out: List[(u64, u64)] = list.new()
+    let mut spare = max_shards - list.len(ranges)
+    for (lo, hi) in ranges {
+        let mut start = lo
+        let (off, len) = spans[lo]
+        let mut low = off
+        let mut high = off + len
+        for i in lo + 1 .. hi {
+            let (at, size) = spans[i]
+            let end = at + size
+            if spare > 0
+                && (
+                    (at > high && at - high > PAR_IO_COALESCE_GAP)
+                        || (end < low && low - end > PAR_IO_COALESCE_GAP)
+                ) {
+                list.push(mut out, (start, i))
+                spare -= 1
+                start = i
+                low = at
+                high = end
+            } else {
+                low = order.min(low, at)
+                high = order.max(high, end)
+            }
+        }
+        list.push(mut out, (start, hi))
+    }
+    take out
+}
+
 fn coalesce_sorted_spans(spans: Spans, max_gap: u64) -> Spans {
     let mut sorted: Spans = list.with_capacity(list.len(spans))
     for (off, len) in spans {
@@ -2988,7 +3029,8 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
             let want = (active * 2 + ng - 1) / ng
             let by_sz = grp_raw / PAR_MIN_SHARD_BYTES
             let spg = order.max(1u64, order.min(proj_count, order.min(want, by_sz)))
-            let col_ranges = split_weighted_ranges(weights, spg)
+            let cap = order.min(wave_cap, by_sz)
+            let col_ranges = split_fold_ranges(weights, ranges.spans, spg, cap)
             let nr = list.len(col_ranges)
             let mut slots: List[Option[A]] = list.with_capacity(nr)
             for _ in 0u64 .. nr {
