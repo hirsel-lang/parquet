@@ -147,7 +147,7 @@ def check_pages(path, compressed):
                 payload = data[position + header_len:end]
                 if compressed:
                     frame = zstd.get_frame_parameters(payload)
-                    assert frame.has_checksum, (path, group_index, field.name)
+                    assert not frame.has_checksum, (path, group_index, field.name)
                     assert frame.window_size <= 1 << 18, (path, group_index, field.name)
                     payload = zstd.ZstdDecompressor().decompress(payload)
                 assert len(payload) == header[2]

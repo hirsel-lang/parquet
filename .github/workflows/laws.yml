@@ -21,7 +21,7 @@ jobs:
       allow: '{".":"Tasks"}'
       # Tests run in fresh directories, so the suite reads its corpus through a bound fixture.
       tests: . --grant Tasks --grant Fs --fixture suite=suite
-      floors: '{". --grant Tasks --grant Fs --fixture suite=suite": 45}'
+      floors: '{". --grant Tasks --grant Fs --fixture suite=suite": 48}'
       required: |
         hirsel.ai/parquet@2/parquet/variant_arguments_keep_their_names_and_tag_numbers
         hirsel.ai/parquet@2/parquet/a_smaller_declared_type_reads_only_its_columns
@@ -62,6 +62,9 @@ jobs:
         hirsel.ai/parquet@2/parquet/single_pass_hybrid_u32_range_and_u8_match_grammar_with_offsets
         hirsel.ai/parquet@2/parquet/snappy_streams_decode_by_the_format
         hirsel.ai/parquet@2/parquet/staged_footer_and_payload_require_complete_coverage
+        hirsel.ai/parquet@2/parquet/tier0a_span_index_and_zero_copy_staging_match_naive_oracle
+        hirsel.ai/parquet@2/parquet/tier0b_zstd_decoder_reuse_and_checksum_free_frames_match_oneshot
+        hirsel.ai/parquet@2/parquet/tier0c_late_materialization_and_pruning_match_naive_full_decode_oracle
         hirsel.ai/parquet@2/parquet/typed_values_read_back_as_written
         hirsel.ai/parquet@2/parquet/varlen_dict_bailout_and_plain_fallback_match_row_oracle_and_stats
         hirsel.ai/parquet@2/parquet/wide_dictionary_width_16_roundtrips_serial_and_parallel

@@ -1,0 +1,1810 @@
+// Class-level randomized / property / differential oracle laws for Tier-0A,
+// Tier-0B, and Tier-0C:
+//  - Tier-0A: O(S log S) span index validation + O(log S) lookup + zero-copy
+//    Shared[Bytes] & parallel-IO staging vs naive O(S^2) / serial reference.
+//  - Tier-0B: Reused Zstd decoder across single-frame, multi-frame, skippable,
+//    empty, repetitive, incompressible, and corrupt inputs vs one-shot decode,
+//    plus checksum-free Zstd writer frames across all write paths.
+//  - Tier-0C: Two-stage late materialization + fused short-circuit eval_pred_mask
+//    + dictionary LUT pruning + V1 page stats & ColumnIndex/OffsetIndex pruning
+//    vs an unpruned naive full-decode cell-by-cell reference oracle.
+
+fn t0_next_rng(mut s: u64) -> u64 {
+    s = s ^ (s >> 12)
+    s = s ^ (s << 25)
+    s = s ^ (s >> 27)
+    s
+}
+
+// =========================================================================
+// Tier-0A: Randomized span validation/lookup oracle & zero-copy staging
+// =========================================================================
+
+fn naive_check_spans(size: u64, data_len: u64, spans: Spans) -> bool {
+    if list.len(spans) == 0 {
+        return data_len == size
+    }
+    let mut total = 0u64
+    let n = list.len(spans)
+    for i in 0u64 .. n {
+        let (off, ln) = spans[i]
+        if ln == 0 || off > size || ln > size - off {
+            return false
+        }
+        for j in 0u64 .. i {
+            let (po, pl) = spans[j]
+            if off < po + pl && po < off + ln {
+                return false
+            }
+        }
+        if ln > data_len - total {
+            return false
+        }
+        total += ln
+    }
+    total == data_len
+}
+
+fn naive_span_at(data_len: u64, spans: Spans, offset: u64, length: u64) -> Option[u64] {
+    if list.len(spans) == 0 {
+        if offset <= data_len && length <= data_len - offset {
+            return Some(offset)
+        }
+        return None
+    }
+    let mut at = 0u64
+    for (off, ln) in spans {
+        if offset >= off && offset - off <= ln && length <= ln - (offset - off) {
+            return Some(at + (offset - off))
+        }
+        at += ln
+    }
+    None
+}
+
+fn t0a_fold_step(g: ColumnGroup, _ctx: u64) -> (u64, u64, i64, u64) {
+    let n = group_rows(g)
+    let all_pass = group_all_pass(g)
+    let mask = group_row_mask(g)
+    let id_raw = col_raw_bytes(g, 0)
+    let v_raw = col_raw_bytes(g, 1)
+    let v_val = col_valid(g, 1)
+    let v_has = list.len(v_val) > 0
+    let s_is_dict = match col_layout(g, 2) {
+        DictVarLayout => true,
+        _ => false,
+    }
+    let s_ids = col_dict_ids(g, 2)
+    let s_val = col_valid(g, 2)
+    let s_has = list.len(s_val) > 0
+    let mut rows = 0u64
+    let mut id_sum = 0u64
+    let mut v_sum = 0i64
+    let mut s_bytes = 0u64
+    for r in 0u64 .. n {
+        if all_pass || mask[r] != 0u8 {
+            rows += 1
+            let id_w: u64 = list.word_le(id_raw, r * 8)
+            id_sum += id_w
+            if !v_has || v_val[r] != 0u8 {
+                let w32: u32 = list.word_le(v_raw, r * 4)
+                let sv: i32 = int.truncate(w32)
+                v_sum += int.widen(sv)
+            }
+            if s_is_dict {
+                let did = s_ids[r]
+                if did != 0xffffffffu32 {
+                    s_bytes += col_var_len(g, 2, int.widen(did))
+                }
+            } else if !s_has || s_val[r] != 0u8 {
+                s_bytes += col_var_len(g, 2, r)
+            }
+        }
+    }
+    (rows, id_sum, v_sum, s_bytes)
+}
+
+@test
+pub fn tier0a_span_index_and_zero_copy_staging_match_naive_oracle(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut rng = 0x51a7c0de12345678u64
+
+    // 1. 220 randomized span-set trials (unsorted, adjacent, gapped, overlapping,
+    //    zero-length, out-of-bounds, unmapped-tail) vs naive O(S^2) / linear oracle.
+    for trial in 0u64 .. 220 {
+        let size = 64u64 + (t0_next_rng(mut rng) % 4096)
+        let mode = trial % 7
+        let mut spans: Spans = list.new()
+        let mut total_len = 0u64
+
+        if mode == 0 {
+            // Valid non-overlapping spans (mix of adjacent and gapped), then Fisher-Yates shuffled.
+            let mut cur = t0_next_rng(mut rng) % 16
+            let count = 1u64 + (t0_next_rng(mut rng) % 24)
+            for _ in 0u64 .. count {
+                if cur >= size {
+                    break
+                }
+                let max_l = order.min(size - cur, 128u64)
+                let ln = 1u64 + (t0_next_rng(mut rng) % max_l)
+                list.push(mut spans, (cur, ln))
+                total_len += ln
+                let gap = if t0_next_rng(mut rng) % 3 == 0 {
+                    0u64
+                } else {
+                    1u64 + (t0_next_rng(mut rng) % 24)
+                }
+                cur += ln + gap
+            }
+            // Shuffle order.
+            let n = list.len(spans)
+            for i in 0u64 .. n {
+                let j = i + (t0_next_rng(mut rng) % (n - i))
+                let tmp = spans[i]
+                spans[i] = spans[j]
+                spans[j] = tmp
+            }
+        } else if mode == 1 {
+            // Purely adjacent partition of [0, size), shuffled.
+            let mut cur = 0u64
+            while cur < size {
+                let ln = order.min(size - cur, 1u64 + (t0_next_rng(mut rng) % 97))
+                list.push(mut spans, (cur, ln))
+                total_len += ln
+                cur += ln
+            }
+            let n = list.len(spans)
+            for i in 0u64 .. n {
+                let j = i + (t0_next_rng(mut rng) % (n - i))
+                let tmp = spans[i]
+                spans[i] = spans[j]
+                spans[j] = tmp
+            }
+        } else if mode == 2 {
+            // Overlapping pair (partial or identical offset), shuffled.
+            let count = 2u64 + (t0_next_rng(mut rng) % 12)
+            for _ in 0u64 .. count {
+                let off = t0_next_rng(mut rng) % (size - 1)
+                let ln = 1u64 + (t0_next_rng(mut rng) % order.min(size - off, 64u64))
+                list.push(mut spans, (off, ln))
+                total_len += ln
+            }
+        } else if mode == 3 {
+            // Contains a zero-length span.
+            let off = t0_next_rng(mut rng) % size
+            list.push(mut spans, (off, 0u64))
+            if off + 4 <= size {
+                list.push(mut spans, (off, 4u64))
+                total_len += 4
+            }
+        } else if mode == 4 {
+            // Contains an out-of-bounds span (off + ln > size).
+            let off = size - 4
+            list.push(mut spans, (off, 8u64))
+            total_len += 8
+        } else if mode == 5 {
+            // Valid spans, wrong data_len (unmapped tail or truncated buffer).
+            let mut cur = 0u64
+            for _ in 0u64 .. 5 {
+                if cur + 8 > size {
+                    break
+                }
+                list.push(mut spans, (cur, 8u64))
+                total_len += 8
+                cur += 12
+            }
+            if t0_next_rng(mut rng) % 2 == 0 {
+                total_len += 1
+            } else if total_len > 0 {
+                total_len -= 1
+            }
+        } else {
+            // Direct full-file mode (empty spans) with matching or mismatched data_len.
+            total_len = if t0_next_rng(mut rng) % 2 == 0 {
+                size
+            } else {
+                size - 1
+            }
+        }
+
+        let want_ok = naive_check_spans(size, total_len, spans)
+        match build_span_index(size, total_len, spans) {
+            Ok(idx) => {
+                if !want_ok {
+                    return Error(
+                        "trial \(trial) mode \(mode): build_span_index accepted invalid spans",
+                    )
+                }
+                // Check 40 randomized lookup queries including exact span edges & cross-boundary probes.
+                for q in 0u64 .. 40 {
+                    let (qoff, qlen) = if q < list.len(spans) {
+                        let (so, sl) = spans[q]
+                        if q % 2 == 0 {
+                            (so, sl)
+                        } else {
+                            // Cross-span boundary probe: must match naive oracle!
+                            (so + sl / 2, sl + 1)
+                        }
+                    } else {
+                        let o = t0_next_rng(mut rng) % (size + 8)
+                        let l = t0_next_rng(mut rng) % 64
+                        (o, l)
+                    }
+                    let want = naive_span_at(total_len, spans, qoff, qlen)
+                    let got = match span_index_at(idx, qoff, qlen) {
+                        Ok(p) => Some(p),
+                        Error(_) => None,
+                    }
+                    if got != want {
+                        return Error(
+                            "trial \(trial) q \(q): span_index_at(\(qoff),\(qlen)) mismatch",
+                        )
+                    }
+                }
+            },
+            Error(_) => if want_ok {
+                return Error("trial \(trial) mode \(mode): build_span_index rejected valid spans")
+            },
+        }
+    }
+
+    // 2. Zero-copy Shared[Bytes] staging + shuffled staged spans + parallel-IO parity.
+    let schema: List[
+        Column,
+    ] = [
+        Column(name: "id", kind: Uint(64), nullable: false),
+        Column(name: "v", kind: Int(32), nullable: true),
+        Column(name: "s", kind: Text, nullable: true),
+    ]
+    let mut w = writer(take schema, Zstd(3), 48) ?=> |_| "writer"
+    for i in 0u64 .. 288 {
+        push_u64(mut w, i * 13 + 5)
+        if i % 5 == 0 {
+            push_null(mut w)
+        } else {
+            let sv: i64 = int.truncate(i % 200) - 100i64
+            push_i64(mut w, sv)
+        }
+        if i % 7 == 0 {
+            push_null(mut w)
+        } else {
+            push_text(mut w, "tok-\(i % 19)")
+        }
+    }
+    let file_bytes = finish(take w)
+    let f = open(file_bytes, limits()) ?=> |_| "open"
+    let q = Query(columns: None, groups: None, filter: Some(Ge("v", Signed(-20))))
+    let p = plan(f, q) ?=> |_| "plan"
+
+    let ref_parts = fold_column_groups(f, p, file_bytes, [], limits(), 0u64, t0a_fold_step)
+        ?=> |_| "serial ref"
+
+    // Build shuffled staged spans covering all planned group ranges (with extra padding spans).
+    let mut all_spans: Spans = list.new()
+    for n in 0u64 .. list.len(p.groups) {
+        for sp in group_ranges(f, p, n, limits()) ?=> |_| "ranges" {
+            list.push(mut all_spans, sp)
+        }
+    }
+    // Reverse + shuffle all_spans so coordinator must sort & binary-search.
+    let ns = list.len(all_spans)
+    for i in 0u64 .. ns {
+        let j = i + (t0_next_rng(mut rng) % (ns - i))
+        let tmp = all_spans[i]
+        all_spans[i] = all_spans[j]
+        all_spans[j] = tmp
+    }
+    let mut staged: Bytes = list.new()
+    for (off, ln) in all_spans {
+        list.append(mut staged, list.slice(file_bytes, off, off + ln))
+    }
+
+    let ser_staged = fold_column_groups(f, p, staged, all_spans, limits(), 0u64, t0a_fold_step)
+        ?=> |_| "serial staged"
+    if ser_staged != ref_parts {
+        return Error("serial shuffled-span staged fold mismatch")
+    }
+    for workers in [1u64, 2u64, 4u64] {
+        let par_staged = fold_column_groups_parallel(
+            tasks,
+            workers,
+            f,
+            p,
+            staged,
+            all_spans,
+            limits(),
+            0u64,
+            t0a_fold_step,
+        )
+            ?=> |_| "par staged"
+        if par_staged != ref_parts {
+            return Error("parallel staged fold mismatch w=\(workers)")
+        }
+        let sh = shared.new(clone(staged))
+        let par_shared = fold_column_groups_shared_parallel(
+            tasks,
+            workers,
+            f,
+            p,
+            sh,
+            all_spans,
+            limits(),
+            0u64,
+            t0a_fold_step,
+        )
+            ?=> |_| "par shared"
+        if par_shared != ref_parts {
+            return Error("parallel_shared fold mismatch w=\(workers)")
+        }
+        let par_io = fold_column_groups_io_parallel(
+            tasks,
+            workers,
+            f,
+            p,
+            limits(),
+            0u64,
+            scoped fn(req: Spans) -> Result[Bytes, Fault] waits {
+                let mut out: Bytes = list.new()
+                for (off, ln) in req {
+                    list.append(mut out, list.slice(file_bytes, off, off + ln))
+                }
+                Ok(take out)
+            },
+            t0a_fold_step,
+        )
+            ?=> |_| "par io"
+        if par_io != ref_parts {
+            return Error("parallel_io fold mismatch w=\(workers)")
+        }
+    }
+    Ok(())
+}
+
+// =========================================================================
+// Tier-0B: Reused Zstd decoder & checksum-free writer frame verification
+// =========================================================================
+
+fn t0b_make_payload(mut rng: u64, kind: u64, len: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(len)
+    if kind == 0 {
+        // Constant run (RLE block).
+        list.fill(mut out, len, int.narrow(t0_next_rng(mut rng) % 256))
+    } else if kind == 1 {
+        // Repetitive pattern (compressed block).
+        let period = 3u64 + (t0_next_rng(mut rng) % 29)
+        for i in 0u64 .. len {
+            list.push(mut out, int.narrow(((i % period) * 37 + 11) % 256))
+        }
+    } else {
+        // Pseudorandom incompressible payload (RAW block).
+        for _ in 0u64 .. len {
+            list.push(mut out, int.narrow(t0_next_rng(mut rng) & 0xffu64))
+        }
+    }
+    take out
+}
+
+fn t0b_zstd_encode(src: Bytes, level: u8, checksum: bool) -> Result[Bytes, String] {
+    let Some(checked) = std.zstd.checked_level(level) else {
+        return Error("bad zstd level")
+    }
+    let profile = std.zstd.Profile(level: checked, window_log: 18, checksum)
+    let mut enc = std.zstd.try_encoder(profile, 0x7fffffff) ?=> |_| "zstd encoder"
+    let Some(limit) = std.zstd.encode_bound(profile, list.len(src)) else {
+        return Error("zstd encode bound")
+    }
+    let mut out: Bytes = list.with_capacity(limit)
+    if let Over = std.zstd.encode_bounded(mut enc, mut out, src, limit) {
+        return Error(
+            "zstd encode over len=\(list.len(src)) lvl=\(level) chk=\(checksum) lim=\(limit)",
+        )
+    }
+    Ok(take out)
+}
+
+fn t0b_verify_no_checksum_in_file(data: Bytes) -> Result[u64, String] {
+    let f = open(data, limits()) ?=> |_| "open zstd file"
+    let mut pages_checked = 0u64
+    for g in f.groups {
+        for c in g.chunks {
+            if c.codec != 6 {
+                return Error("expected ZSTD codec 6")
+            }
+            let chunk = list.slice(data, c.offset, c.offset + c.length)
+            let mut at = 0u64
+            let end = list.len(chunk)
+            while at < end {
+                let h = parse_page_header(chunk, mut at) ?=> |_| "page header"
+                let body = list.slice(chunk, at, at + h.stored)
+                at += h.stored
+                if h.kind == Dict || h.kind == DataV1 || (h.kind == DataV2 && h.compressed) {
+                    let lead = if h.kind == DataV2 {
+                        h.rep_bytes + h.def_bytes
+                    } else {
+                        0u64
+                    }
+                    let frame = list.slice(body, lead, list.len(body))
+                    if list.len(frame) < 5 {
+                        return Error("zstd frame too short")
+                    }
+                    // Zstd magic 0xFD2FB528 little-endian: 28 B5 2F FD
+                    if frame[0] != 0x28u8
+                        || frame[1] != 0xb5u8
+                        || frame[2] != 0x2fu8
+                        || frame[3] != 0xfdu8 {
+                        return Error("unexpected zstd magic")
+                    }
+                    let fhd = frame[4]
+                    if (fhd & 0x04u8) != 0u8 {
+                        return Error("zstd frame checksum bit must be 0")
+                    }
+                    pages_checked += 1
+                }
+            }
+        }
+    }
+    Ok(pages_checked)
+}
+
+@test
+pub fn tier0b_zstd_decoder_reuse_and_checksum_free_frames_match_oneshot(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut rng = 0x257dc0de99887766u64
+    let mut zr = new_zstd_reuse()
+    let mut out: Bytes = list.new()
+
+    // 1. 64 randomized sequences mixing empty, tiny, repetitive, incompressible
+    //    (>128 KiB), multi-frame concatenated streams, and skippable-frame streams
+    //    all through ONE reused ZstdReuse instance vs one-shot std.zstd.decode.
+    for i in 0u64 .. 64 {
+        let mode = i % 6
+        let mut expected: Bytes = list.new()
+        let mut wire: Bytes = list.new()
+
+        if mode == 0 {
+            // Empty payload.
+            wire = t0b_zstd_encode(b"", 3, false)?
+        } else if mode == 1 {
+            // Tiny single frame (1..64 bytes), alternating checksum true/false.
+            let ln = 1u64 + (t0_next_rng(mut rng) % 64)
+            expected = t0b_make_payload(mut rng, i % 3, ln)
+            wire = t0b_zstd_encode(expected, 1u8 + int.narrow(i % 9), i % 2 == 0)?
+        } else if mode == 2 {
+            // Medium/large repetitive payload (1 KiB .. 150 KiB).
+            let ln = 1024u64 + (t0_next_rng(mut rng) % 150000)
+            expected = t0b_make_payload(mut rng, 1, ln)
+            wire = t0b_zstd_encode(expected, 3, false)?
+        } else if mode == 3 {
+            // Incompressible payload (64 .. 140 KiB, forces RAW blocks).
+            let ln = 64u64 + (t0_next_rng(mut rng) % 140000)
+            expected = t0b_make_payload(mut rng, 2, ln)
+            wire = t0b_zstd_encode(expected, 3, false)?
+        } else if mode == 4 {
+            // Multi-frame concatenated stream (2..4 frames, exercises TrailingData fallback).
+            let frames = 2u64 + (t0_next_rng(mut rng) % 3)
+            for k in 0u64 .. frames {
+                let ln = t0_next_rng(mut rng) % 2048
+                let part = t0b_make_payload(mut rng, k % 3, ln)
+                let enc = t0b_zstd_encode(part, 3, k % 2 == 0)?
+                list.append(mut expected, part)
+                list.append(mut wire, enc)
+            }
+        } else {
+            // Skippable frame prefix (0x184D2A50 LE = 50 2A 4D 18) + normal frame (BadMagic fallback).
+            let skip_len = 4u64 + (t0_next_rng(mut rng) % 24)
+            list.put_word_le(mut wire, 0x184d2a50u32)
+            list.put_word_le(mut wire, int.narrow::[u64, u32](skip_len))
+            for _ in 0u64 .. skip_len {
+                list.push(mut wire, 0xa5u8)
+            }
+            let ln = 32u64 + (t0_next_rng(mut rng) % 4096)
+            expected = t0b_make_payload(mut rng, i % 3, ln)
+            list.append(mut wire, t0b_zstd_encode(expected, 3, false)?)
+        }
+
+        // Reference one-shot decode.
+        let mut oneshot: Bytes = list.new()
+        std.zstd.decode(mut oneshot, wire, list.len(expected), 1u64 << 23) ?=> |_| "oneshot decode"
+        if oneshot != expected {
+            return Error("trial \(i) mode \(mode): oneshot sanity mismatch")
+        }
+
+        // Reused decoder.
+        list.clear(mut out)
+        zstd_decode_reused(mut zr, wire, list.len(expected), mut out)
+            ?=> |_| "reused decode trial \(i) mode \(mode)"
+        if out != oneshot {
+            return Error("trial \(i) mode \(mode): reused decode diverged from oneshot")
+        }
+
+        // Periodically feed a corrupt stream and verify refusal does NOT poison `zr`.
+        if i % 8 == 7 {
+            let mut bad = clone(wire)
+            if list.len(bad) > 4 {
+                bad[0] = bad[0] ^ 0xffu8
+            }
+            list.clear(mut out)
+            match zstd_decode_reused(mut zr, bad, list.len(expected), mut out) {
+                Error(Corrupt(_)) => (),
+                _ => return Error("trial \(i): corrupt zstd stream was not refused"),
+            }
+            // Wrong plain length must also be refused.
+            list.clear(mut out)
+            match zstd_decode_reused(mut zr, wire, list.len(expected) + 1, mut out) {
+                Error(Corrupt(_)) => (),
+                _ => return Error("trial \(i): mismatched plain length was not refused"),
+            }
+        }
+    }
+
+    // 2. Verify checksum: false across serial row writer, columnar writer, and parallel writer.
+    let schema: List[
+        Column,
+    ] = [
+        Column(name: "k", kind: Int(64), nullable: false),
+        Column(name: "s", kind: Text, nullable: true),
+    ]
+    let mut k_vals: List[i64] = list.with_capacity(200)
+    let mut s_txt = string.new()
+    let mut s_off: List[u64] = list.with_capacity(201)
+    list.push(mut s_off, 0u64)
+    let mut s_valid: Bytes = list.with_capacity(200)
+    for i in 0u64 .. 200 {
+        list.push(mut k_vals, int.truncate(i) * 17i64 - 500i64)
+        if i % 4 == 0 {
+            list.push(mut s_valid, 0u8)
+            list.push(mut s_off, string.byte_len(s_txt))
+        } else {
+            list.push(mut s_valid, 1u8)
+            string.push(mut s_txt, "val-\(i % 13)-\(i)")
+            list.push(mut s_off, string.byte_len(s_txt))
+        }
+    }
+    let col_inputs: List[
+        ColumnInput,
+    ] = [Int64Col(clone(k_vals), list.new()), TextCol(clone(s_txt), clone(s_off), clone(s_valid))]
+
+    for lvl in [1u8, 3u8, 9u8] {
+        // Row writer.
+        let mut rw = writer(clone(schema), Zstd(lvl), 64) ?=> |_| "rw"
+        for i in 0u64 .. 200 {
+            push_i64(mut rw, k_vals[i])
+            if s_valid[i] == 0u8 {
+                push_null(mut rw)
+            } else {
+                push_text(mut rw, "val-\(i % 13)-\(i)")
+            }
+        }
+        let b_row = finish(take rw)
+        if t0b_verify_no_checksum_in_file(b_row)? == 0 {
+            return Error("row writer produced 0 zstd pages")
+        }
+
+        // Columnar serial writer.
+        let b_col = write_columns(schema, Zstd(lvl), 64, list.new(), col_inputs) ?=> |_| "wcol"
+        if t0b_verify_no_checksum_in_file(b_col)? == 0 {
+            return Error("col writer produced 0 zstd pages")
+        }
+
+        // Parallel columnar writer.
+        let mut b_par: Bytes = list.new()
+        let _ = write_columns_parallel(
+            tasks,
+            4,
+            schema,
+            Zstd(lvl),
+            64,
+            list.new(),
+            clone(col_inputs),
+            scoped fn(chunk: Bytes) -> Result[(), Fault] {
+                list.append(mut b_par, chunk)
+                Ok(())
+            },
+        )
+            ?=> |_| "wpar"
+        if t0b_verify_no_checksum_in_file(b_par)? == 0 {
+            return Error("par col writer produced 0 zstd pages")
+        }
+
+        // Round-trip parity check on all three outputs.
+        let f_row = open(b_row, limits()) ?=> |_| "open b_row"
+        let f_par = open(b_par, limits()) ?=> |_| "open b_par"
+        let p_row = plan(f_row, everything()) ?=> |_| "plan b_row"
+        let p_par = plan(f_par, everything()) ?=> |_| "plan b_par"
+        let mut got_row: List[Batch] = list.new()
+        for n in 0u64 .. list.len(p_row.groups) {
+            list.push(mut got_row, read_group(f_row, p_row, n, b_row, [], limits()) ?=> |_| "rg")
+        }
+        let mut got_par: List[Batch] = list.new()
+        read_groups_parallel(
+            tasks,
+            4,
+            f_par,
+            p_par,
+            b_par,
+            [],
+            limits(),
+            scoped fn(take b: Batch) -> Result[(), Fault] waits {
+                list.push(mut got_par, take b)
+                Ok(())
+            },
+        )
+            ?=> |_| "rgp"
+        if !rows_equal_bits(batches_to_rows(got_row), batches_to_rows(got_par)) {
+            return Error("zstd lvl=\(lvl) roundtrip mismatch")
+        }
+    }
+    Ok(())
+}
+
+// =========================================================================
+// Tier-0C: Randomized differential oracle over schemas, edge values,
+// dictionary/plain/multi-page/ColumnIndex files, and compound predicates
+// =========================================================================
+
+fn t0c_find_col(names: List[String], target: String) -> u64 {
+    for i in 0u64 .. list.len(names) {
+        if names[i] == target {
+            return i
+        }
+    }
+    fail("column not found")
+}
+
+fn oracle_eval_pred(p: Pred, names: List[String], row: List[Cell]) -> bool {
+    match p {
+        And(ps) => {
+            for q in ps {
+                if !oracle_eval_pred(q, names, row) {
+                    return false
+                }
+            }
+            true
+        },
+        Or(ps) => {
+            for q in ps {
+                if oracle_eval_pred(q, names, row) {
+                    return true
+                }
+            }
+            false
+        },
+        IsNull(n) => {
+            let idx = t0c_find_col(names, n)
+            is_missing(row[idx])
+        },
+        NotNull(n) => {
+            let idx = t0c_find_col(names, n)
+            !is_missing(row[idx])
+        },
+        Eq(n, v) => {
+            let idx = t0c_find_col(names, n)
+            match compare(row[idx], v) {
+                Some(o) => o == 0,
+                None => false,
+            }
+        },
+        Lt(n, v) => {
+            let idx = t0c_find_col(names, n)
+            match compare(row[idx], v) {
+                Some(o) => o < 0,
+                None => false,
+            }
+        },
+        Le(n, v) => {
+            let idx = t0c_find_col(names, n)
+            match compare(row[idx], v) {
+                Some(o) => o <= 0,
+                None => false,
+            }
+        },
+        Gt(n, v) => {
+            let idx = t0c_find_col(names, n)
+            match compare(row[idx], v) {
+                Some(o) => o > 0,
+                None => false,
+            }
+        },
+        Ge(n, v) => {
+            let idx = t0c_find_col(names, n)
+            match compare(row[idx], v) {
+                Some(o) => o >= 0,
+                None => false,
+            }
+        },
+    }
+}
+
+fn cells_equal_bits(a: Cell, b: Cell) -> bool {
+    match (a, b) {
+        (Missing, Missing) => true,
+        (Flag(x), Flag(y)) => x == y,
+        (Signed(x), Signed(y)) => x == y,
+        (Unsigned(x), Unsigned(y)) => x == y,
+        (Real(x), Real(y)) => if std.float.is_nan(x) && std.float.is_nan(y) {
+            true
+        } else {
+            float.to_bits64(x) == float.to_bits64(y)
+        },
+        (Chars(x), Chars(y)) => x == y,
+        (Octets(x), Octets(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn rows_equal_bits(a: List[List[Cell]], b: List[List[Cell]]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for r in 0u64 .. list.len(a) {
+        if list.len(a[r]) != list.len(b[r]) {
+            return false
+        }
+        for c in 0u64 .. list.len(a[r]) {
+            if !cells_equal_bits(a[r][c], b[r][c]) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn encode_cell_canonical(mut out: Bytes, c: Cell) {
+    match c {
+        Missing => list.push(mut out, 0u8),
+        Flag(x) => {
+            list.push(mut out, 1u8)
+            list.push(
+                mut out,
+                if x {
+                    1u8
+                } else {
+                    0u8
+                },
+            )
+        },
+        Signed(x) => {
+            list.push(mut out, 2u8)
+            list.put_word_le(mut out, int.truncate::[i64, u64](x))
+        },
+        Unsigned(x) => {
+            list.push(mut out, 3u8)
+            list.put_word_le(mut out, x)
+        },
+        Real(x) => {
+            list.push(mut out, 4u8)
+            let bits = if std.float.is_nan(x) {
+                0x7ff8000000000000u64
+            } else {
+                float.to_bits64(x)
+            }
+            list.put_word_le(mut out, bits)
+        },
+        Chars(x) => {
+            list.push(mut out, 5u8)
+            let raw = string.as_bytes(x)
+            list.put_word_le(mut out, list.len(raw))
+            list.append(mut out, raw)
+        },
+        Octets(x) => {
+            list.push(mut out, 6u8)
+            list.put_word_le(mut out, list.len(x))
+            list.append(mut out, x)
+        },
+    }
+}
+
+fn encode_rows_canonical(rows: List[List[Cell]]) -> Bytes {
+    let mut out: Bytes = list.new()
+    for row in rows {
+        list.put_word_le(mut out, list.len(row))
+        for cell in row {
+            encode_cell_canonical(mut out, cell)
+        }
+    }
+    take out
+}
+
+fn column_group_to_canonical_bytes(g: ColumnGroup, _ctx: u64) -> Bytes {
+    let n = group_rows(g)
+    let all_pass = group_all_pass(g)
+    let mask = group_row_mask(g)
+    let nc = group_column_count(g)
+    let fields = group_fields(g)
+    let mut out: Bytes = list.new()
+    for r in 0u64 .. n {
+        if !all_pass && mask[r] == 0u8 {
+            continue
+        }
+        list.put_word_le(mut out, nc)
+        for c in 0u64 .. nc {
+            let kind = option.unwrap(fields[c].kind)
+            let valid = col_valid(g, c)
+            let has_v = list.len(valid) > 0
+            if has_v && valid[r] == 0u8 {
+                encode_cell_canonical(mut out, Missing)
+                continue
+            }
+            match col_layout(g, c) {
+                BoolLayout => encode_cell_canonical(mut out, Flag(col_raw_bytes(g, c)[r] != 0u8)),
+                Fixed32Layout => {
+                    let w: u32 = list.word_le(col_raw_bytes(g, c), r * 4)
+                    match kind {
+                        Float => encode_cell_canonical(
+                            mut out,
+                            Real(float.widen(float.from_bits32(w))),
+                        ),
+                        Uint(_) => encode_cell_canonical(mut out, Unsigned(int.widen(w))),
+                        _ => encode_cell_canonical(mut out, Signed(signed32(w))),
+                    }
+                },
+                Fixed64Layout => {
+                    let w: u64 = list.word_le(col_raw_bytes(g, c), r * 8)
+                    match kind {
+                        Double => encode_cell_canonical(mut out, Real(float.from_bits64(w))),
+                        Uint(_) => encode_cell_canonical(mut out, Unsigned(w)),
+                        _ => encode_cell_canonical(mut out, Signed(int.truncate(w))),
+                    }
+                },
+                VarLayout => {
+                    let b = clone(col_var_bytes(g, c, r))
+                    if kind == Text {
+                        let Ok(take s) = string.from_utf8(take b) else {
+                            fail("utf8")
+                        }
+                        encode_cell_canonical(mut out, Chars(take s))
+                    } else {
+                        encode_cell_canonical(mut out, Octets(take b))
+                    }
+                },
+                DictVarLayout => {
+                    let id = col_dict_ids(g, c)[r]
+                    if id == 0xffffffffu32 {
+                        encode_cell_canonical(mut out, Missing)
+                    } else {
+                        let b = clone(col_var_bytes(g, c, int.widen(id)))
+                        if kind == Text {
+                            let Ok(take s) = string.from_utf8(take b) else {
+                                fail("utf8")
+                            }
+                            encode_cell_canonical(mut out, Chars(take s))
+                        } else {
+                            encode_cell_canonical(mut out, Octets(take b))
+                        }
+                    }
+                },
+            }
+        }
+    }
+    take out
+}
+
+fn batches_to_rows(batches: List[Batch]) -> List[List[Cell]] {
+    let mut out: List[List[Cell]] = list.new()
+    for b in batches {
+        let nc = list.len(b.columns)
+        for r in 0u64 .. b.rows {
+            let mut row: List[Cell] = list.with_capacity(nc)
+            for c in 0u64 .. nc {
+                list.push(mut row, clone(b.columns[c][r]))
+            }
+            list.push(mut out, take row)
+        }
+    }
+    take out
+}
+
+fn load_full_table(data: Bytes, f: File) -> Result[(List[String], List[List[Cell]]), String] {
+    let p = plan(f, everything()) ?=> |_| "plan full"
+    let mut names: List[String] = list.new()
+    for fld in f.fields {
+        list.push(mut names, clone(fld.name))
+    }
+    let mut batches: List[Batch] = list.new()
+    for n in 0u64 .. list.len(p.groups) {
+        list.push(mut batches, read_group(f, p, n, data, [], limits()) ?=> |_| "read full")
+    }
+    Ok((take names, batches_to_rows(batches)))
+}
+
+fn check_query_against_oracle(
+    tasks: Tasks,
+    data: Bytes,
+    f: File,
+    all_names: List[String],
+    all_rows: List[List[Cell]],
+    q: Query,
+    label: String,
+) -> Result[(), String] waits {
+    // 1. Compute reference answer via naive unpruned full-table scan.
+    let mut proj_idx: List[u64] = list.new()
+    match q.columns {
+        None => for i in 0u64 .. list.len(all_names) {
+            list.push(mut proj_idx, i)
+        },
+        Some(cs) => for c in cs {
+            list.push(mut proj_idx, t0c_find_col(all_names, c))
+        },
+    }
+    let mut expected: List[List[Cell]] = list.new()
+    for row in all_rows {
+        let keep = match q.filter {
+            None => true,
+            Some(pred) => oracle_eval_pred(pred, all_names, row),
+        }
+        if keep {
+            let mut pr: List[Cell] = list.with_capacity(list.len(proj_idx))
+            for idx in proj_idx {
+                list.push(mut pr, clone(row[idx]))
+            }
+            list.push(mut expected, take pr)
+        }
+    }
+
+    // 2. Compare serial read_group, parallel read_groups_parallel, serial fold_column_groups,
+    //    and parallel fold_column_groups_parallel against reference.
+    let p = plan(f, q) ?=> |_| "\(label): plan"
+    let mut ser_batches: List[Batch] = list.new()
+    for n in 0u64 .. list.len(p.groups) {
+        list.push(
+            mut ser_batches,
+            read_group(f, p, n, data, [], limits()) ?=> |_| "\(label): read_group",
+        )
+    }
+    let got_ser = batches_to_rows(ser_batches)
+    if !rows_equal_bits(got_ser, expected) {
+        return Error(
+            "\(label): read_group mismatch (got \(list.len(got_ser)) vs want \(list.len(expected)))",
+        )
+    }
+
+    let expected_bytes = encode_rows_canonical(expected)
+
+    let mut par_batches: List[Batch] = list.new()
+    read_groups_parallel(
+        tasks,
+        4,
+        f,
+        p,
+        data,
+        [],
+        limits(),
+        scoped fn(take b: Batch) -> Result[(), Fault] waits {
+            list.push(mut par_batches, take b)
+            Ok(())
+        },
+    )
+        ?=> |_| "\(label): read_groups_parallel"
+    let got_par = batches_to_rows(par_batches)
+    if !rows_equal_bits(got_par, expected) {
+        return Error("\(label): read_groups_parallel mismatch")
+    }
+
+    let ser_cg = fold_column_groups(f, p, data, [], limits(), 0u64, column_group_to_canonical_bytes)
+        ?=> |_| "\(label): fold_column_groups"
+    let mut got_cg: Bytes = list.new()
+    for part in ser_cg {
+        list.append(mut got_cg, part)
+    }
+    if got_cg != expected_bytes {
+        return Error("\(label): fold_column_groups mismatch")
+    }
+
+    let par_cg = fold_column_groups_parallel(
+        tasks,
+        4,
+        f,
+        p,
+        data,
+        [],
+        limits(),
+        0u64,
+        column_group_to_canonical_bytes,
+    )
+        ?=> |_| "\(label): fold_column_groups_parallel"
+    let mut got_pcg: Bytes = list.new()
+    for part in par_cg {
+        list.append(mut got_pcg, part)
+    }
+    if got_pcg != expected_bytes {
+        return Error("\(label): fold_column_groups_parallel mismatch")
+    }
+    Ok(())
+}
+
+fn build_tier0c_dataset(comp: Compression) -> Result[Bytes, String] {
+    let schema: List[
+        Column,
+    ] = [
+        Column(name: "id", kind: Int(64), nullable: false),
+        Column(name: "i32_dict", kind: Int(32), nullable: true),
+        Column(name: "i32_plain", kind: Int(32), nullable: true),
+        Column(name: "u32_col", kind: Uint(32), nullable: true),
+        Column(name: "u64_col", kind: Uint(64), nullable: false),
+        Column(name: "f32_col", kind: Float, nullable: true),
+        Column(name: "f64_col", kind: Double, nullable: true),
+        Column(name: "b_col", kind: Bool, nullable: true),
+        Column(name: "txt_dict", kind: Text, nullable: true),
+        Column(name: "txt_plain", kind: Text, nullable: true),
+        Column(name: "bin_col", kind: Blob, nullable: true),
+    ]
+    let f32_nan = float.from_bits32(0x7fc00000u32)
+    let f32_pinf = float.from_bits32(0x7f800000u32)
+    let f32_ninf = float.from_bits32(0xff800000u32)
+    let f32_nzero = float.from_bits32(0x80000000u32)
+    let f64_nan = float.from_bits64(0x7ff8000000000000u64)
+    let f64_pinf = float.from_bits64(0x7ff0000000000000u64)
+    let f64_ninf = float.from_bits64(0xfff0000000000000u64)
+    let f64_nzero = float.from_bits64(0x8000000000000000u64)
+
+    // 5 row groups x 120 rows = 600 rows; group 2 is all-null on nullable columns!
+    let mut w = writer(take schema, comp, 120) ?=> |_| "writer"
+    let mut rng = 0x71e20c00aabbccddu64
+    for i in 0u64 .. 600 {
+        let g = i / 120
+        let all_null_grp = g == 2
+        // id: includes extreme values + normal range
+        let id_v: i64 = if i == 0 {
+            -9223372036854775807i64 - 1i64
+        } else if i == 1 {
+            9223372036854775807i64
+        } else {
+            int.truncate(i) * 10i64 - 3000i64
+        }
+        push_i64(mut w, id_v)
+
+        // i32_dict: low cardinality (20 distinct values) so dictionary-encoded!
+        if all_null_grp || i % 9 == 0 {
+            push_null(mut w)
+        } else if i == 2 {
+            push_i64(mut w, -2147483648i64)
+        } else if i == 3 {
+            push_i64(mut w, 2147483647i64)
+        } else {
+            let bucket: i64 = int.truncate((i * 7 + g * 3) % 20) * 5i64 - 50i64
+            push_i64(mut w, bucket)
+        }
+
+        // i32_plain: unique per row (forces PLAIN encoding)
+        if all_null_grp || i % 11 == 0 {
+            push_null(mut w)
+        } else {
+            let v: i64 = int.truncate(i * 19) - 4000i64
+            push_i64(mut w, v)
+        }
+
+        // u32_col: includes values > 2^31-1 for cross-signedness testing
+        if all_null_grp || i % 7 == 0 {
+            push_null(mut w)
+        } else if i % 13 == 0 {
+            push_u64(mut w, 3000000000u64 + (i % 50))
+        } else if i % 17 == 0 {
+            push_u64(mut w, 0xffffffffu64)
+        } else {
+            push_u64(mut w, (i * 23) % 500)
+        }
+
+        // u64_col: required, spans full u64 range
+        if i % 29 == 0 {
+            push_u64(mut w, 0xffffffffffffffffu64 - i)
+        } else if i % 23 == 0 {
+            push_u64(mut w, 0x8000000000000000u64 + i)
+        } else {
+            push_u64(mut w, i * 11)
+        }
+
+        // f32_col: includes NaN, +Inf, -Inf, -0.0, +0.0, finite
+        if all_null_grp || i % 8 == 0 {
+            push_null(mut w)
+        } else if i % 19 == 0 {
+            push_f32(mut w, f32_nan)
+        } else if i % 23 == 1 {
+            push_f32(mut w, f32_pinf)
+        } else if i % 23 == 2 {
+            push_f32(mut w, f32_ninf)
+        } else if i % 15 == 3 {
+            push_f32(mut w, f32_nzero)
+        } else if i % 15 == 4 {
+            push_f32(mut w, 0.0f32)
+        } else {
+            let fv: f32 = float.narrow(float.from_int(i % 41) - 20.0 + 0.25)
+            push_f32(mut w, fv)
+        }
+
+        // f64_col: includes NaN, +Inf, -Inf, -0.0, +0.0, finite
+        if all_null_grp || i % 6 == 0 {
+            push_null(mut w)
+        } else if i % 17 == 1 {
+            push_f64(mut w, f64_nan)
+        } else if i % 29 == 2 {
+            push_f64(mut w, f64_pinf)
+        } else if i % 29 == 3 {
+            push_f64(mut w, f64_ninf)
+        } else if i % 13 == 4 {
+            push_f64(mut w, f64_nzero)
+        } else if i % 13 == 5 {
+            push_f64(mut w, 0.0)
+        } else {
+            let fv: f64 = float.from_int(i % 67) - 33.0 + 0.125
+            push_f64(mut w, fv)
+        }
+
+        // b_col: nullable bool
+        if all_null_grp || i % 5 == 0 {
+            push_null(mut w)
+        } else {
+            push_bool(mut w, (t0_next_rng(mut rng) & 1u64) == 1u64)
+        }
+
+        // txt_dict: low cardinality text (dictionary-encoded)
+        if all_null_grp || i % 10 == 0 {
+            push_null(mut w)
+        } else {
+            push_text(mut w, "cat-\(i % 12)")
+        }
+
+        // txt_plain: unique long-ish text (PLAIN)
+        if all_null_grp || i % 12 == 0 {
+            push_null(mut w)
+        } else {
+            push_text(mut w, "row-payload-\(i)-tail-\(i * 7)")
+        }
+
+        // bin_col: nullable blob
+        if all_null_grp || i % 7 == 1 {
+            push_null(mut w)
+        } else {
+            let mut bb: Bytes = list.new()
+            list.push(mut bb, int.narrow((i * 3) % 256))
+            list.push(mut bb, int.narrow((i * 11) % 256))
+            list.push(mut bb, 0x42u8)
+            push_bytes(mut w, bb)
+        }
+    }
+    Ok(finish(take w))
+}
+
+fn t0c_write_oi(mut dst: Bytes, offs: List[u64], lens: List[u64]) -> (u64, u64) {
+    let start = list.len(dst)
+    let mut prev = 0u8
+    list_field(mut dst, mut prev, 1, list.len(offs), T_STRUCT)
+    for p in 0u64 .. list.len(offs) {
+        let mut lp = 0u8
+        i64_field(mut dst, mut lp, 1, offs[p])
+        i32_field(mut dst, mut lp, 2, lens[p])
+        i64_field(mut dst, mut lp, 3, p * 30)
+        end_struct(mut dst)
+    }
+    end_struct(mut dst)
+    (start, list.len(dst) - start)
+}
+
+fn t0c_write_ci(
+    mut dst: Bytes,
+    null_pages: List[bool],
+    mins: List[Bytes],
+    maxs: List[Bytes],
+    ncs: List[u64],
+) -> (u64, u64) {
+    let start = list.len(dst)
+    let mut prev = 0u8
+    // Field 1: list<bool> (Thrift compact bool list element: 1=true, 2=false).
+    list_field(mut dst, mut prev, 1, list.len(null_pages), T_TRUE)
+    for np in null_pages {
+        list.push(
+            mut dst,
+            if np {
+                1u8
+            } else {
+                2u8
+            },
+        )
+    }
+    // Field 2: list<binary> min_values
+    list_field(mut dst, mut prev, 2, list.len(mins), T_BINARY)
+    for m in mins {
+        binary(mut dst, m)
+    }
+    // Field 3: list<binary> max_values
+    list_field(mut dst, mut prev, 3, list.len(maxs), T_BINARY)
+    for m in maxs {
+        binary(mut dst, m)
+    }
+    // Field 4: boundary_order = 0 (UNORDERED)
+    i32_field(mut dst, mut prev, 4, 0)
+    // Field 5: list<i64> null_counts
+    list_field(mut dst, mut prev, 5, list.len(ncs), T_I64)
+    for nc in ncs {
+        zigzag(mut dst, int.narrow(nc))
+    }
+    end_struct(mut dst)
+    (start, list.len(dst) - start)
+}
+
+// Synthesize a valid multi-page Parquet file with explicit V1 DataPageHeader
+// statistics AND Parquet OffsetIndex + ColumnIndex (including an all-null page,
+// distinct value-range pages, and a NaN-containing float page).
+fn build_column_index_parquet() -> Bytes {
+    // Two columns: `k: Int(64)` (nullable, 4 pages of 30 rows = 120 rows)
+    // and `x: Double` (nullable, 4 pages of 30 rows = 120 rows).
+    // Page 0: all NULL on k, finite [0..29] on x
+    // Page 1: k in [100..129], x in [10.0..39.0] + NaNs
+    // Page 2: k in [200..229], x = all NULL
+    // Page 3: k in [300..329], x in [-50.0..-21.0]
+    let mut out: Bytes = b"PAR1"
+    let f64_nan = float.from_bits64(0x7ff8000000000000u64)
+
+    let k_chunk_start = list.len(out)
+    let mut k_page_offs: List[u64] = list.new()
+    let mut k_page_lens: List[u64] = list.new()
+    let mut k_null_pages: List[bool] = list.new()
+    let mut k_mins: List[Bytes] = list.new()
+    let mut k_maxs: List[Bytes] = list.new()
+    let mut k_null_counts: List[u64] = list.new()
+
+    for pg in 0u64 .. 4 {
+        let p_off = list.len(out)
+        let mut body: Bytes = list.new()
+        // Definition levels (RLE, width 1): 4-byte length + RLE run.
+        list.put_word_le(mut body, 2u32)
+        list.push(mut body, 60u8)
+        list.push(
+            mut body,
+            if pg == 0 {
+                0u8
+            } else {
+                1u8
+            },
+        )
+        let mut lo_b: Bytes = list.new()
+        let mut hi_b: Bytes = list.new()
+        if pg > 0 {
+            let base: i64 = int.truncate(pg) * 100i64
+            for j in 0u64 .. 30 {
+                let v: i64 = base + int.truncate(j)
+                list.put_word_le(mut body, int.truncate::[i64, u64](v))
+            }
+            list.put_word_le(mut lo_b, int.truncate::[i64, u64](base))
+            list.put_word_le(mut hi_b, int.truncate::[i64, u64](base + 29i64))
+        }
+        // Build V1 PageHeader with DataPageHeader.statistics (field 5).
+        let mut hdr: Bytes = list.new()
+        let mut prev = 0u8
+        i32_field(mut hdr, mut prev, 1, 0) // DATA_PAGE
+        i32_field(mut hdr, mut prev, 2, list.len(body))
+        i32_field(mut hdr, mut prev, 3, list.len(body))
+        field(mut hdr, mut prev, 5, T_STRUCT)
+        let mut dp = 0u8
+        i32_field(mut hdr, mut dp, 1, 30) // num_values
+        i32_field(mut hdr, mut dp, 2, 0) // PLAIN
+        i32_field(mut hdr, mut dp, 3, 3) // RLE
+        i32_field(mut hdr, mut dp, 4, 3) // RLE
+        field(mut hdr, mut dp, 5, T_STRUCT) // statistics
+        let mut sp = 0u8
+        i64_field(
+            mut hdr,
+            mut sp,
+            3,
+            if pg == 0 {
+                30u64
+            } else {
+                0u64
+            },
+        )
+        if pg > 0 {
+            binary_field(mut hdr, mut sp, 5, hi_b)
+            binary_field(mut hdr, mut sp, 6, lo_b)
+        }
+        end_struct(mut hdr) // end stats
+        end_struct(mut hdr) // end DataPageHeader
+        end_struct(mut hdr) // end PageHeader
+
+        list.append(mut out, hdr)
+        list.append(mut out, body)
+        list.push(mut k_page_offs, p_off)
+        list.push(mut k_page_lens, list.len(out) - p_off)
+        list.push(mut k_null_pages, pg == 0)
+        list.push(mut k_mins, take lo_b)
+        list.push(mut k_maxs, take hi_b)
+        list.push(
+            mut k_null_counts,
+            if pg == 0 {
+                30u64
+            } else {
+                0u64
+            },
+        )
+    }
+    let k_chunk_len = list.len(out) - k_chunk_start
+
+    // Column x (Double, nullable, 4 pages of 30 rows)
+    let x_chunk_start = list.len(out)
+    let mut x_page_offs: List[u64] = list.new()
+    let mut x_page_lens: List[u64] = list.new()
+    let mut x_null_pages: List[bool] = list.new()
+    let mut x_mins: List[Bytes] = list.new()
+    let mut x_maxs: List[Bytes] = list.new()
+    let mut x_null_counts: List[u64] = list.new()
+
+    for pg in 0u64 .. 4 {
+        let p_off = list.len(out)
+        let mut body: Bytes = list.new()
+        let is_null_pg = pg == 2
+        list.put_word_le(mut body, 2u32)
+        list.push(mut body, 60u8)
+        list.push(
+            mut body,
+            if is_null_pg {
+                0u8
+            } else {
+                1u8
+            },
+        )
+        let mut lo_b: Bytes = list.new()
+        let mut hi_b: Bytes = list.new()
+        if !is_null_pg {
+            if pg == 0 {
+                for j in 0u64 .. 30 {
+                    list.put_word_le(mut body, float.to_bits64(float.from_int(j)))
+                }
+                list.put_word_le(mut lo_b, float.to_bits64(0.0))
+                list.put_word_le(mut hi_b, float.to_bits64(29.0))
+            } else if pg == 1 {
+                // Mix of finite [10.0 .. 39.0] and NaNs (min/max exclude NaN per Parquet spec!).
+                for j in 0u64 .. 30 {
+                    let v = if j % 5 == 0 {
+                        f64_nan
+                    } else {
+                        10.0 + float.from_int(j)
+                    }
+                    list.put_word_le(mut body, float.to_bits64(v))
+                }
+                list.put_word_le(mut lo_b, float.to_bits64(11.0))
+                list.put_word_le(mut hi_b, float.to_bits64(39.0))
+            } else {
+                for j in 0u64 .. 30 {
+                    list.put_word_le(mut body, float.to_bits64(-50.0 + float.from_int(j)))
+                }
+                list.put_word_le(mut lo_b, float.to_bits64(-50.0))
+                list.put_word_le(mut hi_b, float.to_bits64(-21.0))
+            }
+        }
+        let mut hdr: Bytes = list.new()
+        let mut prev = 0u8
+        i32_field(mut hdr, mut prev, 1, 0)
+        i32_field(mut hdr, mut prev, 2, list.len(body))
+        i32_field(mut hdr, mut prev, 3, list.len(body))
+        field(mut hdr, mut prev, 5, T_STRUCT)
+        let mut dp = 0u8
+        i32_field(mut hdr, mut dp, 1, 30)
+        i32_field(mut hdr, mut dp, 2, 0)
+        i32_field(mut hdr, mut dp, 3, 3)
+        i32_field(mut hdr, mut dp, 4, 3)
+        end_struct(mut hdr)
+        end_struct(mut hdr)
+
+        list.append(mut out, hdr)
+        list.append(mut out, body)
+        list.push(mut x_page_offs, p_off)
+        list.push(mut x_page_lens, list.len(out) - p_off)
+        list.push(mut x_null_pages, is_null_pg)
+        list.push(mut x_mins, take lo_b)
+        list.push(mut x_maxs, take hi_b)
+        list.push(
+            mut x_null_counts,
+            if is_null_pg {
+                30u64
+            } else {
+                0u64
+            },
+        )
+    }
+    let x_chunk_len = list.len(out) - x_chunk_start
+
+    let (k_oi_off, k_oi_len) = t0c_write_oi(mut out, k_page_offs, k_page_lens)
+    let (k_ci_off, k_ci_len) = t0c_write_ci(mut out, k_null_pages, k_mins, k_maxs, k_null_counts)
+    let (x_oi_off, x_oi_len) = t0c_write_oi(mut out, x_page_offs, x_page_lens)
+    let (x_ci_off, x_ci_len) = t0c_write_ci(mut out, x_null_pages, x_mins, x_maxs, x_null_counts)
+
+    // Write FileMetaData footer with ColumnOrders = TYPE_DEFINED_ORDER and ColumnChunk index refs.
+    let mut foot: Bytes = list.new()
+    let mut fp = 0u8
+    i32_field(mut foot, mut fp, 1, 2) // version
+    // Field 2: schema (root + k + x)
+    list_field(mut foot, mut fp, 2, 3, T_STRUCT)
+    let mut e0 = 0u8
+    binary_field(mut foot, mut e0, 4, b"schema")
+    i32_field(mut foot, mut e0, 5, 2)
+    end_struct(mut foot)
+    let mut e1 = 0u8
+    i32_field(mut foot, mut e1, 1, 2) // INT64
+    i32_field(mut foot, mut e1, 3, 1) // OPTIONAL
+    binary_field(mut foot, mut e1, 4, b"k")
+    end_struct(mut foot)
+    let mut e2 = 0u8
+    i32_field(mut foot, mut e2, 1, 5) // DOUBLE
+    i32_field(mut foot, mut e2, 3, 1) // OPTIONAL
+    binary_field(mut foot, mut e2, 4, b"x")
+    end_struct(mut foot)
+    // Field 3: num_rows
+    i64_field(mut foot, mut fp, 3, 120)
+    // Field 4: row_groups (1 group)
+    list_field(mut foot, mut fp, 4, 1, T_STRUCT)
+    let mut rg = 0u8
+    list_field(mut foot, mut rg, 1, 2, T_STRUCT)
+    // Chunk 0 (k)
+    let mut c0 = 0u8
+    i64_field(mut foot, mut c0, 2, 0)
+    field(mut foot, mut c0, 3, T_STRUCT)
+    let mut m0 = 0u8
+    i32_field(mut foot, mut m0, 1, 2) // INT64
+    list_field(mut foot, mut m0, 2, 1, T_I32)
+    zigzag(mut foot, 0)
+    list_field(mut foot, mut m0, 3, 1, T_BINARY)
+    binary(mut foot, b"k")
+    i32_field(mut foot, mut m0, 4, 0) // UNCOMPRESSED
+    i64_field(mut foot, mut m0, 5, 120)
+    i64_field(mut foot, mut m0, 6, k_chunk_len)
+    i64_field(mut foot, mut m0, 7, k_chunk_len)
+    i64_field(mut foot, mut m0, 9, k_chunk_start)
+    end_struct(mut foot)
+    i64_field(mut foot, mut c0, 4, k_oi_off)
+    i32_field(mut foot, mut c0, 5, k_oi_len)
+    i64_field(mut foot, mut c0, 6, k_ci_off)
+    i32_field(mut foot, mut c0, 7, k_ci_len)
+    end_struct(mut foot)
+    // Chunk 1 (x)
+    let mut c1 = 0u8
+    i64_field(mut foot, mut c1, 2, 0)
+    field(mut foot, mut c1, 3, T_STRUCT)
+    let mut m1 = 0u8
+    i32_field(mut foot, mut m1, 1, 5) // DOUBLE
+    list_field(mut foot, mut m1, 2, 1, T_I32)
+    zigzag(mut foot, 0)
+    list_field(mut foot, mut m1, 3, 1, T_BINARY)
+    binary(mut foot, b"x")
+    i32_field(mut foot, mut m1, 4, 0) // UNCOMPRESSED
+    i64_field(mut foot, mut m1, 5, 120)
+    i64_field(mut foot, mut m1, 6, x_chunk_len)
+    i64_field(mut foot, mut m1, 7, x_chunk_len)
+    i64_field(mut foot, mut m1, 9, x_chunk_start)
+    end_struct(mut foot)
+    i64_field(mut foot, mut c1, 4, x_oi_off)
+    i32_field(mut foot, mut c1, 5, x_oi_len)
+    i64_field(mut foot, mut c1, 6, x_ci_off)
+    i32_field(mut foot, mut c1, 7, x_ci_len)
+    end_struct(mut foot)
+    i64_field(mut foot, mut rg, 2, k_chunk_len + x_chunk_len)
+    i64_field(mut foot, mut rg, 3, 120)
+    end_struct(mut foot)
+    // Field 7: column_orders (2x TYPE_DEFINED_ORDER)
+    list_field(mut foot, mut fp, 7, 2, T_STRUCT)
+    for _ in 0u64 .. 2 {
+        let mut co = 0u8
+        field(mut foot, mut co, 1, T_STRUCT)
+        end_struct(mut foot)
+        end_struct(mut foot)
+    }
+    end_struct(mut foot)
+
+    let flen: u32 = int.narrow(list.len(foot))
+    list.append(mut out, foot)
+    list.put_word_le(mut out, flen)
+    list.append(mut out, b"PAR1")
+    take out
+}
+
+fn t0c_make_cmp(take col: String, o: u64, take val: Cell) -> Pred {
+    match o {
+        0 => Eq(take col, take val),
+        1 => Lt(take col, take val),
+        2 => Le(take col, take val),
+        3 => Gt(take col, take val),
+        _ => Ge(take col, take val),
+    }
+}
+
+fn gen_random_atom(mut rng: u64) -> Pred {
+    let pick = t0_next_rng(mut rng) % 14
+    let op = t0_next_rng(mut rng) % 5
+    match pick {
+        0 => {
+            let v: i64 = int.truncate(t0_next_rng(mut rng) % 120) - 60i64
+            t0c_make_cmp(string.from("i32_dict"), op, Signed(v))
+        },
+        1 => {
+            // Dict-miss value (never appears in i32_dict)
+            t0c_make_cmp(string.from("i32_dict"), 0, Signed(123456))
+        },
+        2 => {
+            let v: i64 = int.truncate(t0_next_rng(mut rng) % 9000) - 4500i64
+            t0c_make_cmp(string.from("i32_plain"), op, Signed(v))
+        },
+        3 => {
+            let v: i64 = int.truncate(t0_next_rng(mut rng) % 7000) - 3500i64
+            t0c_make_cmp(string.from("id"), op, Signed(v))
+        },
+        4 => {
+            // Cross-signedness on u32_col (negative Signed vs large Unsigned)
+            let v: Cell = match t0_next_rng(mut rng) % 3 {
+                0 => Signed(-5),
+                1 => Unsigned(3000000010u64),
+                _ => Unsigned(t0_next_rng(mut rng) % 600),
+            }
+            t0c_make_cmp(string.from("u32_col"), op, take v)
+        },
+        5 => {
+            let v: Cell = match t0_next_rng(mut rng) % 3 {
+                0 => Signed(-1),
+                1 => Unsigned(0x8000000000000000u64),
+                _ => Unsigned(t0_next_rng(mut rng) % 5000),
+            }
+            t0c_make_cmp(string.from("u64_col"), op, take v)
+        },
+        6 => {
+            let v: f64 = match t0_next_rng(mut rng) % 5 {
+                0 => float.from_bits64(0x7ff8000000000000u64), // NaN
+                1 => float.from_bits64(0x8000000000000000u64), // -0.0
+                2 => 0.0,
+                3 => float.from_bits64(0x7ff0000000000000u64), // +Inf
+                _ => float.from_int(t0_next_rng(mut rng) % 45) - 22.0 + 0.1,
+            }
+            t0c_make_cmp(string.from("f32_col"), op, Real(v))
+        },
+        7 => {
+            let v: f64 = match t0_next_rng(mut rng) % 5 {
+                0 => float.from_bits64(0x7ff8000000000000u64),
+                1 => float.from_bits64(0xfff0000000000000u64), // -Inf
+                2 => float.from_bits64(0x8000000000000000u64), // -0.0
+                3 => 0.0,
+                _ => float.from_int(t0_next_rng(mut rng) % 70) - 35.0,
+            }
+            t0c_make_cmp(string.from("f64_col"), op, Real(v))
+        },
+        8 => t0c_make_cmp(string.from("b_col"), op, Flag((t0_next_rng(mut rng) & 1u64) == 1u64)),
+        9 => t0c_make_cmp(string.from("txt_dict"), op, Chars("cat-\(t0_next_rng(mut rng) % 15)")),
+        10 => t0c_make_cmp(
+            string.from("txt_plain"),
+            op,
+            Chars("row-payload-\(t0_next_rng(mut rng) % 600)"),
+        ),
+        11 => {
+            let b0: u8 = int.narrow(t0_next_rng(mut rng) % 256)
+            t0c_make_cmp(string.from("bin_col"), op, Octets([b0, 0x10u8]))
+        },
+        12 => {
+            let cols: List[
+                String,
+            ] = [
+                "i32_dict",
+                "i32_plain",
+                "u32_col",
+                "f32_col",
+                "f64_col",
+                "b_col",
+                "txt_dict",
+                "txt_plain",
+                "bin_col",
+                "id",
+            ]
+            IsNull(clone(cols[t0_next_rng(mut rng) % list.len(cols)]))
+        },
+        _ => {
+            let cols: List[
+                String,
+            ] = [
+                "i32_dict",
+                "i32_plain",
+                "u32_col",
+                "f32_col",
+                "f64_col",
+                "b_col",
+                "txt_dict",
+                "txt_plain",
+                "bin_col",
+                "id",
+            ]
+            NotNull(clone(cols[t0_next_rng(mut rng) % list.len(cols)]))
+        },
+    }
+}
+
+@test
+pub fn tier0c_late_materialization_and_pruning_match_naive_full_decode_oracle(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut rng = 0xc0decafe00112233u64
+
+    // 1. Verify ColumnIndex + OffsetIndex + V1 DataPageHeader.statistics pruning.
+    let ci_data = build_column_index_parquet()
+    let ci_file = open(ci_data, limits()) ?=> |_| "open ci_file"
+    if !option.is_some(ci_file.groups[0].chunks[0].column_index)
+        || !option.is_some(ci_file.groups[0].chunks[0].offset_index) {
+        return Error("ColumnIndex/OffsetIndex offsets not parsed into ChunkInfo")
+    }
+    let (ci_names, ci_rows) = load_full_table(ci_data, ci_file)?
+    let ci_preds: List[
+        Pred,
+    ] = [
+        Eq("k", Signed(115)),
+        And([Ge("k", Signed(100)), Lt("k", Signed(130))]),
+        And([Ge("k", Signed(210)), Le("k", Signed(310))]),
+        And([Ge("k", Signed(50)), Lt("k", Signed(90))]), // misses every page!
+        IsNull("k"),
+        NotNull("k"),
+        IsNull("x"),
+        NotNull("x"),
+        Gt("x", Real(25.0)),
+        Lt("x", Real(-30.0)),
+        And([Ge("x", Real(-60.0)), Le("x", Real(5.0))]),
+        Eq("x", Real(float.from_bits64(0x7ff8000000000000u64))), // NaN
+        And([Ge("k", Signed(100)), Lt("k", Signed(230)), Gt("x", Real(15.0))]),
+        Or([Eq("k", Signed(105)), Lt("x", Real(-45.0)), IsNull("k")]),
+    ]
+    for i in 0u64 .. list.len(ci_preds) {
+        let proj: Option[List[String]] = match i % 3 {
+            0 => None,
+            1 => Some(["x"]), // filter on k, project only x (filter-only column!)
+            _ => Some(["k"]), // filter on x, project only k
+        }
+        check_query_against_oracle(
+            tasks,
+            ci_data,
+            ci_file,
+            ci_names,
+            ci_rows,
+            Query(
+                columns: take proj,
+                groups: None,
+                filter: Some(clone(ci_preds[i])),
+            ), "colidx-\(i)",
+        )?
+    }
+
+    // 2. Randomized compound predicate differential oracle over BOTH Plain and Zstd(3)
+    //    multi-group datasets with dict + plain + nullable + NaN/Inf/-0.0 + cross-signedness.
+    for comp_idx in 0u64 .. 2 {
+        let comp: Compression = if comp_idx == 0 {
+            Uncompressed
+        } else {
+            Zstd(3)
+        }
+        let data = build_tier0c_dataset(comp)?
+        let f = open(data, limits()) ?=> |_| "open tier0c"
+        let (names, all_rows) = load_full_table(data, f)?
+
+        // Deterministic edge-case predicates (ranges, empty And/Or, contradictions, NaN, -0.0, dict miss).
+        let fixed_preds: List[
+            Pred,
+        ] = [
+            And([]),
+            Or([]),
+            And([IsNull("i32_dict"), Eq("i32_dict", Signed(0))]),
+            And([
+                Ge("i32_dict", Signed(-20)),
+                Lt("i32_dict", Signed(20)),
+                Ge("i32_plain", Signed(-1000)),
+                Le("i32_plain", Signed(5000)),
+                Lt("u64_col", Unsigned(4000)),
+            ]),
+            And([Ge("i32_dict", Signed(30)), Le("i32_dict", Signed(-30))]), // inverted empty range
+            And([Eq("i32_dict", Signed(99999))]), // dict miss -> 0 rows
+            And([Eq("txt_dict", Chars("nonexistent-dict-val"))]), // dict var miss -> 0 rows
+            And([
+                Eq("f32_col", Real(0.0)),
+                Eq("f64_col", Real(float.from_bits64(0x8000000000000000u64))),
+            ]), // -0.0 == +0.0
+            And([
+                Ge("f32_col", Real(float.from_bits64(0x7ff8000000000000u64))),
+                Le("f32_col", Real(10.0)),
+            ]), // NaN range bound
+            And([Ge("f64_col", Real(-10.0)), Lt("f64_col", Real(10.0)), NotNull("txt_plain")]),
+            And([Gt("i32_dict", Unsigned(3000000000u64))]), // cross-signed always false
+            And([Lt("i32_dict", Unsigned(3000000000u64))]), // cross-signed all non-null
+            And([Gt("u32_col", Signed(-10))]), // cross-signed all non-null
+            And([Lt("u32_col", Signed(-10))]), // cross-signed always false
+            And([
+                Ge("i32_dict", Signed(-30)),
+                Or([
+                    Eq("txt_dict", Chars("cat-1")),
+                    And([NotNull("f64_col"), Gt("f64_col", Real(5.0))]),
+                ]),
+            ]),
+        ]
+        for i in 0u64 .. list.len(fixed_preds) {
+            let proj: Option[List[String]] = match i % 4 {
+                0 => None,
+                1 => Some(["id", "txt_plain", "bin_col"]),
+                2 => Some(["i32_dict", "f64_col", "txt_dict"]),
+                _ => Some(["txt_plain"]),
+            }
+            check_query_against_oracle(
+                tasks,
+                data,
+                f,
+                names,
+                all_rows,
+                Query(
+                    columns: take proj,
+                    groups: None,
+                    filter: Some(clone(fixed_preds[i])),
+                ), "c\(comp_idx)-fixed-\(i)",
+            )?
+        }
+
+        // 48 randomized compound queries per compression mode (96 total randomized queries!).
+        let proj_sets: List[
+            Option[List[String]],
+        ] = [
+            None,
+            Some(["id", "txt_plain"]),
+            Some(["i32_dict", "u32_col", "f32_col", "txt_dict"]),
+            Some(["bin_col", "b_col", "u64_col"]),
+            Some(["f64_col", "i32_plain"]),
+        ]
+        for trial in 0u64 .. 48 {
+            let shape = trial % 5
+            let pred: Pred = if shape == 0 {
+                // Fused same-column range + 2 extra AND terms (TPC-H Q6 shape).
+                let lo: i64 = int.truncate(t0_next_rng(mut rng) % 80) - 50i64
+                let hi: i64 = lo + int.truncate(t0_next_rng(mut rng) % 50)
+                And([
+                    Ge("i32_dict", Signed(lo)),
+                    Lt("i32_dict", Signed(hi)),
+                    gen_random_atom(mut rng),
+                    gen_random_atom(mut rng),
+                ])
+            } else if shape == 1 {
+                // Pure 3..5 term AND.
+                let k = 3u64 + (t0_next_rng(mut rng) % 3)
+                let mut ts: List[Pred] = list.with_capacity(k)
+                for _ in 0u64 .. k {
+                    list.push(mut ts, gen_random_atom(mut rng))
+                }
+                And(take ts)
+            } else if shape == 2 {
+                // Pure 2..4 term OR.
+                let k = 2u64 + (t0_next_rng(mut rng) % 3)
+                let mut ts: List[Pred] = list.with_capacity(k)
+                for _ in 0u64 .. k {
+                    list.push(mut ts, gen_random_atom(mut rng))
+                }
+                Or(take ts)
+            } else if shape == 3 {
+                // Nested And([atom, Or([atom, And([atom, atom])])]).
+                And([
+                    gen_random_atom(mut rng),
+                    Or([
+                        gen_random_atom(mut rng),
+                        And([gen_random_atom(mut rng), gen_random_atom(mut rng)]),
+                    ]),
+                ])
+            } else {
+                // Single-column range on f64/i32_plain/u64 + OR.
+                let lo: f64 = float.from_int(t0_next_rng(mut rng) % 40) - 25.0
+                let hi: f64 = lo + float.from_int(t0_next_rng(mut rng) % 35)
+                And([
+                    Ge("f64_col", Real(lo)),
+                    Le("f64_col", Real(hi)),
+                    Or([gen_random_atom(mut rng), gen_random_atom(mut rng)]),
+                ])
+            }
+            let proj = clone(proj_sets[trial % list.len(proj_sets)])
+            check_query_against_oracle(
+                tasks,
+                data,
+                f,
+                names,
+                all_rows,
+                Query(
+                    columns: take proj,
+                    groups: None,
+                    filter: Some(take pred),
+                ), "c\(comp_idx)-rand-\(trial)",
+            )?
+        }
+    }
+    Ok(())
+}

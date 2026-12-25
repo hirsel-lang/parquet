@@ -322,10 +322,23 @@ pub fn read_rows[T](
     l: Limits,
 ) -> Result[List[T], Fault] {
     if let Some(ops) = r.fast_assemble {
-        let Decoded(cols: decoded, pred, all_pass) = decode_staged(f, p, n, data, spans, l)?
+        let Decoded(
+            cols: decoded,
+            all_pass,
+            row_mask,
+            kept,
+        ) = decode_staged(f, p, n, data, spans, l)?
         let g = f.groups[p.groups[n]]
         let projected = list.len(p.columns)
-        let _ = admit_output(decoded, g.rows, projected, pred, l.output_bytes)?
+        let _ = admit_output_masked(
+            decoded,
+            g.rows,
+            projected,
+            all_pass,
+            row_mask,
+            kept,
+            l.output_bytes,
+        )?
         let mut col_nullable: List[bool] = list.new()
         for i in p.decode {
             list.push(mut col_nullable, f.fields[i].nullable)
@@ -427,13 +440,13 @@ pub fn read_rows[T](
                 }
                 return Ok(take out)
             }
-            let Some(cp) = pred else {
-                return Error(Decode)
+            if kept == 0 {
+                return Ok(list.new())
             }
-            let mut out: List[T] = list.new()
+            let mut out: List[T] = list.with_capacity(kept)
             let mut raw: Bytes = list.with_capacity(128)
             for row_i in 0u64 .. g.rows {
-                if holds_bufs(cp, decoded, row_i) {
+                if row_mask[row_i] != 0u8 {
                     list.clear(mut raw)
                     assemble_row_plan(plan, ops, decoded, row_i, mut raw)?
                     let mut at = 0u64

@@ -233,7 +233,7 @@ pub fn writer(
             let Some(checked) = std.zstd.checked_level(level) else {
                 return Error(Level(level))
             }
-            let profile = std.zstd.Profile(level: checked, window_log: 18, checksum: true)
+            let profile = std.zstd.Profile(level: checked, window_log: 18, checksum: false)
             let encoder = std.zstd.try_encoder(profile, 0x7fffffff) ?=> |_| EncoderCapacity
             ZstdPages(profile, take encoder)
         },

@@ -4,7 +4,8 @@
 
 fn decode_page(data: Bytes, plain: u64) -> Result[Bytes, Fault] {
     let mut out: Bytes = list.new()
-    decompress_into(1, data, plain, mut out)?
+    let mut zr = new_zstd_reuse()
+    decompress_into(1, data, plain, mut out, mut zr)?
     Ok(take out)
 }
 
@@ -31,8 +32,9 @@ pub fn snappy_streams_decode_by_the_format() -> Result[(), String] {
         return Error("long literal output")
     }
     let mut out: Bytes = [17]
+    let mut zr = new_zstd_reuse()
     for plain in [11u64, 13u64] {
-        match decompress_into(1, [12u8, 8], plain, mut out) {
+        match decompress_into(1, [12u8, 8], plain, mut out, mut zr) {
             Error(Corrupt(reason)) if reason == "snappy length differs from its page header" => (),
             _ => return Error("page length must be checked before decoding the body"),
         }

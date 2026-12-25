@@ -703,8 +703,368 @@ pub fn group_ranges(f: File, p: Plan, n: u64, l: Limits) -> Result[Spans, Fault]
 
 type Decoded {
     cols: List[ColBuf],
-    pred: Option[CompiledPred],
     all_pass: bool,
+    row_mask: Bytes,
+    kept: u64,
+}
+
+type ChunkSlice {
+    buf_off: u64,
+    raw_len: u64,
+    info: ChunkInfo,
+    off_idx_off: u64,
+    off_idx_len: u64,
+    col_idx_off: u64,
+    col_idx_len: u64,
+}
+
+fn mark_pred_cols(cp: CompiledPred, mut flags: List[bool]) {
+    match cp {
+        CmpCol(at, _, _) | CmpIsNull(at) | CmpNotNull(at) => {
+            flags[at] = true
+        },
+        CmpAnd(ps) | CmpOr(ps) => for q in ps {
+            mark_pred_cols(q, mut flags)
+        },
+    }
+}
+
+fn collect_top_and(
+    cp: CompiledPred,
+    mut single: List[List[ColTerm]],
+    mut residuals: List[CompiledPred],
+    mut in_residual: List[bool],
+) {
+    match cp {
+        CmpAnd(ps) => for q in ps {
+            collect_top_and(q, mut single, mut residuals, mut in_residual)
+        },
+        CmpCol(at, op, v) => list.push(mut single[at], TermCmp(op, clone(v))),
+        CmpIsNull(at) => list.push(mut single[at], TermIsNull),
+        CmpNotNull(at) => list.push(mut single[at], TermNotNull),
+        CmpOr(_) => {
+            mark_pred_cols(cp, mut in_residual)
+            list.push(mut residuals, clone(cp))
+        },
+    }
+}
+
+fn col_filter_priority(terms: List[ColTerm], kind: Kind) -> u64 {
+    let is_var = match kind {
+        Text | Blob => true,
+        _ => false,
+    }
+    let mut has_null = false
+    let mut has_eq = false
+    let mut has_lo = false
+    let mut has_hi = false
+    for t in terms {
+        match t {
+            TermIsNull | TermNotNull => {
+                has_null = true
+            },
+            TermCmp(op, _) => {
+                if op == 0 {
+                    has_eq = true
+                } else if op == 1 || op == 2 {
+                    has_hi = true
+                } else {
+                    has_lo = true
+                }
+            },
+        }
+    }
+    if has_null && !has_eq && !has_lo && !has_hi {
+        return 0u64
+    }
+    if !is_var {
+        if has_eq {
+            return 1u64
+        }
+        if has_lo && has_hi {
+            return 2u64
+        }
+        return 3u64
+    }
+    if has_eq {
+        4u64
+    } else {
+        5u64
+    }
+}
+
+fn decode_group_two_stage(
+    src: Bytes,
+    slices: List[ChunkSlice],
+    fields: List[Field],
+    kinds: List[Kind],
+    proj_count: u64,
+    rows: u64,
+    all_pass: bool,
+    pred: Option[CompiledPred],
+    l: Limits,
+    work_init: u64,
+    mut zr: ZstdReuse,
+) -> Result[Decoded, Fault] {
+    let width = list.len(fields)
+    let mut budget = l.group_bytes
+    let mut work = work_init
+    if all_pass {
+        let mut cols: List[ColBuf] = list.with_capacity(proj_count)
+        for i in 0u64 .. proj_count {
+            let s = slices[i]
+            let raw_view = list.slice(src, s.buf_off, s.buf_off + s.raw_len)
+            list.push(
+                mut cols,
+                decode_chunk_buf(
+                    raw_view,
+                    fields[i],
+                    kinds[i],
+                    s.info,
+                    l,
+                    mut budget,
+                    mut work,
+                    mut zr,
+                )?,
+            )
+        }
+        return Ok(Decoded(cols: take cols, all_pass: true, row_mask: list.new(), kept: rows))
+    }
+    let Some(cp) = pred else {
+        return Error(Decode)
+    }
+    let mut single: List[List[ColTerm]] = list.with_capacity(width)
+    let mut in_residual: List[bool] = list.with_capacity(width)
+    let mut cols: List[ColBuf] = list.with_capacity(width)
+    let mut decoded_flag: List[bool] = list.with_capacity(width)
+    for i in 0u64 .. width {
+        list.push(mut single, list.new())
+        list.push(mut in_residual, false)
+        list.push(mut cols, empty_col_buf(kinds[i]))
+        list.push(mut decoded_flag, false)
+    }
+    let mut residuals: List[CompiledPred] = list.new()
+    collect_top_and(cp, mut single, mut residuals, mut in_residual)
+    let mut mask: Bytes = list.with_capacity(rows)
+    list.fill(mut mask, rows, 1u8)
+    let mut kept = rows
+    // Order single-column AND filter columns by selectivity priority, then smaller chunk size.
+    let mut filter_order: List[(u64, u64, u64)] = list.new()
+    for i in 0u64 .. width {
+        if list.len(single[i]) > 0 {
+            let prio = col_filter_priority(single[i], kinds[i])
+            list.push(mut filter_order, (prio, slices[i].raw_len, i))
+        }
+    }
+    if list.len(filter_order) > 1 {
+        list.sort(
+            mut filter_order,
+            fn(a: (u64, u64, u64), b: (u64, u64, u64)) -> Order {
+                if a.0 != b.0 {
+                    if a.0 < b.0 {
+                        Less
+                    } else {
+                        Greater
+                    }
+                } else if a.1 != b.1 {
+                    if a.1 < b.1 {
+                        Less
+                    } else {
+                        Greater
+                    }
+                } else if a.2 < b.2 {
+                    Less
+                } else if a.2 > b.2 {
+                    Greater
+                } else {
+                    Equal
+                }
+            },
+        )
+    }
+    // Stage 1A: single-column AND filter columns with page-index / V1 stats / dict pruning.
+    for (_, _, c) in filter_order {
+        if kept == 0 {
+            break
+        }
+        let s = slices[c]
+        let raw_view = list.slice(src, s.buf_off, s.buf_off + s.raw_len)
+        let page_stats = if s.off_idx_len > 0 && s.col_idx_len > 0 {
+            parse_page_index(
+                list.slice(src, s.off_idx_off, s.off_idx_off + s.off_idx_len),
+                list.slice(src, s.col_idx_off, s.col_idx_off + s.col_idx_len),
+                kinds[c],
+                rows,
+            )
+        } else {
+            None
+        }
+        let need_mat = c < proj_count || in_residual[c]
+        let (
+            take cb,
+            applied,
+        ) = decode_chunk_filtered(
+            raw_view,
+            fields[c],
+            kinds[c],
+            s.info,
+            l,
+            mut budget,
+            mut work,
+            mut zr,
+            kept < rows,
+            mut mask,
+            mut kept,
+            single[c],
+            page_stats,
+            need_mat,
+        )?
+        if !applied && kept > 0 {
+            eval_col_terms_and_into(single[c], cb, rows, mut mask, mut kept)
+        }
+        cols[c] = take cb
+        decoded_flag[c] = true
+    }
+    // Stage 1B: columns referenced only by residual predicates (e.g. CmpOr).
+    if kept > 0 && list.len(residuals) > 0 {
+        for c in 0u64 .. width {
+            if in_residual[c] && !decoded_flag[c] {
+                let s = slices[c]
+                let raw_view = list.slice(src, s.buf_off, s.buf_off + s.raw_len)
+                let (
+                    take cb,
+                    _,
+                ) = decode_chunk_filtered(
+                    raw_view,
+                    fields[c],
+                    kinds[c],
+                    s.info,
+                    l,
+                    mut budget,
+                    mut work,
+                    mut zr,
+                    kept < rows,
+                    mut mask,
+                    mut kept,
+                    list.new(),
+                    None,
+                    true,
+                )?
+                cols[c] = take cb
+                decoded_flag[c] = true
+            }
+        }
+        for rp in residuals {
+            if kept == 0 {
+                break
+            }
+            eval_pred_and_into(rp, cols, rows, mut mask, mut kept)
+        }
+    }
+    // Stage 2: decode surviving payload columns (skip completely when kept == 0!).
+    if kept > 0 {
+        for c in 0u64 .. proj_count {
+            if !decoded_flag[c] {
+                let s = slices[c]
+                let raw_view = list.slice(src, s.buf_off, s.buf_off + s.raw_len)
+                let (
+                    take cb,
+                    _,
+                ) = decode_chunk_filtered(
+                    raw_view,
+                    fields[c],
+                    kinds[c],
+                    s.info,
+                    l,
+                    mut budget,
+                    mut work,
+                    mut zr,
+                    kept < rows,
+                    mut mask,
+                    mut kept,
+                    list.new(),
+                    None,
+                    true,
+                )?
+                cols[c] = take cb
+                decoded_flag[c] = true
+            }
+        }
+    }
+    if list.len(cols) > proj_count {
+        list.truncate(mut cols, proj_count)
+    }
+    Ok(Decoded(cols: take cols, all_pass: false, row_mask: take mask, kept))
+}
+
+fn decode_staged_with_index(
+    f: File,
+    p: Plan,
+    n: u64,
+    data: Bytes,
+    span_idx: SpanIndex,
+    l: Limits,
+    mut zr: ZstdReuse,
+) -> Result[Decoded, Fault] {
+    let ranges = checked_ranges(f, p, n, l)?
+    let index = p.groups[n]
+    let g = f.groups[index]
+    let width = list.len(p.decode)
+    let mut slices: List[ChunkSlice] = list.with_capacity(width)
+    let mut fields: List[Field] = list.with_capacity(width)
+    let mut kinds: List[Kind] = list.with_capacity(width)
+    let mut names: List[String] = list.with_capacity(width)
+    for i in p.decode {
+        let info = g.chunks[i]
+        let pos = span_index_at(span_idx, info.offset, info.length)?
+        let (off_idx_off, off_idx_len) = match info.offset_index {
+            Some((ioff, ilen)) => match span_index_at(span_idx, ioff, ilen) {
+                Ok(p0) => (p0, ilen),
+                Error(_) => (0u64, 0u64),
+            },
+            None => (0u64, 0u64),
+        }
+        let (col_idx_off, col_idx_len) = match info.column_index {
+            Some((ioff, ilen)) => match span_index_at(span_idx, ioff, ilen) {
+                Ok(p0) => (p0, ilen),
+                Error(_) => (0u64, 0u64),
+            },
+            None => (0u64, 0u64),
+        }
+        list.push(
+            mut slices,
+            ChunkSlice(
+                buf_off: pos,
+                raw_len: info.length,
+                info: clone(info),
+                off_idx_off,
+                off_idx_len,
+                col_idx_off,
+                col_idx_len,
+            ),
+        )
+        list.push(mut fields, clone(f.fields[i]))
+        list.push(mut kinds, readable(f, i)?)
+        list.push(mut names, clone(f.fields[i].name))
+    }
+    let pred = match p.filter {
+        Some(q) if !must_match(f, index, q) => Some(compile_pred(q, names)),
+        _ => None,
+    }
+    let all_pass = !option.is_some(pred)
+    decode_group_two_stage(
+        data,
+        slices,
+        fields,
+        kinds,
+        list.len(p.columns),
+        g.rows,
+        all_pass,
+        pred,
+        l,
+        ranges.work,
+        mut zr,
+    )
 }
 
 fn decode_staged(
@@ -715,37 +1075,9 @@ fn decode_staged(
     spans: Spans,
     l: Limits,
 ) -> Result[Decoded, Fault] {
-    let ranges = checked_ranges(f, p, n, l)?
-    check_spans(f.size, data, spans)?
-    let index = p.groups[n]
-    let g = f.groups[index]
-    let mut budget = l.group_bytes
-    let mut work = ranges.work
-    let mut cols: List[ColBuf] = list.with_capacity(list.len(p.decode))
-    let mut names: List[String] = list.new()
-    for i in p.decode {
-        let info = g.chunks[i]
-        let pos = span_at(data, spans, info.offset, info.length)?
-        let raw: View[Bytes] = list.slice(data, pos, pos + info.length)
-        list.push(
-            mut cols,
-            decode_chunk_buf(raw, f.fields[i], readable(f, i)?, info, l, mut budget, mut work)?,
-        )
-        list.push(mut names, clone(f.fields[i].name))
-    }
-    let pred = match p.filter {
-        Some(q) if !must_match(f, index, q) => Some(compile_pred(q, names)),
-        _ => None,
-    }
-    let all_pass = !option.is_some(pred)
-    Ok(Decoded(cols: take cols, pred: take pred, all_pass))
-}
-
-fn selected(pred: Option[CompiledPred], cols: List[ColBuf], row: u64) -> bool {
-    match pred {
-        None => true,
-        Some(q) => holds_bufs(q, cols, row),
-    }
+    let span_idx = build_span_index(f.size, list.len(data), spans)?
+    let mut zr = new_zstd_reuse()
+    decode_staged_with_index(f, p, n, data, span_idx, l, mut zr)
 }
 
 fn variable_size(col: ColBuf, r: u64) -> u64 {
@@ -759,17 +1091,22 @@ fn variable_size(col: ColBuf, r: u64) -> u64 {
     }
 }
 
-fn admit_output(
+fn admit_output_masked(
     cols: List[ColBuf],
     rows: u64,
     projected: u64,
-    pred: Option[CompiledPred],
+    all_pass: bool,
+    row_mask: Bytes,
+    known_kept: u64,
     limit: u64,
 ) -> Result[u64, Fault] {
+    if !all_pass && known_kept == 0 {
+        return Ok(0u64)
+    }
     let mut left = limit
     let mut kept = 0u64
     for r in 0u64 .. rows {
-        if !selected(pred, cols, r) {
+        if !all_pass && row_mask[r] == 0u8 {
             continue
         }
         let base = 32 + 64 * projected
@@ -828,20 +1165,33 @@ fn cell_at(col: ColBuf, r: u64) -> Cell {
     }
 }
 
-fn materialize(
+fn materialize_masked(
     cols: List[ColBuf],
     rows: u64,
     projected: u64,
-    pred: Option[CompiledPred],
+    all_pass: bool,
+    row_mask: Bytes,
+    known_kept: u64,
     l: Limits,
 ) -> Result[(List[List[Cell]], u64), Fault] {
-    let kept = admit_output(cols, rows, projected, pred, l.output_bytes)?
+    let kept = admit_output_masked(
+        cols,
+        rows,
+        projected,
+        all_pass,
+        row_mask,
+        known_kept,
+        l.output_bytes,
+    )?
     let mut out: List[List[Cell]] = list.with_capacity(projected)
     for _ in 0u64 .. projected {
         list.push(mut out, list.with_capacity(kept))
     }
+    if kept == 0 {
+        return Ok((take out, 0u64))
+    }
     for r in 0u64 .. rows {
-        if selected(pred, cols, r) {
+        if all_pass || row_mask[r] != 0u8 {
             for k in 0u64 .. projected {
                 list.push(mut out[k], cell_at(cols[k], r))
             }
@@ -863,7 +1213,15 @@ pub fn read_group(
     let (
         take columns,
         rows,
-    ) = materialize(d.cols, f.groups[index].rows, list.len(p.columns), d.pred, l)?
+    ) = materialize_masked(
+        d.cols,
+        f.groups[index].rows,
+        list.len(p.columns),
+        d.all_pass,
+        d.row_mask,
+        d.kept,
+        l,
+    )?
     let mut fields: List[Field] = list.new()
     for i in p.columns {
         list.push(mut fields, clone(f.fields[i]))
@@ -1028,636 +1386,474 @@ pub fn col_var_bytes(g: ColumnGroup, col: u64, index: u64) -> View[Bytes] in g {
     }
 }
 
-fn eval_cmp_u32(raw: Bytes, valid: Bytes, rows: u64, op: u8, t: u32) -> Bytes {
-    let mut mask: Bytes = list.with_capacity(rows)
+fn eval_range_i32_and(
+    raw: Bytes,
+    valid: Bytes,
+    rows: u64,
+    lo: i32,
+    lo_strict: bool,
+    hi: i32,
+    hi_strict: bool,
+    mut mask: Bytes,
+    mut kept: u64,
+) {
     let has_v = list.len(valid) != 0
-    if !has_v {
-        match op {
-            0 => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                list.push(
-                    mut mask,
-                    if w == t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            1 => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                list.push(
-                    mut mask,
-                    if w < t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            2 => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                list.push(
-                    mut mask,
-                    if w <= t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            3 => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                list.push(
-                    mut mask,
-                    if w > t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            _ => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                list.push(
-                    mut mask,
-                    if w >= t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
+    for r in 0u64 .. rows {
+        if mask[r] == 0u8 {
+            continue
         }
-    } else {
-        match op {
-            0 => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && w == t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            1 => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && w < t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            2 => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && w <= t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            3 => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && w > t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            _ => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && w >= t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
+        if has_v && valid[r] == 0u8 {
+            mask[r] = 0u8
+            kept -= 1
+            continue
+        }
+        let w: u32 = list.word_le(raw, r * 4)
+        let v: i32 = int.truncate(w)
+        let ok_lo = if lo_strict {
+            v > lo
+        } else {
+            v >= lo
+        }
+        let ok_hi = if hi_strict {
+            v < hi
+        } else {
+            v <= hi
+        }
+        if !ok_lo || !ok_hi {
+            mask[r] = 0u8
+            kept -= 1
         }
     }
-    take mask
 }
 
-fn eval_cmp_i32(raw: Bytes, valid: Bytes, rows: u64, op: u8, t: i32) -> Bytes {
-    let mut mask: Bytes = list.with_capacity(rows)
+fn eval_range_u32_and(
+    raw: Bytes,
+    valid: Bytes,
+    rows: u64,
+    lo: u32,
+    lo_strict: bool,
+    hi: u32,
+    hi_strict: bool,
+    mut mask: Bytes,
+    mut kept: u64,
+) {
     let has_v = list.len(valid) != 0
-    if !has_v {
-        match op {
-            0 => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                let v: i32 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if v == t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            1 => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                let v: i32 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if v < t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            2 => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                let v: i32 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if v <= t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            3 => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                let v: i32 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if v > t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            _ => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                let v: i32 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if v >= t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
+    for r in 0u64 .. rows {
+        if mask[r] == 0u8 {
+            continue
         }
-    } else {
-        match op {
-            0 => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                let v: i32 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && v == t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            1 => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                let v: i32 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && v < t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            2 => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                let v: i32 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && v <= t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            3 => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                let v: i32 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && v > t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            _ => for r in 0u64 .. rows {
-                let w: u32 = list.word_le(raw, r * 4)
-                let v: i32 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && v >= t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
+        if has_v && valid[r] == 0u8 {
+            mask[r] = 0u8
+            kept -= 1
+            continue
+        }
+        let v: u32 = list.word_le(raw, r * 4)
+        let ok_lo = if lo_strict {
+            v > lo
+        } else {
+            v >= lo
+        }
+        let ok_hi = if hi_strict {
+            v < hi
+        } else {
+            v <= hi
+        }
+        if !ok_lo || !ok_hi {
+            mask[r] = 0u8
+            kept -= 1
         }
     }
-    take mask
 }
 
-fn eval_cmp_u64(raw: Bytes, valid: Bytes, rows: u64, op: u8, t: u64) -> Bytes {
-    let mut mask: Bytes = list.with_capacity(rows)
+fn eval_range_i64_and(
+    raw: Bytes,
+    valid: Bytes,
+    rows: u64,
+    lo: i64,
+    lo_strict: bool,
+    hi: i64,
+    hi_strict: bool,
+    mut mask: Bytes,
+    mut kept: u64,
+) {
     let has_v = list.len(valid) != 0
-    if !has_v {
-        match op {
-            0 => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                list.push(
-                    mut mask,
-                    if w == t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            1 => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                list.push(
-                    mut mask,
-                    if w < t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            2 => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                list.push(
-                    mut mask,
-                    if w <= t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            3 => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                list.push(
-                    mut mask,
-                    if w > t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            _ => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                list.push(
-                    mut mask,
-                    if w >= t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
+    for r in 0u64 .. rows {
+        if mask[r] == 0u8 {
+            continue
         }
-    } else {
-        match op {
-            0 => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && w == t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            1 => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && w < t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            2 => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && w <= t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            3 => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && w > t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            _ => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && w >= t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
+        if has_v && valid[r] == 0u8 {
+            mask[r] = 0u8
+            kept -= 1
+            continue
+        }
+        let w: u64 = list.word_le(raw, r * 8)
+        let v: i64 = int.truncate(w)
+        let ok_lo = if lo_strict {
+            v > lo
+        } else {
+            v >= lo
+        }
+        let ok_hi = if hi_strict {
+            v < hi
+        } else {
+            v <= hi
+        }
+        if !ok_lo || !ok_hi {
+            mask[r] = 0u8
+            kept -= 1
         }
     }
-    take mask
 }
 
-fn eval_cmp_i64(raw: Bytes, valid: Bytes, rows: u64, op: u8, t: i64) -> Bytes {
-    let mut mask: Bytes = list.with_capacity(rows)
+fn eval_range_u64_and(
+    raw: Bytes,
+    valid: Bytes,
+    rows: u64,
+    lo: u64,
+    lo_strict: bool,
+    hi: u64,
+    hi_strict: bool,
+    mut mask: Bytes,
+    mut kept: u64,
+) {
     let has_v = list.len(valid) != 0
-    if !has_v {
-        match op {
-            0 => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                let v: i64 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if v == t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            1 => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                let v: i64 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if v < t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            2 => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                let v: i64 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if v <= t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            3 => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                let v: i64 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if v > t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            _ => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                let v: i64 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if v >= t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
+    for r in 0u64 .. rows {
+        if mask[r] == 0u8 {
+            continue
         }
-    } else {
-        match op {
-            0 => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                let v: i64 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && v == t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            1 => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                let v: i64 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && v < t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            2 => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                let v: i64 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && v <= t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            3 => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                let v: i64 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && v > t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
-            _ => for r in 0u64 .. rows {
-                let w: u64 = list.word_le(raw, r * 8)
-                let v: i64 = int.truncate(w)
-                list.push(
-                    mut mask,
-                    if valid[r] != 0 && v >= t {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-            },
+        if has_v && valid[r] == 0u8 {
+            mask[r] = 0u8
+            kept -= 1
+            continue
+        }
+        let v: u64 = list.word_le(raw, r * 8)
+        let ok_lo = if lo_strict {
+            v > lo
+        } else {
+            v >= lo
+        }
+        let ok_hi = if hi_strict {
+            v < hi
+        } else {
+            v <= hi
+        }
+        if !ok_lo || !ok_hi {
+            mask[r] = 0u8
+            kept -= 1
         }
     }
-    take mask
 }
 
-fn eval_pred_mask(cp: CompiledPred, cols: List[ColBuf], rows: u64) -> Bytes {
-    match cp {
-        CmpAnd(ps) => {
-            if list.len(ps) == 0 {
-                let mut m: Bytes = list.with_capacity(rows)
-                list.fill(mut m, rows, 1u8)
-                return take m
-            }
-            let mut m = eval_pred_mask(ps[0], cols, rows)
-            for k in 1u64 .. list.len(ps) {
-                let sub = eval_pred_mask(ps[k], cols, rows)
+fn eval_range_f32_and(
+    raw: Bytes,
+    valid: Bytes,
+    rows: u64,
+    lo: f64,
+    lo_strict: bool,
+    hi: f64,
+    hi_strict: bool,
+    mut mask: Bytes,
+    mut kept: u64,
+) {
+    if std.float.is_nan(lo) || std.float.is_nan(hi) {
+        zero_mask_range(mut mask, mut kept, 0u64, rows)
+        return
+    }
+    let has_v = list.len(valid) != 0
+    for r in 0u64 .. rows {
+        if mask[r] == 0u8 {
+            continue
+        }
+        if has_v && valid[r] == 0u8 {
+            mask[r] = 0u8
+            kept -= 1
+            continue
+        }
+        let w: u32 = list.word_le(raw, r * 4)
+        let v: f64 = float.widen(float.from_bits32(w))
+        let ok_lo = if lo_strict {
+            v > lo
+        } else {
+            v >= lo
+        }
+        let ok_hi = if hi_strict {
+            v < hi
+        } else {
+            v <= hi
+        }
+        if !ok_lo || !ok_hi {
+            mask[r] = 0u8
+            kept -= 1
+        }
+    }
+}
+
+fn eval_range_f64_and(
+    raw: Bytes,
+    valid: Bytes,
+    rows: u64,
+    lo: f64,
+    lo_strict: bool,
+    hi: f64,
+    hi_strict: bool,
+    mut mask: Bytes,
+    mut kept: u64,
+) {
+    if std.float.is_nan(lo) || std.float.is_nan(hi) {
+        zero_mask_range(mut mask, mut kept, 0u64, rows)
+        return
+    }
+    let has_v = list.len(valid) != 0
+    for r in 0u64 .. rows {
+        if mask[r] == 0u8 {
+            continue
+        }
+        if has_v && valid[r] == 0u8 {
+            mask[r] = 0u8
+            kept -= 1
+            continue
+        }
+        let w: u64 = list.word_le(raw, r * 8)
+        let v: f64 = float.from_bits64(w)
+        let ok_lo = if lo_strict {
+            v > lo
+        } else {
+            v >= lo
+        }
+        let ok_hi = if hi_strict {
+            v < hi
+        } else {
+            v <= hi
+        }
+        if !ok_lo || !ok_hi {
+            mask[r] = 0u8
+            kept -= 1
+        }
+    }
+}
+
+fn eval_cmp_i32_and(
+    raw: Bytes,
+    valid: Bytes,
+    rows: u64,
+    op: u8,
+    t: i32,
+    mut mask: Bytes,
+    mut kept: u64,
+) {
+    let has_v = list.len(valid) != 0
+    for r in 0u64 .. rows {
+        if mask[r] == 0u8 {
+            continue
+        }
+        if has_v && valid[r] == 0u8 {
+            mask[r] = 0u8
+            kept -= 1
+            continue
+        }
+        let w: u32 = list.word_le(raw, r * 4)
+        let v: i32 = int.truncate(w)
+        let ok = match op {
+            0 => v == t,
+            1 => v < t,
+            2 => v <= t,
+            3 => v > t,
+            _ => v >= t,
+        }
+        if !ok {
+            mask[r] = 0u8
+            kept -= 1
+        }
+    }
+}
+
+fn eval_cmp_u32_and(
+    raw: Bytes,
+    valid: Bytes,
+    rows: u64,
+    op: u8,
+    t: u32,
+    mut mask: Bytes,
+    mut kept: u64,
+) {
+    let has_v = list.len(valid) != 0
+    for r in 0u64 .. rows {
+        if mask[r] == 0u8 {
+            continue
+        }
+        if has_v && valid[r] == 0u8 {
+            mask[r] = 0u8
+            kept -= 1
+            continue
+        }
+        let v: u32 = list.word_le(raw, r * 4)
+        let ok = match op {
+            0 => v == t,
+            1 => v < t,
+            2 => v <= t,
+            3 => v > t,
+            _ => v >= t,
+        }
+        if !ok {
+            mask[r] = 0u8
+            kept -= 1
+        }
+    }
+}
+
+fn eval_cmp_i64_and(
+    raw: Bytes,
+    valid: Bytes,
+    rows: u64,
+    op: u8,
+    t: i64,
+    mut mask: Bytes,
+    mut kept: u64,
+) {
+    let has_v = list.len(valid) != 0
+    for r in 0u64 .. rows {
+        if mask[r] == 0u8 {
+            continue
+        }
+        if has_v && valid[r] == 0u8 {
+            mask[r] = 0u8
+            kept -= 1
+            continue
+        }
+        let w: u64 = list.word_le(raw, r * 8)
+        let v: i64 = int.truncate(w)
+        let ok = match op {
+            0 => v == t,
+            1 => v < t,
+            2 => v <= t,
+            3 => v > t,
+            _ => v >= t,
+        }
+        if !ok {
+            mask[r] = 0u8
+            kept -= 1
+        }
+    }
+}
+
+fn eval_cmp_u64_and(
+    raw: Bytes,
+    valid: Bytes,
+    rows: u64,
+    op: u8,
+    t: u64,
+    mut mask: Bytes,
+    mut kept: u64,
+) {
+    let has_v = list.len(valid) != 0
+    for r in 0u64 .. rows {
+        if mask[r] == 0u8 {
+            continue
+        }
+        if has_v && valid[r] == 0u8 {
+            mask[r] = 0u8
+            kept -= 1
+            continue
+        }
+        let v: u64 = list.word_le(raw, r * 8)
+        let ok = match op {
+            0 => v == t,
+            1 => v < t,
+            2 => v <= t,
+            3 => v > t,
+            _ => v >= t,
+        }
+        if !ok {
+            mask[r] = 0u8
+            kept -= 1
+        }
+    }
+}
+
+fn eval_single_term_and(term: ColTerm, col: ColBuf, rows: u64, mut mask: Bytes, mut kept: u64) {
+    if kept == 0 {
+        return
+    }
+    match term {
+        TermIsNull => match col {
+            BufRaw32(_, valid, _)
+                | BufRaw64(_, valid, _)
+                | BufBool(_, valid)
+                | BufVar(_, _, valid, _) => if list.len(valid) == 0 {
+                zero_mask_range(mut mask, mut kept, 0u64, rows)
+            } else {
                 for r in 0u64 .. rows {
-                    m[r] = m[r] & sub[r]
+                    if mask[r] != 0u8 && valid[r] != 0u8 {
+                        mask[r] = 0u8
+                        kept -= 1
+                    }
                 }
-            }
-            take m
+            },
+            BufDictVar(_, _, ids, _) => for r in 0u64 .. rows {
+                if mask[r] != 0u8 && ids[r] != NULL_ID {
+                    mask[r] = 0u8
+                    kept -= 1
+                }
+            },
         },
-        CmpOr(ps) => {
-            let mut m: Bytes = list.with_capacity(rows)
-            list.fill(mut m, rows, 0u8)
-            for q in ps {
-                let sub = eval_pred_mask(q, cols, rows)
+        TermNotNull => match col {
+            BufRaw32(_, valid, _)
+                | BufRaw64(_, valid, _)
+                | BufBool(_, valid)
+                | BufVar(_, _, valid, _) => if list.len(valid) != 0 {
                 for r in 0u64 .. rows {
-                    m[r] = m[r] | sub[r]
+                    if mask[r] != 0u8 && valid[r] == 0u8 {
+                        mask[r] = 0u8
+                        kept -= 1
+                    }
                 }
-            }
-            take m
+            },
+            BufDictVar(_, _, ids, _) => for r in 0u64 .. rows {
+                if mask[r] != 0u8 && ids[r] == NULL_ID {
+                    mask[r] = 0u8
+                    kept -= 1
+                }
+            },
         },
-        CmpIsNull(at) => {
-            let mut m: Bytes = list.with_capacity(rows)
-            match cols[at] {
-                BufRaw32(_, valid, _)
-                    | BufRaw64(_, valid, _)
-                    | BufBool(_, valid)
-                    | BufVar(_, _, valid, _) => if list.len(valid) == 0 {
-                    list.fill(mut m, rows, 0u8)
-                } else {
-                    for r in 0u64 .. rows {
-                        list.push(
-                            mut m,
-                            if valid[r] == 0 {
-                                1u8
-                            } else {
-                                0u8
-                            },
-                        )
-                    }
-                },
-                BufDictVar(_, _, ids, _) => for r in 0u64 .. rows {
-                    list.push(
-                        mut m,
-                        if ids[r] == NULL_ID {
-                            1u8
-                        } else {
-                            0u8
-                        },
-                    )
-                },
-            }
-            take m
-        },
-        CmpNotNull(at) => {
-            let mut m: Bytes = list.with_capacity(rows)
-            match cols[at] {
-                BufRaw32(_, valid, _)
-                    | BufRaw64(_, valid, _)
-                    | BufBool(_, valid)
-                    | BufVar(_, _, valid, _) => if list.len(valid) == 0 {
-                    list.fill(mut m, rows, 1u8)
-                } else {
-                    for r in 0u64 .. rows {
-                        list.push(
-                            mut m,
-                            if valid[r] != 0 {
-                                1u8
-                            } else {
-                                0u8
-                            },
-                        )
-                    }
-                },
-                BufDictVar(_, _, ids, _) => for r in 0u64 .. rows {
-                    list.push(
-                        mut m,
-                        if ids[r] != NULL_ID {
-                            1u8
-                        } else {
-                            0u8
-                        },
-                    )
-                },
-            }
-            take m
-        },
-        CmpCol(at, op, target) => match cols[at] {
+        TermCmp(op, target) => match col {
             BufRaw32(raw, valid, kind) => match kind {
                 Uint(_) => match target {
                     Unsigned(
                         t,
-                    ) if t <= 0xffffffffu64 => eval_cmp_u32(raw, valid, rows, op, int.narrow(t)),
+                    ) if t
+                        <= 0xffffffffu64 => eval_cmp_u32_and(
+                        raw,
+                        valid,
+                        rows,
+                        op,
+                        int.narrow(t),
+                        mut mask,
+                        mut kept,
+                    ),
                     Signed(
                         t,
                     ) if t >= 0
                         && t
-                            <= 0xffffffffi64 => eval_cmp_u32(raw, valid, rows, op, int.truncate(t)),
-                    _ => {
-                        let mut m: Bytes = list.with_capacity(rows)
-                        for r in 0u64 .. rows {
-                            list.push(
-                                mut m,
-                                if holds_bufs(cp, cols, r) {
-                                    1u8
-                                } else {
-                                    0u8
-                                },
-                            )
+                            <= 0xffffffffi64 => eval_cmp_u32_and(
+                        raw,
+                        valid,
+                        rows,
+                        op,
+                        int.truncate(t),
+                        mut mask,
+                        mut kept,
+                    ),
+                    _ => for r in 0u64 .. rows {
+                        if mask[r] != 0u8 {
+                            let ok = match buf_compare(col, r, target) {
+                                Some(o) => op_matches(op, o),
+                                None => false,
+                            }
+                            if !ok {
+                                mask[r] = 0u8
+                                kept -= 1
+                            }
                         }
-                        take m
                     },
                 },
                 Int(_) => match target {
@@ -1665,151 +1861,536 @@ fn eval_pred_mask(cp: CompiledPred, cols: List[ColBuf], rows: u64) -> Bytes {
                         t,
                     ) if t >= -2147483648i64
                         && t
-                            <= 2147483647i64 => eval_cmp_i32(raw, valid, rows, op, int.truncate(t)),
-                    Unsigned(
-                        t,
-                    ) if t <= 2147483647u64 => eval_cmp_i32(raw, valid, rows, op, int.truncate(t)),
-                    _ => {
-                        let mut m: Bytes = list.with_capacity(rows)
-                        for r in 0u64 .. rows {
-                            list.push(
-                                mut m,
-                                if holds_bufs(cp, cols, r) {
-                                    1u8
-                                } else {
-                                    0u8
-                                },
-                            )
-                        }
-                        take m
-                    },
-                },
-                _ => {
-                    let mut m: Bytes = list.with_capacity(rows)
-                    for r in 0u64 .. rows {
-                        list.push(
-                            mut m,
-                            if holds_bufs(cp, cols, r) {
-                                1u8
-                            } else {
-                                0u8
-                            },
-                        )
-                    }
-                    take m
-                },
-            },
-            BufRaw64(raw, valid, kind) => match kind {
-                Uint(_) => match target {
-                    Unsigned(t) => eval_cmp_u64(raw, valid, rows, op, t),
-                    Signed(t) if t >= 0 => eval_cmp_u64(raw, valid, rows, op, int.truncate(t)),
-                    _ => {
-                        let mut m: Bytes = list.with_capacity(rows)
-                        for r in 0u64 .. rows {
-                            list.push(
-                                mut m,
-                                if holds_bufs(cp, cols, r) {
-                                    1u8
-                                } else {
-                                    0u8
-                                },
-                            )
-                        }
-                        take m
-                    },
-                },
-                Int(_) | Micros => match target {
-                    Signed(t) => eval_cmp_i64(raw, valid, rows, op, t),
-                    Unsigned(
-                        t,
-                    ) if t
-                        <= 0x7fffffffffffffffu64 => eval_cmp_i64(
+                            <= 2147483647i64 => eval_cmp_i32_and(
                         raw,
                         valid,
                         rows,
                         op,
                         int.truncate(t),
+                        mut mask,
+                        mut kept,
                     ),
-                    _ => {
-                        let mut m: Bytes = list.with_capacity(rows)
-                        for r in 0u64 .. rows {
-                            list.push(
-                                mut m,
-                                if holds_bufs(cp, cols, r) {
-                                    1u8
-                                } else {
-                                    0u8
-                                },
-                            )
+                    Unsigned(
+                        t,
+                    ) if t
+                        <= 2147483647u64 => eval_cmp_i32_and(
+                        raw,
+                        valid,
+                        rows,
+                        op,
+                        int.truncate(t),
+                        mut mask,
+                        mut kept,
+                    ),
+                    _ => for r in 0u64 .. rows {
+                        if mask[r] != 0u8 {
+                            let ok = match buf_compare(col, r, target) {
+                                Some(o) => op_matches(op, o),
+                                None => false,
+                            }
+                            if !ok {
+                                mask[r] = 0u8
+                                kept -= 1
+                            }
                         }
-                        take m
                     },
                 },
-                _ => {
-                    let mut m: Bytes = list.with_capacity(rows)
-                    for r in 0u64 .. rows {
-                        list.push(
-                            mut m,
-                            if holds_bufs(cp, cols, r) {
-                                1u8
-                            } else {
-                                0u8
-                            },
-                        )
+                _ => for r in 0u64 .. rows {
+                    if mask[r] != 0u8 {
+                        let ok = match buf_compare(col, r, target) {
+                            Some(o) => op_matches(op, o),
+                            None => false,
+                        }
+                        if !ok {
+                            mask[r] = 0u8
+                            kept -= 1
+                        }
                     }
-                    take m
                 },
             },
-            BufDictVar(data, offsets, ids, _) => {
-                let dlen = if list.len(offsets) > 0 {
-                    list.len(offsets) - 1
-                } else {
-                    0u64
-                }
-                let mut dmatch: Bytes = list.with_capacity(dlen)
-                for k in 0u64 .. dlen {
-                    let start = offsets[k] + 4
-                    let end = offsets[k + 1]
-                    let ok = match compare_bytes_target(list.slice(data, start, end), target) {
+            BufRaw64(raw, valid, kind) => match kind {
+                Uint(_) => match target {
+                    Unsigned(t) => eval_cmp_u64_and(raw, valid, rows, op, t, mut mask, mut kept),
+                    Signed(
+                        t,
+                    ) if t
+                        >= 0 => eval_cmp_u64_and(
+                        raw,
+                        valid,
+                        rows,
+                        op,
+                        int.truncate(t),
+                        mut mask,
+                        mut kept,
+                    ),
+                    _ => for r in 0u64 .. rows {
+                        if mask[r] != 0u8 {
+                            let ok = match buf_compare(col, r, target) {
+                                Some(o) => op_matches(op, o),
+                                None => false,
+                            }
+                            if !ok {
+                                mask[r] = 0u8
+                                kept -= 1
+                            }
+                        }
+                    },
+                },
+                Int(_) | Micros => match target {
+                    Signed(t) => eval_cmp_i64_and(raw, valid, rows, op, t, mut mask, mut kept),
+                    Unsigned(
+                        t,
+                    ) if t
+                        <= 0x7fffffffffffffffu64 => eval_cmp_i64_and(
+                        raw,
+                        valid,
+                        rows,
+                        op,
+                        int.truncate(t),
+                        mut mask,
+                        mut kept,
+                    ),
+                    _ => for r in 0u64 .. rows {
+                        if mask[r] != 0u8 {
+                            let ok = match buf_compare(col, r, target) {
+                                Some(o) => op_matches(op, o),
+                                None => false,
+                            }
+                            if !ok {
+                                mask[r] = 0u8
+                                kept -= 1
+                            }
+                        }
+                    },
+                },
+                _ => for r in 0u64 .. rows {
+                    if mask[r] != 0u8 {
+                        let ok = match buf_compare(col, r, target) {
+                            Some(o) => op_matches(op, o),
+                            None => false,
+                        }
+                        if !ok {
+                            mask[r] = 0u8
+                            kept -= 1
+                        }
+                    }
+                },
+            },
+            _ => for r in 0u64 .. rows {
+                if mask[r] != 0u8 {
+                    let ok = match buf_compare(col, r, target) {
                         Some(o) => op_matches(op, o),
                         None => false,
                     }
-                    list.push(
-                        mut dmatch,
-                        if ok {
-                            1u8
-                        } else {
-                            0u8
-                        },
-                    )
-                }
-                let mut m: Bytes = list.with_capacity(rows)
-                for r in 0u64 .. rows {
-                    let id = ids[r]
-                    if id == NULL_ID {
-                        list.push(mut m, 0u8)
-                    } else {
-                        list.push(mut m, dmatch[int.widen(id)])
+                    if !ok {
+                        mask[r] = 0u8
+                        kept -= 1
                     }
                 }
-                take m
-            },
-            _ => {
-                let mut m: Bytes = list.with_capacity(rows)
-                for r in 0u64 .. rows {
-                    list.push(
-                        mut m,
-                        if holds_bufs(cp, cols, r) {
-                            1u8
-                        } else {
-                            0u8
-                        },
-                    )
-                }
-                take m
             },
         },
     }
+}
+
+fn cell_as_i32(c: Cell) -> Option[i32] {
+    match c {
+        Signed(t) if t >= -2147483648i64 && t <= 2147483647i64 => Some(int.truncate(t)),
+        Unsigned(t) if t <= 2147483647u64 => Some(int.truncate(t)),
+        _ => None,
+    }
+}
+
+fn cell_as_u32(c: Cell) -> Option[u32] {
+    match c {
+        Unsigned(t) if t <= 0xffffffffu64 => Some(int.narrow(t)),
+        Signed(t) if t >= 0 && t <= 0xffffffffi64 => Some(int.truncate(t)),
+        _ => None,
+    }
+}
+
+fn cell_as_i64(c: Cell) -> Option[i64] {
+    match c {
+        Signed(t) => Some(t),
+        Unsigned(t) if t <= 0x7fffffffffffffffu64 => Some(int.truncate(t)),
+        _ => None,
+    }
+}
+
+fn cell_as_u64(c: Cell) -> Option[u64] {
+    match c {
+        Unsigned(t) => Some(t),
+        Signed(t) if t >= 0 => Some(int.truncate(t)),
+        _ => None,
+    }
+}
+
+fn eval_col_terms_and_into(
+    terms: List[ColTerm],
+    col: ColBuf,
+    rows: u64,
+    mut mask: Bytes,
+    mut kept: u64,
+) {
+    if kept == 0 || list.len(terms) == 0 {
+        return
+    }
+    let mut has_is_null = false
+    let mut has_non_null_req = false
+    for t in terms {
+        match t {
+            TermIsNull => {
+                has_is_null = true
+            },
+            _ => {
+                has_non_null_req = true
+            },
+        }
+    }
+    if has_is_null && has_non_null_req {
+        zero_mask_range(mut mask, mut kept, 0u64, rows)
+        return
+    }
+    if has_is_null {
+        eval_single_term_and(TermIsNull, col, rows, mut mask, mut kept)
+        return
+    }
+    // Dictionary-encoded text/blob: evaluate ALL terms on the dictionary once!
+    if let BufDictVar(data, offsets, ids, _) = col {
+        let (dmatch, any) = build_dict_match_var(data, offsets, terms)
+        if !any {
+            zero_mask_range(mut mask, mut kept, 0u64, rows)
+            return
+        }
+        for r in 0u64 .. rows {
+            if mask[r] != 0u8 {
+                let id = ids[r]
+                if id == NULL_ID || dmatch[int.widen(id)] == 0u8 {
+                    mask[r] = 0u8
+                    kept -= 1
+                }
+            }
+        }
+        return
+    }
+    // Try to fuse one lower bound (Gt/Ge) and one upper bound (Lt/Le) into a single pass.
+    let nt = list.len(terms)
+    let mut lo_idx = nt
+    let mut hi_idx = nt
+    if nt >= 2 {
+        match col {
+            BufRaw32(raw, valid, kind) => {
+                for i in 0u64 .. nt {
+                    if let TermCmp(op, target) = terms[i] {
+                        let fits = match kind {
+                            Int(_) => option.is_some(cell_as_i32(target)),
+                            Uint(_) => option.is_some(cell_as_u32(target)),
+                            Float => match target {
+                                Real(_) => true,
+                                _ => false,
+                            },
+                            _ => false,
+                        }
+                        if fits {
+                            if (op == 3 || op == 4) && lo_idx == nt {
+                                lo_idx = i
+                            } else if (op == 1 || op == 2) && hi_idx == nt {
+                                hi_idx = i
+                            }
+                        }
+                    }
+                }
+                if lo_idx < nt && hi_idx < nt {
+                    let TermCmp(lo_op, lo_v) = terms[lo_idx] else {
+                        fail("range lo")
+                    }
+                    let TermCmp(hi_op, hi_v) = terms[hi_idx] else {
+                        fail("range hi")
+                    }
+                    let lo_strict = lo_op == 3
+                    let hi_strict = hi_op == 1
+                    match kind {
+                        Int(
+                            _,
+                        ) => eval_range_i32_and(
+                            raw,
+                            valid,
+                            rows,
+                            option.unwrap(cell_as_i32(lo_v)),
+                            lo_strict,
+                            option.unwrap(cell_as_i32(hi_v)),
+                            hi_strict,
+                            mut mask,
+                            mut kept,
+                        ),
+                        Uint(
+                            _,
+                        ) => eval_range_u32_and(
+                            raw,
+                            valid,
+                            rows,
+                            option.unwrap(cell_as_u32(lo_v)),
+                            lo_strict,
+                            option.unwrap(cell_as_u32(hi_v)),
+                            hi_strict,
+                            mut mask,
+                            mut kept,
+                        ),
+                        Float => {
+                            let Real(lo_f) = lo_v else {
+                                fail("f32 lo")
+                            }
+                            let Real(hi_f) = hi_v else {
+                                fail("f32 hi")
+                            }
+                            eval_range_f32_and(
+                                raw,
+                                valid,
+                                rows,
+                                lo_f,
+                                lo_strict,
+                                hi_f,
+                                hi_strict,
+                                mut mask,
+                                mut kept,
+                            )
+                        },
+                        _ => (),
+                    }
+                } else {
+                    lo_idx = nt
+                    hi_idx = nt
+                }
+            },
+            BufRaw64(raw, valid, kind) => {
+                for i in 0u64 .. nt {
+                    if let TermCmp(op, target) = terms[i] {
+                        let fits = match kind {
+                            Int(_) | Micros => option.is_some(cell_as_i64(target)),
+                            Uint(_) => option.is_some(cell_as_u64(target)),
+                            Double => match target {
+                                Real(_) => true,
+                                _ => false,
+                            },
+                            _ => false,
+                        }
+                        if fits {
+                            if (op == 3 || op == 4) && lo_idx == nt {
+                                lo_idx = i
+                            } else if (op == 1 || op == 2) && hi_idx == nt {
+                                hi_idx = i
+                            }
+                        }
+                    }
+                }
+                if lo_idx < nt && hi_idx < nt {
+                    let TermCmp(lo_op, lo_v) = terms[lo_idx] else {
+                        fail("range lo")
+                    }
+                    let TermCmp(hi_op, hi_v) = terms[hi_idx] else {
+                        fail("range hi")
+                    }
+                    let lo_strict = lo_op == 3
+                    let hi_strict = hi_op == 1
+                    match kind {
+                        Int(_)
+                            | Micros => eval_range_i64_and(
+                            raw,
+                            valid,
+                            rows,
+                            option.unwrap(cell_as_i64(lo_v)),
+                            lo_strict,
+                            option.unwrap(cell_as_i64(hi_v)),
+                            hi_strict,
+                            mut mask,
+                            mut kept,
+                        ),
+                        Uint(
+                            _,
+                        ) => eval_range_u64_and(
+                            raw,
+                            valid,
+                            rows,
+                            option.unwrap(cell_as_u64(lo_v)),
+                            lo_strict,
+                            option.unwrap(cell_as_u64(hi_v)),
+                            hi_strict,
+                            mut mask,
+                            mut kept,
+                        ),
+                        Double => {
+                            let Real(lo_f) = lo_v else {
+                                fail("f64 lo")
+                            }
+                            let Real(hi_f) = hi_v else {
+                                fail("f64 hi")
+                            }
+                            eval_range_f64_and(
+                                raw,
+                                valid,
+                                rows,
+                                lo_f,
+                                lo_strict,
+                                hi_f,
+                                hi_strict,
+                                mut mask,
+                                mut kept,
+                            )
+                        },
+                        _ => (),
+                    }
+                } else {
+                    lo_idx = nt
+                    hi_idx = nt
+                }
+            },
+            _ => (),
+        }
+    }
+    for i in 0u64 .. nt {
+        if kept == 0 {
+            return
+        }
+        if i == lo_idx || i == hi_idx {
+            continue
+        }
+        eval_single_term_and(terms[i], col, rows, mut mask, mut kept)
+    }
+}
+
+fn eval_pred_or_masked(
+    cp: CompiledPred,
+    cols: List[ColBuf],
+    rows: u64,
+    active: Bytes,
+    mut out_mask: Bytes,
+    mut out_kept: u64,
+    active_kept: u64,
+) {
+    if out_kept >= active_kept {
+        return
+    }
+    match cp {
+        CmpOr(ps) => for q in ps {
+            if out_kept >= active_kept {
+                return
+            }
+            eval_pred_or_masked(q, cols, rows, active, mut out_mask, mut out_kept, active_kept)
+        },
+        CmpAnd(_) => {
+            // Restrict candidate set to rows currently active AND not yet set in out_mask.
+            let mut sub: Bytes = list.with_capacity(rows)
+            let mut sub_kept = 0u64
+            for r in 0u64 .. rows {
+                if active[r] != 0u8 && out_mask[r] == 0u8 {
+                    list.push(mut sub, 1u8)
+                    sub_kept += 1
+                } else {
+                    list.push(mut sub, 0u8)
+                }
+            }
+            if sub_kept == 0 {
+                return
+            }
+            eval_pred_and_into(cp, cols, rows, mut sub, mut sub_kept)
+            if sub_kept == 0 {
+                return
+            }
+            for r in 0u64 .. rows {
+                if sub[r] != 0u8 && out_mask[r] == 0u8 {
+                    out_mask[r] = 1u8
+                    out_kept += 1
+                }
+            }
+        },
+        _ => for r in 0u64 .. rows {
+            if active[r] != 0u8 && out_mask[r] == 0u8 && holds_bufs(cp, cols, r) {
+                out_mask[r] = 1u8
+                out_kept += 1
+                if out_kept >= active_kept {
+                    return
+                }
+            }
+        },
+    }
+}
+
+fn eval_pred_and_into(
+    cp: CompiledPred,
+    cols: List[ColBuf],
+    rows: u64,
+    mut mask: Bytes,
+    mut kept: u64,
+) {
+    if kept == 0 {
+        return
+    }
+    match cp {
+        CmpAnd(ps) => {
+            let width = list.len(cols)
+            let mut single: List[List[ColTerm]] = list.with_capacity(width)
+            let mut dummy_res: List[bool] = list.with_capacity(width)
+            for _ in 0u64 .. width {
+                list.push(mut single, list.new())
+                list.push(mut dummy_res, false)
+            }
+            let mut residuals: List[CompiledPred] = list.new()
+            for q in ps {
+                collect_top_and(q, mut single, mut residuals, mut dummy_res)
+            }
+            for c in 0u64 .. width {
+                if kept == 0 {
+                    return
+                }
+                if list.len(single[c]) > 0 {
+                    eval_col_terms_and_into(single[c], cols[c], rows, mut mask, mut kept)
+                }
+            }
+            for rp in residuals {
+                if kept == 0 {
+                    return
+                }
+                eval_pred_and_into(rp, cols, rows, mut mask, mut kept)
+            }
+        },
+        CmpOr(ps) => {
+            if list.len(ps) == 0 {
+                zero_mask_range(mut mask, mut kept, 0u64, rows)
+                return
+            }
+            let mut sub_mask: Bytes = list.with_capacity(rows)
+            list.fill(mut sub_mask, rows, 0u8)
+            let mut sub_kept = 0u64
+            for q in ps {
+                if sub_kept >= kept {
+                    break
+                }
+                eval_pred_or_masked(q, cols, rows, mask, mut sub_mask, mut sub_kept, kept)
+            }
+            mask = take sub_mask
+            kept = sub_kept
+        },
+        CmpIsNull(at) => eval_single_term_and(TermIsNull, cols[at], rows, mut mask, mut kept),
+        CmpNotNull(at) => eval_single_term_and(TermNotNull, cols[at], rows, mut mask, mut kept),
+        CmpCol(
+            at,
+            op,
+            target,
+        ) => eval_col_terms_and_into(
+            [TermCmp(op, clone(target))],
+            cols[at],
+            rows,
+            mut mask,
+            mut kept,
+        ),
+    }
+}
+
+fn eval_pred_mask(cp: CompiledPred, cols: List[ColBuf], rows: u64) -> Bytes {
+    let mut mask: Bytes = list.with_capacity(rows)
+    list.fill(mut mask, rows, 1u8)
+    let mut kept = rows
+    eval_pred_and_into(cp, cols, rows, mut mask, mut kept)
+    take mask
 }
 
 fn make_column_group(
@@ -1819,16 +2400,8 @@ fn make_column_group(
     proj_count: u64,
     fields: List[Field],
     take decoded: List[ColBuf],
-    pred: Option[CompiledPred],
+    take row_mask: Bytes,
 ) -> Result[ColumnGroup, Fault] {
-    let row_mask = if all_pass {
-        list.new()
-    } else {
-        let Some(cp) = pred else {
-            return Error(Decode)
-        }
-        eval_pred_mask(cp, decoded, rows)
-    }
     let mut cols = take decoded
     if list.len(cols) > proj_count {
         list.truncate(mut cols, proj_count)
@@ -1862,13 +2435,20 @@ pub fn fold_column_groups[C, A](
     fold: fn(ColumnGroup, C) -> A,
 ) -> Result[List[A], Fault] {
     check_projection(f, p)?
+    let span_idx = build_span_index(f.size, list.len(data), spans)?
     let mut fields: List[Field] = list.new()
     for i in p.decode {
         list.push(mut fields, clone(f.fields[i]))
     }
+    let mut zr = new_zstd_reuse()
     let mut out: List[A] = list.with_capacity(list.len(p.groups))
     for n in 0u64 .. list.len(p.groups) {
-        let Decoded(cols, pred, all_pass) = decode_staged(f, p, n, data, spans, l)?
+        let Decoded(
+            cols,
+            all_pass,
+            row_mask,
+            kept: _,
+        ) = decode_staged_with_index(f, p, n, data, span_idx, l, mut zr)?
         let index = p.groups[n]
         let cg = make_column_group(
             index,
@@ -1877,7 +2457,7 @@ pub fn fold_column_groups[C, A](
             list.len(p.columns),
             fields,
             take cols,
-            pred,
+            take row_mask,
         )?
         list.push(mut out, fold(cg, ctx))
     }

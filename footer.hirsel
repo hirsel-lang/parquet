@@ -92,6 +92,9 @@ pub type ChunkInfo: send {
     offset: u64,
     length: u64,
     stats: Stats,
+    offset_index: Option[(u64, u64)],
+    column_index: Option[(u64, u64)],
+    ordered: bool,
 }
 
 pub type RowGroup: send {
@@ -115,42 +118,100 @@ pub type Spans = List[(u64, u64)]
 
 pub type Opening = Need(Spans) | Ready(File)
 
-fn check_spans(size: u64, data: Bytes, spans: Spans) -> Result[(), Fault] {
-    if list.len(spans) == 0 && (list.len(data) == size || list.len(data) == 0) {
-        return Ok(())
+// Validated, offset-sorted index over a staged `(data, spans)` pair.
+// When `direct` is true, file offsets map 1:1 to byte indices in `data`.
+// Otherwise `entries` holds `(file_offset, length, buf_offset)` sorted by
+// `file_offset` with no overlapping intervals, enabling O(log S) lookup.
+type SpanEntry {
+    file_off: u64,
+    length: u64,
+    buf_off: u64,
+}
+
+type SpanIndex {
+    direct: bool,
+    data_len: u64,
+    entries: List[SpanEntry],
+}
+
+fn build_span_index(size: u64, data_len: u64, spans: Spans) -> Result[SpanIndex, Fault] {
+    let n = list.len(spans)
+    if n == 0 && (data_len == size || data_len == 0) {
+        return Ok(SpanIndex(direct: true, data_len, entries: list.new()))
     }
+    let mut entries: List[SpanEntry] = list.with_capacity(n)
     let mut at = 0u64
-    for i in 0u64 .. list.len(spans) {
+    let mut sorted = true
+    let mut prev_end = 0u64
+    for i in 0u64 .. n {
         let (off, len) = spans[i]
-        if len == 0 || off > size || len > size - off || len > list.len(data) - at {
+        if len == 0 || off > size || len > size - off || len > data_len - at {
             return Error(Shape("invalid byte span"))
         }
-        for j in 0u64 .. i {
-            let (start, width) = spans[j]
-            if off < start + width && start < off + len {
+        if i > 0 && off < prev_end {
+            sorted = false
+        }
+        prev_end = off + len
+        list.push(mut entries, SpanEntry(file_off: off, length: len, buf_off: at))
+        at += len
+    }
+    if at != data_len {
+        return Error(Shape("unmapped bytes"))
+    }
+    if !sorted {
+        list.sort(
+            mut entries,
+            fn(a: SpanEntry, b: SpanEntry) -> Order {
+                order.compare(a.file_off, b.file_off)
+            },
+        )
+        for i in 1u64 .. n {
+            let prev = entries[i - 1]
+            let cur = entries[i]
+            if cur.file_off < prev.file_off + prev.length {
                 return Error(Shape("overlapping byte spans"))
             }
         }
-        at += len
     }
-    if at != list.len(data) {
-        return Error(Shape("unmapped bytes"))
-    }
-    Ok(())
+    Ok(SpanIndex(direct: false, data_len, entries: take entries))
 }
 
-fn span_at(data: Bytes, spans: Spans, offset: u64, length: u64) -> Result[u64, Fault] {
-    if list.len(spans) == 0 && offset <= list.len(data) && length <= list.len(data) - offset {
-        return Ok(offset)
-    }
-    let mut at = 0u64
-    for (off, len) in spans {
-        if offset >= off && offset - off <= len && length <= len - (offset - off) {
-            return Ok(at + (offset - off))
+fn span_index_at(idx: SpanIndex, offset: u64, length: u64) -> Result[u64, Fault] {
+    if idx.direct {
+        if offset <= idx.data_len && length <= idx.data_len - offset {
+            return Ok(offset)
         }
-        at += len
+        return Error(MissingRange(offset, length))
+    }
+    let n = list.len(idx.entries)
+    if n == 0 {
+        return Error(MissingRange(offset, length))
+    }
+    // Binary search for the last entry with `file_off <= offset`.
+    let mut lo = 0u64
+    let mut hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if idx.entries[mid].file_off <= offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return Error(MissingRange(offset, length))
+    }
+    let e = idx.entries[lo - 1]
+    let delta = offset - e.file_off
+    if delta <= e.length && length <= e.length - delta {
+        return Ok(e.buf_off + delta)
     }
     Error(MissingRange(offset, length))
+}
+
+fn check_spans(size: u64, data: Bytes, spans: Spans) -> Result[(), Fault] {
+    let _ = build_span_index(size, list.len(data), spans)?
+    Ok(())
 }
 
 fn joined(a: String, b: String) -> String {
@@ -451,6 +512,10 @@ type RawChunk {
     data_at: Option[u64],
     dict_at: Option[u64],
     stats: Option[RawStats],
+    offset_index_offset: Option[u64],
+    offset_index_length: Option[u64],
+    column_index_offset: Option[u64],
+    column_index_length: Option[u64],
 }
 
 fn parse_meta(b: Bytes, mut at: u64, mut c: RawChunk) -> Result[(), Fault] {
@@ -507,6 +572,10 @@ fn parse_chunk(b: Bytes, mut at: u64) -> Result[RawChunk, Fault] {
         data_at: None,
         dict_at: None,
         stats: None,
+        offset_index_offset: None,
+        offset_index_length: None,
+        column_index_offset: None,
+        column_index_length: None,
     )
     let mut has_meta = false
     loop {
@@ -522,6 +591,18 @@ fn parse_chunk(b: Bytes, mut at: u64) -> Result[RawChunk, Fault] {
             3 if kind == T_STRUCT => {
                 parse_meta(b, mut at, mut c)?
                 has_meta = true
+            },
+            4 if kind == T_I64 => {
+                c.offset_index_offset = Some(read_count(b, mut at)?)
+            },
+            5 if kind == T_I32 => {
+                c.offset_index_length = Some(read_count(b, mut at)?)
+            },
+            6 if kind == T_I64 => {
+                c.column_index_offset = Some(read_count(b, mut at)?)
+            },
+            7 if kind == T_I32 => {
+                c.column_index_length = Some(read_count(b, mut at)?)
             },
             _ => skip(b, mut at, kind, false, 1)?,
         }
@@ -787,15 +868,15 @@ pub fn open_staged(size: u64, data: Bytes, spans: Spans, l: Limits) -> Result[Op
     if size < 12 {
         return Error(NotParquet)
     }
-    check_spans(size, data, spans)?
+    let span_idx = build_span_index(size, list.len(data), spans)?
     let mut missing: Spans = list.new()
-    match span_at(data, spans, 0, 4) {
+    match span_index_at(span_idx, 0, 4) {
         Ok(pos) => if list.slice(data, pos, pos + 4) != b"PAR1" {
             return Error(NotParquet)
         },
         Error(_) => list.push(mut missing, (0u64, 4u64)),
     }
-    let Ok(tail) = span_at(data, spans, size - 8, 8) else {
+    let Ok(tail) = span_index_at(span_idx, size - 8, 8) else {
         list.push(mut missing, (size - 8, 8u64))
         return Ok(Need(take missing))
     }
@@ -815,7 +896,7 @@ pub fn open_staged(size: u64, data: Bytes, spans: Spans, l: Limits) -> Result[Op
         return Error(corrupt("empty footer"))
     }
     let footer_at = size - 8 - length
-    let Ok(pos) = span_at(data, spans, footer_at, length) else {
+    let Ok(pos) = span_index_at(span_idx, footer_at, length) else {
         list.push(mut missing, (footer_at, length))
         return Ok(Need(take missing))
     }
@@ -976,6 +1057,26 @@ fn parse_footer(size: u64, footer_at: u64, meta: Bytes, l: Limits) -> Result[Fil
             if c.values < g.rows || (!paths[i].repeated && c.values != g.rows) {
                 return Error(corrupt("column chunk value count"))
             }
+            let offset_index = match (c.offset_index_offset, c.offset_index_length) {
+                (
+                    Some(ioff),
+                    Some(ilen),
+                ) if ioff >= 4
+                    && ioff <= footer_at
+                    && ilen > 0
+                    && ilen <= footer_at - ioff => Some((ioff, ilen)),
+                _ => None,
+            }
+            let column_index = match (c.column_index_offset, c.column_index_length) {
+                (
+                    Some(ioff),
+                    Some(ilen),
+                ) if ioff >= 4
+                    && ioff <= footer_at
+                    && ilen > 0
+                    && ilen <= footer_at - ioff => Some((ioff, ilen)),
+                _ => None,
+            }
             list.push(
                 mut chunks,
                 ChunkInfo(
@@ -984,6 +1085,9 @@ fn parse_footer(size: u64, footer_at: u64, meta: Bytes, l: Limits) -> Result[Fil
                     offset,
                     length: c.stored,
                     stats: stats_of(f.kind, c.stats, ordered[i], !option.is_some(raw.ordered)),
+                    offset_index,
+                    column_index,
+                    ordered: ordered[i],
                 ),
             )
         }
@@ -1010,4 +1114,270 @@ pub fn field_index(f: File, name: String) -> Option[u64] {
         }
     }
     None
+}
+
+// Per-page statistics derived from a column chunk's Parquet OffsetIndex +
+// ColumnIndex.
+type PageStatsEntry {
+    first_row: u64,
+    row_count: u64,
+    stats: Stats,
+}
+
+type PageLoc {
+    offset: u64,
+    compressed_size: u64,
+    first_row_index: u64,
+}
+
+fn parse_offset_index(b: Bytes) -> Option[List[PageLoc]] {
+    let mut at = 0u64
+    let mut prev = 0i64
+    let mut locs: List[PageLoc] = list.new()
+    loop {
+        let Ok((id, kind)) = read_field(b, mut at, mut prev) else {
+            return None
+        }
+        if kind == T_STOP {
+            break
+        }
+        if id == 1 && kind == T_LIST {
+            let Ok((count, element)) = read_list(b, mut at) else {
+                return None
+            }
+            if element != T_STRUCT {
+                return None
+            }
+            list.reserve(mut locs, count)
+            for _ in 0u64 .. count {
+                let mut p = 0i64
+                let mut offset = 0u64
+                let mut compressed_size = 0u64
+                let mut first_row_index = 0u64
+                let mut has_off = false
+                let mut has_sz = false
+                let mut has_row = false
+                loop {
+                    let Ok((fid, ft)) = read_field(b, mut at, mut p) else {
+                        return None
+                    }
+                    if ft == T_STOP {
+                        break
+                    }
+                    match fid {
+                        1 if ft == T_I64 => {
+                            let Ok(v) = read_count(b, mut at) else {
+                                return None
+                            }
+                            offset = v
+                            has_off = true
+                        },
+                        2 if ft == T_I32 => {
+                            let Ok(v) = read_count(b, mut at) else {
+                                return None
+                            }
+                            compressed_size = v
+                            has_sz = true
+                        },
+                        3 if ft == T_I64 => {
+                            let Ok(v) = read_count(b, mut at) else {
+                                return None
+                            }
+                            first_row_index = v
+                            has_row = true
+                        },
+                        _ => {
+                            let Ok(()) = skip(b, mut at, ft, false, 2) else {
+                                return None
+                            }
+                        },
+                    }
+                }
+                if !has_off || !has_sz || !has_row {
+                    return None
+                }
+                list.push(mut locs, PageLoc(offset, compressed_size, first_row_index))
+            }
+        } else {
+            let Ok(()) = skip(b, mut at, kind, false, 1) else {
+                return None
+            }
+        }
+    }
+    if list.len(locs) == 0 {
+        return None
+    }
+    Some(take locs)
+}
+
+type RawColumnIndex {
+    null_pages: List[bool],
+    min_values: List[Bytes],
+    max_values: List[Bytes],
+    null_counts: Option[List[u64]],
+}
+
+fn parse_column_index(b: Bytes) -> Option[RawColumnIndex] {
+    let mut at = 0u64
+    let mut prev = 0i64
+    let mut null_pages: List[bool] = list.new()
+    let mut min_values: List[Bytes] = list.new()
+    let mut max_values: List[Bytes] = list.new()
+    let mut null_counts: Option[List[u64]] = None
+    loop {
+        let Ok((id, kind)) = read_field(b, mut at, mut prev) else {
+            return None
+        }
+        if kind == T_STOP {
+            break
+        }
+        match id {
+            1 if kind == T_LIST => {
+                let Ok((count, element)) = read_list(b, mut at) else {
+                    return None
+                }
+                if element != T_TRUE && element != T_FALSE {
+                    return None
+                }
+                list.reserve(mut null_pages, count)
+                for _ in 0u64 .. count {
+                    let Ok(v) = byte_at(b, mut at) else {
+                        return None
+                    }
+                    if v == 1u8 {
+                        list.push(mut null_pages, true)
+                    } else if v == 0u8 || v == 2u8 {
+                        list.push(mut null_pages, false)
+                    } else {
+                        return None
+                    }
+                }
+            },
+            2 if kind == T_LIST => {
+                let Ok((count, element)) = read_list(b, mut at) else {
+                    return None
+                }
+                if element != T_BINARY {
+                    return None
+                }
+                list.reserve(mut min_values, count)
+                for _ in 0u64 .. count {
+                    let Ok(take v) = read_binary(b, mut at) else {
+                        return None
+                    }
+                    list.push(mut min_values, take v)
+                }
+            },
+            3 if kind == T_LIST => {
+                let Ok((count, element)) = read_list(b, mut at) else {
+                    return None
+                }
+                if element != T_BINARY {
+                    return None
+                }
+                list.reserve(mut max_values, count)
+                for _ in 0u64 .. count {
+                    let Ok(take v) = read_binary(b, mut at) else {
+                        return None
+                    }
+                    list.push(mut max_values, take v)
+                }
+            },
+            5 if kind == T_LIST => {
+                let Ok((count, element)) = read_list(b, mut at) else {
+                    return None
+                }
+                if element != T_I64 {
+                    return None
+                }
+                let mut ncs: List[u64] = list.with_capacity(count)
+                for _ in 0u64 .. count {
+                    let Ok(v) = read_count(b, mut at) else {
+                        return None
+                    }
+                    list.push(mut ncs, v)
+                }
+                null_counts = Some(take ncs)
+            },
+            _ => {
+                let Ok(()) = skip(b, mut at, kind, false, 1) else {
+                    return None
+                }
+            },
+        }
+    }
+    let n = list.len(null_pages)
+    if n == 0 || list.len(min_values) != n || list.len(max_values) != n {
+        return None
+    }
+    if let Some(ncs) = null_counts {
+        if list.len(ncs) != n {
+            return None
+        }
+    }
+    Some(RawColumnIndex(
+        null_pages: take null_pages,
+        min_values: take min_values,
+        max_values: take max_values,
+        null_counts: take null_counts,
+    ))
+}
+
+fn parse_page_index(
+    off_bytes: Bytes,
+    col_bytes: Bytes,
+    kind: Kind,
+    rows: u64,
+) -> Option[List[PageStatsEntry]] {
+    let Some(locs) = parse_offset_index(off_bytes) else {
+        return None
+    }
+    let Some(cidx) = parse_column_index(col_bytes) else {
+        return None
+    }
+    let n = list.len(locs)
+    if n != list.len(cidx.null_pages) {
+        return None
+    }
+    if locs[0].first_row_index != 0 {
+        return None
+    }
+    let mut out: List[PageStatsEntry] = list.with_capacity(n)
+    for p in 0u64 .. n {
+        let first_row = locs[p].first_row_index
+        let next_row = if p + 1 < n {
+            locs[p + 1].first_row_index
+        } else {
+            rows
+        }
+        if next_row < first_row || next_row > rows {
+            return None
+        }
+        let row_count = next_row - first_row
+        let is_null_page = cidx.null_pages[p]
+        let nulls: Option[u64] = if is_null_page {
+            Some(row_count)
+        } else if let Some(ncs) = cidx.null_counts {
+            Some(ncs[p])
+        } else {
+            None
+        }
+        let (min_c, max_c): (Option[Cell], Option[Cell]) = if is_null_page {
+            (None, None)
+        } else {
+            match (stat_cell(kind, cidx.min_values[p]), stat_cell(kind, cidx.max_values[p])) {
+                (Some(take lo), Some(take hi)) => (Some(take lo), Some(take hi)),
+                _ => (None, None),
+            }
+        }
+        list.push(
+            mut out,
+            PageStatsEntry(
+                first_row,
+                row_count,
+                stats: Stats(nans: None, nulls, min: take min_c, max: take max_c),
+            ),
+        )
+    }
+    Some(take out)
 }

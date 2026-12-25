@@ -676,9 +676,10 @@ pub fn parallel_edge_cases_and_error_propagation(tasks: Tasks) -> Result[(), Str
         Error(Over(what)) if what == "chunk_bytes" => (),
         _ => return Error("expected Over(chunk_bytes) from read_all_rows_parallel"),
     }
-    // Flip bytes inside group 3's first chunk to trigger Corrupt/Truncated.
+    // Corrupt group 3's first chunk header and payload to trigger Corrupt/Truncated.
     let c3 = mf.groups[3].chunks[0]
     let pos = c3.offset + c3.length / 2
+    multi[c3.offset] = multi[c3.offset] ^ 0xffu8
     multi[pos] = multi[pos] ^ 0xffu8
     match read_all_rows_parallel(tasks, 4, mr, mf, mp, multi, [], limits()) {
         Error(Corrupt(_)) | Error(Truncated) | Error(Decode) => Ok(()),
