@@ -310,7 +310,7 @@ type SupervisedInit[X: cross, R: cross]: send {
 
 fn run_supervised_worker[X: cross, R: cross](take sup: SupervisedInit[X, R]) waits {
     let SupervisedInit(tasks, worker_id, worker_budget, init, worker, tx, make_down) = take sup
-    let opt = match task.spawn_unit(tasks, bytes worker_budget, take init, worker) {
+    let opt = match task.try_spawn_unit(tasks, bytes worker_budget, take init, worker) {
         Ok(take h) => match task.join(take h) {
             Ok(()) => None,
             Error(take je) => Some(join_error_fault(je)),
@@ -318,7 +318,7 @@ fn run_supervised_worker[X: cross, R: cross](take sup: SupervisedInit[X, R]) wai
         Error((cap, take back)) => {
             if cap.available > PAR_MIN_WORKER_BYTES + 4096 {
                 let retry = cap.available - 4096
-                match task.spawn_unit(tasks, bytes retry, take back, worker) {
+                match task.try_spawn_unit(tasks, bytes retry, take back, worker) {
                     Ok(take h) => match task.join(take h) {
                         Ok(()) => None,
                         Error(take je) => Some(join_error_fault(je)),
