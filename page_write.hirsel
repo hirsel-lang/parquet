@@ -71,14 +71,26 @@ fn rle_bytes(count: u64, width: u32) -> u64 {
     varint_size(count << 1) + rle_value_width(width)
 }
 
-fn cheaper_as_rle(count: u64, width: u32, pending: u64, final: bool) -> bool {
-    let packed = count * int.widen(width)
-        + if pending == 0 && final {
-            8 * packed_header_bytes(count)
-        } else {
-            0
-        }
-    8 * rle_bytes(count, width) < packed
+fn should_emit_rle(
+    repeated: u64,
+    width: u32,
+    packed_before: u64,
+    final: bool,
+    next_repeats: bool,
+) -> bool {
+    if width == 0 {
+        return false
+    }
+    if packed_before == 0 && final {
+        return rle_bytes(repeated, width)
+            < packed_header_bytes(repeated) + packed_data_bytes(repeated, width)
+    }
+    let split_bits: u64 = if packed_before != 0 && !final && !next_repeats {
+        8
+    } else {
+        0
+    }
+    8 * rle_bytes(repeated, width) + split_bits < repeated * int.widen(width)
 }
 
 fn write_rle(mut out: Bytes, value: u32, width: u32, count: u64) {
@@ -347,114 +359,56 @@ fn write_packed_u8(mut out: Bytes, xs: Bytes, start: u64, count: u64) {
     }
 }
 
-fn hybrid_u8_impl(mut out: Bytes, xs: Bytes, lo: u64, count: u64, write: bool) -> u64 {
+fn hybrid_u8(mut out: Bytes, xs: Bytes, lo: u64, count: u64) {
     if count == 0 {
-        return 0
+        return
     }
-    let mut written = 0u64
     let mut at = 0u64
     let mut pending_start = 0u64
     let mut pending = 0u64
     while at < count {
         let value = xs[lo + at]
         let mut end = at + 1
-        while end < count && xs[lo + end] == value {
+        if end < count && xs[lo + end] == value {
             end += 1
+            let pat = int.wrapping_mul(int.widen(value), 0x0101010101010101u64)
+            while end + 8 <= count && list.word_le(xs, lo + end) == pat {
+                end += 8
+            }
+            while end < count && xs[lo + end] == value {
+                end += 1
+            }
         }
         let run = end - at
-        let align = if pending != 0 && pending % 8 != 0 {
-            8 - pending % 8
-        } else {
-            0
-        }
-        let join = if run < align {
-            run
-        } else {
-            align
-        }
-        let repeated = run - join
-        if repeated != 0 && cheaper_as_rle(repeated, 1, pending + join, end == count) {
-            let packed = pending + join
-            if packed != 0 {
-                if write {
+        if run >= 17 || (pending == 0 && end == count && run >= 9) {
+            let align = if pending != 0 && pending % 8 != 0 {
+                8 - pending % 8
+            } else {
+                0
+            }
+            let join = if run < align {
+                run
+            } else {
+                align
+            }
+            let repeated = run - join
+            if repeated != 0 && should_emit_rle(repeated, 1, pending + join, end == count, false) {
+                let packed = pending + join
+                if packed != 0 {
                     write_packed_u8(mut out, xs, lo + pending_start, packed)
                 }
-                written += packed_header_bytes(packed) + packed_data_bytes(packed, 1)
-            }
-            if write {
                 write_rle(mut out, int.widen(value), 1, repeated)
+                pending = 0
+                pending_start = end
+                at = end
+                continue
             }
-            written += rle_bytes(repeated, 1)
-            pending = 0
-            pending_start = end
-        } else {
-            if pending == 0 {
-                pending_start = at
-            }
-            pending += run
         }
+        pending += run
         at = end
     }
     if pending != 0 {
-        if write {
-            write_packed_u8(mut out, xs, lo + pending_start, pending)
-        }
-        written += packed_header_bytes(pending) + packed_data_bytes(pending, 1)
-    }
-    written
-}
-
-fn hybrid_u8(mut out: Bytes, xs: Bytes, lo: u64, count: u64) {
-    if count == 0 {
-        return
-    }
-    if count >= 9 {
-        // For width=1, rle_bytes >= 2 (16 bits), so cheaper_as_rle requires a
-        // run of length >= 9 (all-same) or >= 17 (mixed). If no run reaches 9,
-        // bit-packing is strictly optimal and bit-identical to the full scan.
-        let mut has_run9 = false
-        let mut prev = xs[lo]
-        let mut run = 1u64
-        for i in 1u64 .. count {
-            let cur = xs[lo + i]
-            if cur == prev {
-                run += 1
-                if run >= 9 {
-                    has_run9 = true
-                    break
-                }
-            } else {
-                prev = cur
-                run = 1
-            }
-        }
-        if !has_run9 {
-            write_packed_u8(mut out, xs, lo, count)
-            return
-        }
-    }
-    let mut scratch: Bytes = list.new()
-    let mixed = hybrid_u8_impl(mut scratch, xs, lo, count, false)
-    let packed = packed_header_bytes(count) + packed_data_bytes(count, 1)
-    let first = xs[lo]
-    let mut same = true
-    for i in 1u64 .. count {
-        if xs[lo + i] != first {
-            same = false
-            break
-        }
-    }
-    let repeated = if same {
-        rle_bytes(count, 1)
-    } else {
-        0xffffffffffffffff
-    }
-    if mixed < packed && mixed <= repeated {
-        let _ = hybrid_u8_impl(mut out, xs, lo, count, true)
-    } else if repeated < packed {
-        write_rle(mut out, int.widen(first), 1, count)
-    } else {
-        write_packed_u8(mut out, xs, lo, count)
+        write_packed_u8(mut out, xs, lo + pending_start, pending)
     }
 }
 
@@ -484,241 +438,145 @@ fn levels_u8(mut out: Bytes, valid: Bytes, lo: u64, count: u64, all_valid: bool,
     list.set_word_le(mut out, offset, size)
 }
 
-fn hybrid_u32_impl_range(
-    mut out: Bytes,
-    xs: List[u32],
-    base: u64,
-    count: u64,
-    width: u32,
-    write: bool,
-) -> u64 {
-    if count == 0 {
-        return 0
+fn hybrid_min_run(width: u32) -> u64 {
+    if width == 1 {
+        17u64
+    } else if width == 2 {
+        9u64
+    } else if width <= 4 {
+        5u64
+    } else if width <= 12 {
+        3u64
+    } else {
+        2u64
     }
-    let mut written = 0u64
-    let mut at = 0u64
-    let mut pending_start = 0u64
-    let mut pending = 0u64
-    while at < count {
-        let value = xs[base + at]
-        let mut end = at + 1
-        while end < count && xs[base + end] == value {
-            end += 1
-        }
-        let run = end - at
-        let align = if pending != 0 && pending % 8 != 0 {
-            8 - pending % 8
-        } else {
-            0
-        }
-        let join = if run < align {
-            run
-        } else {
-            align
-        }
-        let repeated = run - join
-        if repeated != 0 && cheaper_as_rle(repeated, width, pending + join, end == count) {
-            let packed = pending + join
-            if packed != 0 {
-                if write {
-                    write_packed(mut out, xs, base + pending_start, packed, width)
-                }
-                written += packed_header_bytes(packed) + packed_data_bytes(packed, width)
-            }
-            if write {
-                write_rle(mut out, value, width, repeated)
-            }
-            written += rle_bytes(repeated, width)
-            pending = 0
-            pending_start = end
-        } else {
-            if pending == 0 {
-                pending_start = at
-            }
-            pending += run
-        }
-        at = end
-    }
-    if pending != 0 {
-        if write {
-            write_packed(mut out, xs, base + pending_start, pending, width)
-        }
-        written += packed_header_bytes(pending) + packed_data_bytes(pending, width)
-    }
-    written
 }
 
 fn hybrid_u32_range(mut out: Bytes, xs: List[u32], base: u64, count: u64, width: u32) {
     if count == 0 {
         return
     }
-    if count >= 2 && width >= 1 && width <= 16 {
-        // For width <= 8, rle_bytes >= 2 (16 bits), so cheaper_as_rle requires
-        // run >= 3 unless the entire slice is constant; for 9..=16, rle_bytes
-        // >= 3 (24 bits), so run == 1 can never beat bit-packing.
-        let min_run: u64 = if width <= 8 {
-            3u64
-        } else {
-            2u64
-        }
-        let mut has_run = false
-        let mut prev = xs[base]
-        let mut run = 1u64
-        let mut all_same = true
-        for i in 1u64 .. count {
-            let cur = xs[base + i]
-            if cur == prev {
-                run += 1
-                if run >= min_run {
-                    has_run = true
-                    break
-                }
-            } else {
-                all_same = false
-                prev = cur
-                run = 1
-            }
-        }
-        if !has_run && !all_same {
-            write_packed(mut out, xs, base, count, width)
-            return
-        }
+    if width == 0 {
+        write_packed(mut out, xs, base, count, 0)
+        return
     }
-    let mut scratch: Bytes = list.new()
-    let mixed = hybrid_u32_impl_range(mut scratch, xs, base, count, width, false)
-    let packed = packed_header_bytes(count) + packed_data_bytes(count, width)
-    let first = xs[base]
-    let mut same = true
-    for i in 1u64 .. count {
-        if xs[base + i] != first {
-            same = false
-            break
-        }
-    }
-    let repeated = if same {
-        rle_bytes(count, width)
-    } else {
-        0xffffffffffffffff
-    }
-    if mixed < packed && mixed <= repeated {
-        let _ = hybrid_u32_impl_range(mut out, xs, base, count, width, true)
-    } else if repeated < packed {
-        write_rle(mut out, first, width, count)
-    } else {
-        write_packed(mut out, xs, base, count, width)
-    }
-}
-
-fn hybrid_impl(mut out: Bytes, xs: List[u32], width: u32, write: bool) -> u64 {
-    let count = list.len(xs)
-    if count == 0 {
-        return 0
-    }
-    let mut written = 0u64
+    let min_run = hybrid_min_run(width)
     let mut at = 0u64
     let mut pending_start = 0u64
     let mut pending = 0u64
     while at < count {
-        let value = xs[at]
+        let value = xs[base + at]
         let mut end = at + 1
-        while end < count && xs[end] == value {
+        if end < count && xs[base + end] != value {
+            pending += 1
+            at = end
+            continue
+        }
+        while end < count && xs[base + end] == value {
             end += 1
         }
         let run = end - at
-        let align = if pending != 0 && pending % 8 != 0 {
-            8 - pending % 8
-        } else {
-            0
-        }
-        let join = if run < align {
-            run
-        } else {
-            align
-        }
-        let repeated = run - join
-        if repeated != 0 && cheaper_as_rle(repeated, width, pending + join, end == count) {
-            let packed = pending + join
-            if packed != 0 {
-                if write {
-                    write_packed(mut out, xs, pending_start, packed, width)
+        if run >= min_run || (pending == 0 && end == count) {
+            let align = if pending != 0 && pending % 8 != 0 {
+                8 - pending % 8
+            } else {
+                0
+            }
+            let join = if run < align {
+                run
+            } else {
+                align
+            }
+            let repeated = run - join
+            let next_repeats = width >= 13
+                && end + 1 < count
+                && xs[base + end] == xs[base + end + 1]
+            if repeated != 0
+                && should_emit_rle(repeated, width, pending + join, end == count, next_repeats) {
+                let packed = pending + join
+                if packed != 0 {
+                    write_packed(mut out, xs, base + pending_start, packed, width)
                 }
-                written += packed_header_bytes(packed) + packed_data_bytes(packed, width)
-            }
-            if write {
                 write_rle(mut out, value, width, repeated)
+                pending = 0
+                pending_start = end
+                at = end
+                continue
             }
-            written += rle_bytes(repeated, width)
-            pending = 0
-            pending_start = end
-        } else {
-            if pending == 0 {
-                pending_start = at
-            }
-            pending += run
         }
+        pending += run
         at = end
     }
     if pending != 0 {
-        if write {
-            write_packed(mut out, xs, pending_start, pending, width)
+        write_packed(mut out, xs, base + pending_start, pending, width)
+    }
+}
+
+fn hybrid_u32_size_range(xs: List[u32], base: u64, count: u64, width: u32) -> u64 {
+    if count == 0 {
+        return 0
+    }
+    if width == 0 {
+        return packed_header_bytes(count)
+    }
+    let min_run = hybrid_min_run(width)
+    let mut written = 0u64
+    let mut at = 0u64
+    let mut pending = 0u64
+    while at < count {
+        let value = xs[base + at]
+        let mut end = at + 1
+        if end < count && xs[base + end] != value {
+            pending += 1
+            at = end
+            continue
         }
+        while end < count && xs[base + end] == value {
+            end += 1
+        }
+        let run = end - at
+        if run >= min_run || (pending == 0 && end == count) {
+            let align = if pending != 0 && pending % 8 != 0 {
+                8 - pending % 8
+            } else {
+                0
+            }
+            let join = if run < align {
+                run
+            } else {
+                align
+            }
+            let repeated = run - join
+            let next_repeats = width >= 13
+                && end + 1 < count
+                && xs[base + end] == xs[base + end + 1]
+            if repeated != 0
+                && should_emit_rle(repeated, width, pending + join, end == count, next_repeats) {
+                let packed = pending + join
+                if packed != 0 {
+                    written += packed_header_bytes(packed) + packed_data_bytes(packed, width)
+                }
+                written += rle_bytes(repeated, width)
+                pending = 0
+                at = end
+                continue
+            }
+        }
+        pending += run
+        at = end
+    }
+    if pending != 0 {
         written += packed_header_bytes(pending) + packed_data_bytes(pending, width)
     }
     written
 }
 
-fn hybrid_plan(xs: List[u32], width: u32) -> (u64, u64, u64) {
-    let count = list.len(xs)
-    if count == 0 {
-        return (0, 0, 0)
-    }
-    let mut scratch: Bytes = list.new()
-    let mixed = hybrid_impl(mut scratch, xs, width, false)
-    let packed = packed_header_bytes(count) + packed_data_bytes(count, width)
-    let first = xs[0]
-    let mut same = true
-    for x in xs {
-        if x != first {
-            same = false
-            break
-        }
-    }
-    let repeated = if same {
-        rle_bytes(count, width)
-    } else {
-        0xffffffffffffffff
-    }
-    (mixed, packed, repeated)
-}
-
-fn hybrid_cost(xs: List[u32], width: u32) -> u64 {
-    let (mixed, packed, repeated) = hybrid_plan(xs, width)
-    if mixed < packed && mixed <= repeated {
-        mixed
-    } else if repeated < packed {
-        repeated
-    } else {
-        packed
-    }
-}
-
 fn hybrid(mut out: Bytes, xs: List[u32], width: u32) {
-    let count = list.len(xs)
-    if count == 0 {
-        return
-    }
-    let (mixed, packed, repeated) = hybrid_plan(xs, width)
-    if mixed < packed && mixed <= repeated {
-        let _ = hybrid_impl(mut out, xs, width, true)
-    } else if repeated < packed {
-        write_rle(mut out, xs[0], width, count)
-    } else {
-        write_packed(mut out, xs, 0, count, width)
-    }
+    hybrid_u32_range(mut out, xs, 0, list.len(xs), width)
 }
 
 fn hybrid_size(xs: List[u32], width: u32) -> u64 {
-    hybrid_cost(xs, width)
+    hybrid_u32_size_range(xs, 0, list.len(xs), width)
 }
 
 fn levels(mut out: Bytes, values: List[Value]) {
@@ -1239,6 +1097,7 @@ type ColDictVar {
     entry_meta: List[u64],
     ids: List[u32],
     width: u32,
+    split_vals: u64,
 }
 
 fn dict_width(count: u64) -> u32 {
@@ -1459,6 +1318,35 @@ fn dict_fixed64(words: List[u64], rows: u64) -> Option[ColDict64] {
     Some(ColDict64(keys: take keys, ids: take ids, width))
 }
 
+fn probe_slot_var(
+    slots: List[u64],
+    entry_meta: List[u64],
+    dict_data: Bytes,
+    mask: u64,
+    data: Bytes,
+    lo: u64,
+    hi: u64,
+) -> bool {
+    let plen = hi - lo
+    let ph = hash_bytes(data, lo, hi)
+    let ph_hi = ph & 0xffffffff00000000u64
+    let mut pos = ph & mask
+    loop {
+        let cur = slots[pos]
+        if cur == EMPTY_SLOT64 {
+            return false
+        }
+        if (cur & 0xffffffff00000000u64) == ph_hi {
+            let cid = cur & 0xffffffffu64
+            let meta = entry_meta[cid]
+            if (meta & 0xffffffu64) == plen && bytes_eq_two(dict_data, meta >> 24, data, lo, plen) {
+                return true
+            }
+        }
+        pos = (pos + 1) & mask
+    }
+}
+
 fn dict_var(data: Bytes, offsets: List[u64], rows: u64) -> Option[ColDictVar] {
     let n = list.len(offsets) - 1
     if n == 0 {
@@ -1471,74 +1359,69 @@ fn dict_var(data: Bytes, offsets: List[u64], rows: u64) -> Option[ColDictVar] {
     list.fill(mut slots, cap, EMPTY_SLOT64)
     let mut dict_data: Bytes = list.with_capacity(1024)
     let mut entry_meta: List[u64] = list.with_capacity(64)
+    let mut hashes: List[u64] = list.with_capacity(64)
     let mut ids: List[u32] = list.with_capacity(order.min(n, 512u64))
     let mut limit = (cap * 7) / 10
+    let mut sampled_plain = 0u64
     for i in 0u64 .. n {
         if i == 512 {
-            if n > 2048 && list.len(entry_meta) > 480 {
+            let db = list.len(dict_data)
+            if n > 2048 && db * 100 > sampled_plain * 65 {
                 let step = (n - 512) / 64
                 let mut hits = 0u64
                 for s in 0u64 .. 64 {
                     let idx = 512 + s * step
-                    let plo = offsets[idx]
-                    let phi = offsets[idx + 1]
-                    let plen = phi - plo
-                    let ph = hash_bytes(data, plo, phi)
-                    let ph_hi = ph & 0xffffffff00000000u64
-                    let mut pos = ph & mask
-                    loop {
-                        let cur = slots[pos]
-                        if cur == EMPTY_SLOT64 {
-                            break
-                        }
-                        if (cur & 0xffffffff00000000u64) == ph_hi {
-                            let cid = cur & 0xffffffffu64
-                            let meta = entry_meta[cid]
-                            if (meta & 0xffffffu64) == plen
-                                && bytes_eq_two(dict_data, meta >> 24, data, plo, plen) {
-                                hits += 1
-                                break
-                            }
-                        }
-                        pos = (pos + 1) & mask
+                    if probe_slot_var(
+                        slots,
+                        entry_meta,
+                        dict_data,
+                        mask,
+                        data,
+                        offsets[idx],
+                        offsets[idx + 1],
+                    ) {
+                        hits += 1
                     }
                 }
-                if hits < 4 {
+                let min_hits = if db * 100 > sampled_plain * 85 || db >= 65536 {
+                    4u64
+                } else {
+                    2u64
+                }
+                if hits < min_hits {
                     return None
                 }
             }
-            list.reserve(mut ids, n - 512)
-        } else if i == 4096 && n > 8192 && list.len(entry_meta) > 3840 {
-            let step = (n - 4096) / 64
-            let mut hits = 0u64
-            for s in 0u64 .. 64 {
-                let idx = 4096 + s * step
-                let plo = offsets[idx]
-                let phi = offsets[idx + 1]
-                let plen = phi - plo
-                let ph = hash_bytes(data, plo, phi)
-                let ph_hi = ph & 0xffffffff00000000u64
-                let mut pos = ph & mask
-                loop {
-                    let cur = slots[pos]
-                    if cur == EMPTY_SLOT64 {
-                        break
+            list.reserve(mut ids, order.min(n - 512, 1536u64))
+        } else if i == 2048 {
+            let db = list.len(dict_data)
+            if n > 4096 && db * 100 > sampled_plain * 65 {
+                let step = (n - 2048) / 64
+                let mut hits = 0u64
+                for s in 0u64 .. 64 {
+                    let idx = 2048 + s * step
+                    if probe_slot_var(
+                        slots,
+                        entry_meta,
+                        dict_data,
+                        mask,
+                        data,
+                        offsets[idx],
+                        offsets[idx + 1],
+                    ) {
+                        hits += 1
                     }
-                    if (cur & 0xffffffff00000000u64) == ph_hi {
-                        let cid = cur & 0xffffffffu64
-                        let meta = entry_meta[cid]
-                        if (meta & 0xffffffu64) == plen
-                            && bytes_eq_two(dict_data, meta >> 24, data, plo, plen) {
-                            hits += 1
-                            break
-                        }
-                    }
-                    pos = (pos + 1) & mask
+                }
+                let min_hits = if db * 100 > sampled_plain * 85 || db >= 65536 {
+                    4u64
+                } else {
+                    2u64
+                }
+                if hits < min_hits {
+                    return None
                 }
             }
-            if hits < 4 {
-                return None
-            }
+            list.reserve(mut ids, n - 2048)
         }
         let lo = offsets[i]
         let hi = offsets[i + 1]
@@ -1569,6 +1452,19 @@ fn dict_var(data: Bytes, offsets: List[u64], rows: u64) -> Option[ColDictVar] {
                 let size = len + 4
                 let dict_bytes = list.len(dict_data)
                 if count == DICT_ENTRIES || size > PAGE_BYTES - dict_bytes {
+                    if i >= 512 && count > 0 {
+                        let width = dict_width(count)
+                        let packed_prefix = ((i + 7) / 8) * int.widen(width)
+                        if (dict_bytes + packed_prefix + 32) * 100 < sampled_plain * 80 {
+                            return Some(ColDictVar(
+                                dict_data: take dict_data,
+                                entry_meta: take entry_meta,
+                                ids: take ids,
+                                width,
+                                split_vals: i,
+                            ))
+                        }
+                    }
                     return None
                 }
                 let id: u32 = int.narrow(count)
@@ -1578,6 +1474,7 @@ fn dict_var(data: Bytes, offsets: List[u64], rows: u64) -> Option[ColDictVar] {
                 list.append(mut dict_data, list.slice(data, lo, hi))
                 slots[pos] = h_hi | count
                 list.push(mut entry_meta, (payload_off << 24) | len)
+                list.push(mut hashes, h)
                 list.push(mut ids, id)
                 if count + 1 >= limit {
                     cap *= 2
@@ -1585,11 +1482,8 @@ fn dict_var(data: Bytes, offsets: List[u64], rows: u64) -> Option[ColDictVar] {
                     limit = (cap * 7) / 10
                     list.clear(mut slots)
                     list.fill(mut slots, cap, EMPTY_SLOT64)
-                    for k in 0u64 .. list.len(entry_meta) {
-                        let m = entry_meta[k]
-                        let dlo = m >> 24
-                        let dlen = m & 0xffffffu64
-                        let kh = hash_bytes(dict_data, dlo, dlo + dlen)
+                    for k in 0u64 .. list.len(hashes) {
+                        let kh = hashes[k]
                         let mut p = kh & mask
                         while slots[p] != EMPTY_SLOT64 {
                             p = (p + 1) & mask
@@ -1624,6 +1518,7 @@ fn dict_var(data: Bytes, offsets: List[u64], rows: u64) -> Option[ColDictVar] {
             }
             pos = (pos + 1) & mask
         }
+        sampled_plain += len + 4
     }
     let count = list.len(entry_meta)
     let width = dict_width(count)
@@ -1631,7 +1526,13 @@ fn dict_var(data: Bytes, offsets: List[u64], rows: u64) -> Option[ColDictVar] {
     if list.len(dict_data) + packed + 32 >= plain {
         return None
     }
-    Some(ColDictVar(dict_data: take dict_data, entry_meta: take entry_meta, ids: take ids, width))
+    Some(ColDictVar(
+        dict_data: take dict_data,
+        entry_meta: take entry_meta,
+        ids: take ids,
+        width,
+        split_vals: n,
+    ))
 }
 
 fn write_page_buf(
@@ -1874,11 +1775,8 @@ fn extrema_fixed64(kind: Kind, words: List[u64]) -> (Option[Bytes], Option[Bytes
     }
 }
 
-fn extrema_var_meta(dict_data: Bytes, entry_meta: List[u64]) -> (Option[Bytes], Option[Bytes]) {
+fn raw_extrema_var_meta(dict_data: Bytes, entry_meta: List[u64]) -> (u64, u64, u64, u64) {
     let n = list.len(entry_meta)
-    if n == 0 {
-        return (None, None)
-    }
     let m0 = entry_meta[0]
     let mut lo_a = m0 >> 24
     let mut lo_b = lo_a + (m0 & 0xffffffu64)
@@ -1899,6 +1797,14 @@ fn extrema_var_meta(dict_data: Bytes, entry_meta: List[u64]) -> (Option[Bytes], 
             hi_b = b
         }
     }
+    (lo_a, lo_b, hi_a, hi_b)
+}
+
+fn extrema_var_meta(dict_data: Bytes, entry_meta: List[u64]) -> (Option[Bytes], Option[Bytes]) {
+    if list.len(entry_meta) == 0 {
+        return (None, None)
+    }
+    let (lo_a, lo_b, hi_a, hi_b) = raw_extrema_var_meta(dict_data, entry_meta)
     if (lo_b - lo_a) + 4 > 68 || (hi_b - hi_a) + 4 > 68 {
         return (None, None)
     }
@@ -2117,6 +2023,121 @@ fn write_chunk_bool(
     )
 }
 
+fn emit_dict32_chunk(
+    mut out: Bytes,
+    base: u64,
+    start: u64,
+    column: Column,
+    dict: ColDict32,
+    valid: Bytes,
+    nulls: u64,
+    rows: u64,
+    mut compression: PageCompression,
+    mut page_buf: Bytes,
+    mut zstd_buf: Bytes,
+) -> Chunk {
+    let mut plain_size = 0u64
+    list.clear(mut page_buf)
+    let dlen = list.len(dict.keys)
+    list.reserve(mut page_buf, dlen * 4)
+    for k in 0u64 .. dlen {
+        list.put_word_le(mut page_buf, dict.keys[k])
+    }
+    let dict_at = Some(base + start)
+    plain_size += write_page_buf(mut out, page_buf, dlen, true, 0, mut compression, mut zstd_buf)
+    let data_at = base + list.len(out)
+    plain_size += write_dict_data_pages(
+        mut out,
+        column,
+        rows,
+        nulls,
+        valid,
+        dict.ids,
+        dict.width,
+        mut compression,
+        mut page_buf,
+        mut zstd_buf,
+    )
+    let (take min, take max) = extrema_fixed32(column.kind, dict.keys)
+    Chunk(
+        data_at,
+        dict_at,
+        values: rows,
+        plain_size,
+        stored_size: list.len(out) - start,
+        nulls,
+        nans: 0,
+        min: take min,
+        max: take max,
+    )
+}
+
+fn emit_dict64_chunk(
+    mut out: Bytes,
+    base: u64,
+    start: u64,
+    column: Column,
+    dict: ColDict64,
+    valid: Bytes,
+    nulls: u64,
+    rows: u64,
+    mut compression: PageCompression,
+    mut page_buf: Bytes,
+    mut zstd_buf: Bytes,
+) -> Chunk {
+    let mut plain_size = 0u64
+    list.clear(mut page_buf)
+    let dlen = list.len(dict.keys)
+    list.reserve(mut page_buf, dlen * 8)
+    for k in 0u64 .. dlen {
+        list.put_word_le(mut page_buf, dict.keys[k])
+    }
+    let dict_at = Some(base + start)
+    plain_size += write_page_buf(mut out, page_buf, dlen, true, 0, mut compression, mut zstd_buf)
+    let data_at = base + list.len(out)
+    plain_size += write_dict_data_pages(
+        mut out,
+        column,
+        rows,
+        nulls,
+        valid,
+        dict.ids,
+        dict.width,
+        mut compression,
+        mut page_buf,
+        mut zstd_buf,
+    )
+    let mut nans = 0u64
+    if column.kind == Double {
+        let mut has_nan = false
+        for k in 0u64 .. dlen {
+            if dict.keys[k] & 0x7fffffffffffffffu64 > 0x7ff0000000000000u64 {
+                has_nan = true
+                break
+            }
+        }
+        if has_nan {
+            for id in dict.ids {
+                if dict.keys[int.widen(id)] & 0x7fffffffffffffffu64 > 0x7ff0000000000000u64 {
+                    nans += 1
+                }
+            }
+        }
+    }
+    let (take min, take max) = extrema_fixed64(column.kind, dict.keys)
+    Chunk(
+        data_at,
+        dict_at,
+        values: rows,
+        plain_size,
+        stored_size: list.len(out) - start,
+        nulls,
+        nans,
+        min: take min,
+        max: take max,
+    )
+}
+
 fn write_chunk_fixed32(
     mut out: Bytes,
     base: u64,
@@ -2138,48 +2159,20 @@ fn write_chunk_fixed32(
     } else {
         dict_fixed32(words, rows)
     }
-    let mut data_at = base + list.len(out)
+    let data_at = base + list.len(out)
     if let Some(dict) = d {
-        list.clear(mut page_buf)
-        let dlen = list.len(dict.keys)
-        list.reserve(mut page_buf, dlen * 4)
-        for k in 0u64 .. dlen {
-            list.put_word_le(mut page_buf, dict.keys[k])
-        }
-        let dict_at = Some(base + start)
-        plain_size += write_page_buf(
+        return emit_dict32_chunk(
             mut out,
-            page_buf,
-            dlen,
-            true,
-            0,
-            mut compression,
-            mut zstd_buf,
-        )
-        data_at = base + list.len(out)
-        plain_size += write_dict_data_pages(
-            mut out,
+            base,
+            start,
             column,
-            rows,
-            nulls,
+            dict,
             valid,
-            dict.ids,
-            dict.width,
+            nulls,
+            rows,
             mut compression,
             mut page_buf,
             mut zstd_buf,
-        )
-        let (take min, take max) = extrema_fixed32(column.kind, dict.keys)
-        return Chunk(
-            data_at,
-            dict_at,
-            values: rows,
-            plain_size,
-            stored_size: list.len(out) - start,
-            nulls,
-            nans: 0,
-            min: take min,
-            max: take max,
         )
     }
     let non_nulls = list.len(words)
@@ -2384,53 +2377,21 @@ fn write_chunk_fixed64(
     let start = list.len(out)
     let budget = PAGE_BYTES - 32
     let mut plain_size = 0u64
-    let d = if column.kind == Double {
-        None
-    } else {
-        dict_fixed64(words, rows)
-    }
-    let mut data_at = base + list.len(out)
+    let d = dict_fixed64(words, rows)
+    let data_at = base + list.len(out)
     if let Some(dict) = d {
-        list.clear(mut page_buf)
-        let dlen = list.len(dict.keys)
-        list.reserve(mut page_buf, dlen * 8)
-        for k in 0u64 .. dlen {
-            list.put_word_le(mut page_buf, dict.keys[k])
-        }
-        let dict_at = Some(base + start)
-        plain_size += write_page_buf(
+        return emit_dict64_chunk(
             mut out,
-            page_buf,
-            dlen,
-            true,
-            0,
-            mut compression,
-            mut zstd_buf,
-        )
-        data_at = base + list.len(out)
-        plain_size += write_dict_data_pages(
-            mut out,
+            base,
+            start,
             column,
-            rows,
-            nulls,
+            dict,
             valid,
-            dict.ids,
-            dict.width,
+            nulls,
+            rows,
             mut compression,
             mut page_buf,
             mut zstd_buf,
-        )
-        let (take min, take max) = extrema_fixed64(column.kind, dict.keys)
-        return Chunk(
-            data_at,
-            dict_at,
-            values: rows,
-            plain_size,
-            stored_size: list.len(out) - start,
-            nulls,
-            nans: 0,
-            min: take min,
-            max: take max,
         )
     }
     let non_nulls = list.len(words)
@@ -2635,6 +2596,8 @@ fn write_chunk_var(
     let start = list.len(out)
     let budget = PAGE_BYTES - 32
     let mut plain_size = 0u64
+    let non_nulls = list.len(offsets) - 1
+    let has_valid = column.nullable && list.len(valid) > 0
     let d = dict_var(data, offsets, rows)
     let mut data_at = base + list.len(out)
     if let Some(dict) = d {
@@ -2649,19 +2612,190 @@ fn write_chunk_var(
             mut zstd_buf,
         )
         data_at = base + list.len(out)
+        if dict.split_vals == non_nulls {
+            plain_size += write_dict_data_pages(
+                mut out,
+                column,
+                rows,
+                nulls,
+                valid,
+                dict.ids,
+                dict.width,
+                mut compression,
+                mut page_buf,
+                mut zstd_buf,
+            )
+            let (take min, take max) = extrema_var_meta(dict.dict_data, dict.entry_meta)
+            return Chunk(
+                data_at,
+                dict_at,
+                values: rows,
+                plain_size,
+                stored_size: list.len(out) - start,
+                nulls,
+                nans: 0,
+                min: take min,
+                max: take max,
+            )
+        }
+        let split_row = if !has_valid {
+            dict.split_vals
+        } else {
+            let mut sr = 0u64
+            let mut nv = 0u64
+            while sr < rows {
+                if valid[sr] == 1 {
+                    if nv == dict.split_vals {
+                        break
+                    }
+                    nv += 1
+                }
+                sr += 1
+            }
+            sr
+        }
+        let dict_valid = if has_valid {
+            list.slice(valid, 0, split_row)
+        } else {
+            list.slice(valid, 0, 0)
+        }
         plain_size += write_dict_data_pages(
             mut out,
             column,
-            rows,
-            nulls,
-            valid,
+            split_row,
+            0,
+            dict_valid,
             dict.ids,
             dict.width,
             mut compression,
             mut page_buf,
             mut zstd_buf,
         )
-        let (take min, take max) = extrema_var_meta(dict.dict_data, dict.entry_meta)
+        let (
+            mut min_a,
+            mut min_b,
+            mut max_a,
+            mut max_b,
+        ) = raw_extrema_var_meta(dict.dict_data, dict.entry_meta)
+        let mut min_in_dict = true
+        let mut max_in_dict = true
+        let mut row_lo = split_row
+        let mut val_lo = dict.split_vals
+        while row_lo < rows {
+            let rem_rows = rows - row_lo
+            let rem_vals = non_nulls - val_lo
+            let rem_data = offsets[non_nulls] - offsets[val_lo] + rem_vals * 4
+            let max_levels = if column.nullable {
+                4 + 10 + (rem_rows + 7) / 8
+            } else {
+                0
+            }
+            let (row_hi, val_hi) = if max_levels + rem_data <= budget {
+                (rows, non_nulls)
+            } else {
+                let mut rhi = row_lo
+                let mut vhi = val_lo
+                let mut acc = 0u64
+                while rhi < rows {
+                    let is_set = !has_valid || valid[rhi] == 1
+                    let add = if is_set {
+                        (offsets[vhi + 1] - offsets[vhi]) + 4
+                    } else {
+                        0u64
+                    }
+                    let next_r = rhi + 1
+                    let lv = if column.nullable {
+                        4 + 10 + (next_r - row_lo + 7) / 8
+                    } else {
+                        0
+                    }
+                    if lv + acc + add > budget && rhi > row_lo {
+                        break
+                    }
+                    acc += add
+                    rhi = next_r
+                    if is_set {
+                        vhi += 1
+                    }
+                }
+                (rhi, vhi)
+            }
+            let page_rows = row_hi - row_lo
+            let page_vals = val_hi - val_lo
+            let page_data = offsets[val_hi] - offsets[val_lo] + page_vals * 4
+            list.clear(mut page_buf)
+            list.reserve(mut page_buf, max_levels + page_data)
+            if column.nullable {
+                levels_u8(
+                    mut page_buf,
+                    valid,
+                    row_lo,
+                    page_rows,
+                    page_vals == page_rows,
+                    page_vals == 0,
+                )
+            }
+            for i in val_lo .. val_hi {
+                let lo = offsets[i]
+                let hi = offsets[i + 1]
+                let sz: u32 = int.truncate(hi - lo)
+                list.put_word_le(mut page_buf, sz)
+                let cur = list.slice(data, lo, hi)
+                list.append(mut page_buf, cur)
+                let min_cur = if min_in_dict {
+                    list.slice(dict.dict_data, min_a, min_b)
+                } else {
+                    list.slice(data, min_a, min_b)
+                }
+                if list.compare_bytes(cur, min_cur) == Less {
+                    min_in_dict = false
+                    min_a = lo
+                    min_b = hi
+                }
+                let max_cur = if max_in_dict {
+                    list.slice(dict.dict_data, max_a, max_b)
+                } else {
+                    list.slice(data, max_a, max_b)
+                }
+                if list.compare_bytes(max_cur, cur) == Less {
+                    max_in_dict = false
+                    max_a = lo
+                    max_b = hi
+                }
+            }
+            plain_size += write_page_buf(
+                mut out,
+                page_buf,
+                page_rows,
+                false,
+                0,
+                mut compression,
+                mut zstd_buf,
+            )
+            row_lo = row_hi
+            val_lo = val_hi
+        }
+        let (
+            take min,
+            take max,
+        ): (
+            Option[Bytes],
+            Option[Bytes],
+        ) = if (min_b - min_a) + 4 > 68 || (max_b - max_a) + 4 > 68 {
+            (None, None)
+        } else {
+            let min_out = if min_in_dict {
+                clone(list.slice(dict.dict_data, min_a, min_b))
+            } else {
+                clone(list.slice(data, min_a, min_b))
+            }
+            let max_out = if max_in_dict {
+                clone(list.slice(dict.dict_data, max_a, max_b))
+            } else {
+                clone(list.slice(data, max_a, max_b))
+            }
+            (Some(take min_out), Some(take max_out))
+        }
         return Chunk(
             data_at,
             dict_at,
@@ -2674,8 +2808,6 @@ fn write_chunk_var(
             max: take max,
         )
     }
-    let non_nulls = list.len(offsets) - 1
-    let has_valid = column.nullable && list.len(valid) > 0
     let mut row_lo = 0u64
     let mut val_lo = 0u64
     while row_lo < rows {
@@ -2781,60 +2913,99 @@ fn dict_var_masked(
     list.fill(mut slots, cap, EMPTY_SLOT64)
     let mut dict_data: Bytes = list.with_capacity(1024)
     let mut entry_meta: List[u64] = list.with_capacity(64)
+    let mut hashes: List[u64] = list.with_capacity(64)
     let mut ids: List[u32] = list.with_capacity(order.min(non_nulls, 512u64))
     let mut limit = (cap * 7) / 10
     let mut seen = 0u64
-    let mut plain = 0u64
+    let mut sampled_plain = 0u64
     for r in 0u64 .. rows {
         if valid[r] == 0 {
             continue
         }
         if seen == 512 {
-            if non_nulls > 2048 && list.len(entry_meta) > 480 {
-                // Conservative probe over remaining rows.
-                let step = order.max(1u64, (rows - r) / 64)
+            let db = list.len(dict_data)
+            if non_nulls > 2048 && db * 100 > sampled_plain * 65 {
+                let step = (non_nulls - 512) / 64
                 let mut hits = 0u64
+                let mut pr = r
+                let mut nv = 512u64
+                let mut target = 512u64
                 let mut probes = 0u64
-                let mut idx = r
-                while idx < rows && probes < 64 {
-                    if valid[idx] == 1 {
-                        probes += 1
-                        let plo = offsets[idx]
-                        let phi = offsets[idx + 1]
-                        let plen = phi - plo
-                        let ph = hash_bytes(data, plo, phi)
-                        let ph_hi = ph & 0xffffffff00000000u64
-                        let mut pos = ph & mask
-                        loop {
-                            let cur = slots[pos]
-                            if cur == EMPTY_SLOT64 {
-                                break
+                while pr < rows && probes < 64 {
+                    if valid[pr] == 1 {
+                        if nv == target {
+                            if probe_slot_var(
+                                slots,
+                                entry_meta,
+                                dict_data,
+                                mask,
+                                data,
+                                offsets[pr],
+                                offsets[pr + 1],
+                            ) {
+                                hits += 1
                             }
-                            if (cur & 0xffffffff00000000u64) == ph_hi {
-                                let cid = cur & 0xffffffffu64
-                                let meta = entry_meta[cid]
-                                if (meta & 0xffffffu64) == plen
-                                    && bytes_eq_two(dict_data, meta >> 24, data, plo, plen) {
-                                    hits += 1
-                                    break
-                                }
-                            }
-                            pos = (pos + 1) & mask
+                            probes += 1
+                            target += step
                         }
+                        nv += 1
                     }
-                    idx += step
+                    pr += 1
                 }
-                if probes >= 16 && hits * 16 < probes {
+                let min_hits = if db * 100 > sampled_plain * 85 || db >= 65536 {
+                    4u64
+                } else {
+                    2u64
+                }
+                if hits < min_hits {
                     return None
                 }
             }
-            list.reserve(mut ids, non_nulls - 512)
+            list.reserve(mut ids, order.min(non_nulls - 512, 1536u64))
+        } else if seen == 2048 {
+            let db = list.len(dict_data)
+            if non_nulls > 4096 && db * 100 > sampled_plain * 65 {
+                let step = (non_nulls - 2048) / 64
+                let mut hits = 0u64
+                let mut pr = r
+                let mut nv = 2048u64
+                let mut target = 2048u64
+                let mut probes = 0u64
+                while pr < rows && probes < 64 {
+                    if valid[pr] == 1 {
+                        if nv == target {
+                            if probe_slot_var(
+                                slots,
+                                entry_meta,
+                                dict_data,
+                                mask,
+                                data,
+                                offsets[pr],
+                                offsets[pr + 1],
+                            ) {
+                                hits += 1
+                            }
+                            probes += 1
+                            target += step
+                        }
+                        nv += 1
+                    }
+                    pr += 1
+                }
+                let min_hits = if db * 100 > sampled_plain * 85 || db >= 65536 {
+                    4u64
+                } else {
+                    2u64
+                }
+                if hits < min_hits {
+                    return None
+                }
+            }
+            list.reserve(mut ids, non_nulls - 2048)
         }
-        seen += 1
         let lo = offsets[r]
         let hi = offsets[r + 1]
         let len = hi - lo
-        plain += len + 4
         let mut w0 = 0u64
         let mut w1 = 0u64
         let h = if len >= 8 && len <= 16 {
@@ -2859,6 +3030,19 @@ fn dict_var_masked(
                 let size = len + 4
                 let dict_bytes = list.len(dict_data)
                 if count == DICT_ENTRIES || size > PAGE_BYTES - dict_bytes {
+                    if seen >= 512 && count > 0 {
+                        let width = dict_width(count)
+                        let packed_prefix = ((seen + 7) / 8) * int.widen(width)
+                        if (dict_bytes + packed_prefix + 32) * 100 < sampled_plain * 80 {
+                            return Some(ColDictVar(
+                                dict_data: take dict_data,
+                                entry_meta: take entry_meta,
+                                ids: take ids,
+                                width,
+                                split_vals: seen,
+                            ))
+                        }
+                    }
                     return None
                 }
                 let id: u32 = int.narrow(count)
@@ -2868,6 +3052,7 @@ fn dict_var_masked(
                 list.append(mut dict_data, list.slice(data, lo, hi))
                 slots[pos] = h_hi | count
                 list.push(mut entry_meta, (payload_off << 24) | len)
+                list.push(mut hashes, h)
                 list.push(mut ids, id)
                 if count + 1 >= limit {
                     cap *= 2
@@ -2875,11 +3060,8 @@ fn dict_var_masked(
                     limit = (cap * 7) / 10
                     list.clear(mut slots)
                     list.fill(mut slots, cap, EMPTY_SLOT64)
-                    for k in 0u64 .. list.len(entry_meta) {
-                        let m = entry_meta[k]
-                        let dlo = m >> 24
-                        let dlen = m & 0xffffffu64
-                        let kh = hash_bytes(dict_data, dlo, dlo + dlen)
+                    for k in 0u64 .. list.len(hashes) {
+                        let kh = hashes[k]
                         let mut p = kh & mask
                         while slots[p] != EMPTY_SLOT64 {
                             p = (p + 1) & mask
@@ -2914,14 +3096,22 @@ fn dict_var_masked(
             }
             pos = (pos + 1) & mask
         }
+        seen += 1
+        sampled_plain += len + 4
     }
     let count = list.len(entry_meta)
     let width = dict_width(count)
     let packed = ((rows + 7) / 8) * int.widen(width)
-    if list.len(dict_data) + packed + 32 >= plain {
+    if list.len(dict_data) + packed + 32 >= sampled_plain {
         return None
     }
-    Some(ColDictVar(dict_data: take dict_data, entry_meta: take entry_meta, ids: take ids, width))
+    Some(ColDictVar(
+        dict_data: take dict_data,
+        entry_meta: take entry_meta,
+        ids: take ids,
+        width,
+        split_vals: non_nulls,
+    ))
 }
 
 fn write_chunk_var_masked(
@@ -2955,19 +3145,159 @@ fn write_chunk_var_masked(
             mut zstd_buf,
         )
         data_at = base + list.len(out)
+        if dict.split_vals == non_nulls {
+            plain_size += write_dict_data_pages(
+                mut out,
+                column,
+                rows,
+                nulls,
+                valid,
+                dict.ids,
+                dict.width,
+                mut compression,
+                mut page_buf,
+                mut zstd_buf,
+            )
+            let (take min, take max) = extrema_var_meta(dict.dict_data, dict.entry_meta)
+            return Chunk(
+                data_at,
+                dict_at,
+                values: rows,
+                plain_size,
+                stored_size: list.len(out) - start,
+                nulls,
+                nans: 0,
+                min: take min,
+                max: take max,
+            )
+        }
+        let mut split_row = 0u64
+        let mut nv = 0u64
+        while split_row < rows {
+            if valid[split_row] == 1 {
+                if nv == dict.split_vals {
+                    break
+                }
+                nv += 1
+            }
+            split_row += 1
+        }
         plain_size += write_dict_data_pages(
             mut out,
             column,
-            rows,
-            nulls,
-            valid,
+            split_row,
+            0,
+            list.slice(valid, 0, split_row),
             dict.ids,
             dict.width,
             mut compression,
             mut page_buf,
             mut zstd_buf,
         )
-        let (take min, take max) = extrema_var_meta(dict.dict_data, dict.entry_meta)
+        let (
+            mut min_a,
+            mut min_b,
+            mut max_a,
+            mut max_b,
+        ) = raw_extrema_var_meta(dict.dict_data, dict.entry_meta)
+        let mut min_in_dict = true
+        let mut max_in_dict = true
+        let mut row_lo = split_row
+        while row_lo < rows {
+            let mut rhi = row_lo
+            let mut acc = 0u64
+            let mut page_vals = 0u64
+            while rhi < rows {
+                let is_set = valid[rhi] == 1
+                let add = if is_set {
+                    (offsets[rhi + 1] - offsets[rhi]) + 4
+                } else {
+                    0u64
+                }
+                let next_r = rhi + 1
+                let lv = 4 + 10 + (next_r - row_lo + 7) / 8
+                if lv + acc + add > budget && rhi > row_lo {
+                    break
+                }
+                acc += add
+                rhi = next_r
+                if is_set {
+                    page_vals += 1
+                }
+            }
+            let page_rows = rhi - row_lo
+            list.clear(mut page_buf)
+            list.reserve(mut page_buf, 4 + 10 + (page_rows + 7) / 8 + acc)
+            levels_u8(
+                mut page_buf,
+                valid,
+                row_lo,
+                page_rows,
+                page_vals == page_rows,
+                page_vals == 0,
+            )
+            for r in row_lo .. rhi {
+                if valid[r] == 1 {
+                    let lo = offsets[r]
+                    let hi = offsets[r + 1]
+                    let sz: u32 = int.truncate(hi - lo)
+                    list.put_word_le(mut page_buf, sz)
+                    let cur = list.slice(data, lo, hi)
+                    list.append(mut page_buf, cur)
+                    let min_cur = if min_in_dict {
+                        list.slice(dict.dict_data, min_a, min_b)
+                    } else {
+                        list.slice(data, min_a, min_b)
+                    }
+                    if list.compare_bytes(cur, min_cur) == Less {
+                        min_in_dict = false
+                        min_a = lo
+                        min_b = hi
+                    }
+                    let max_cur = if max_in_dict {
+                        list.slice(dict.dict_data, max_a, max_b)
+                    } else {
+                        list.slice(data, max_a, max_b)
+                    }
+                    if list.compare_bytes(max_cur, cur) == Less {
+                        max_in_dict = false
+                        max_a = lo
+                        max_b = hi
+                    }
+                }
+            }
+            plain_size += write_page_buf(
+                mut out,
+                page_buf,
+                page_rows,
+                false,
+                0,
+                mut compression,
+                mut zstd_buf,
+            )
+            row_lo = rhi
+        }
+        let (
+            take min,
+            take max,
+        ): (
+            Option[Bytes],
+            Option[Bytes],
+        ) = if (min_b - min_a) + 4 > 68 || (max_b - max_a) + 4 > 68 {
+            (None, None)
+        } else {
+            let min_out = if min_in_dict {
+                clone(list.slice(dict.dict_data, min_a, min_b))
+            } else {
+                clone(list.slice(data, min_a, min_b))
+            }
+            let max_out = if max_in_dict {
+                clone(list.slice(dict.dict_data, max_a, max_b))
+            } else {
+                clone(list.slice(data, max_a, max_b))
+            }
+            (Some(take min_out), Some(take max_out))
+        }
         return Chunk(
             data_at,
             dict_at,
@@ -3048,10 +3378,15 @@ fn write_chunk_var_masked(
     let (take min, take max): (Option[Bytes], Option[Bytes]) = if !has_ex {
         (None, None)
     } else {
-        (
-            Some(clone(list.slice(data, offsets[min_r], offsets[min_r + 1]))),
-            Some(clone(list.slice(data, offsets[max_r], offsets[max_r + 1]))),
-        )
+        let lo_a = offsets[min_r]
+        let lo_b = offsets[min_r + 1]
+        let hi_a = offsets[max_r]
+        let hi_b = offsets[max_r + 1]
+        if (lo_b - lo_a) + 4 > 68 || (hi_b - hi_a) + 4 > 68 {
+            (None, None)
+        } else {
+            (Some(clone(list.slice(data, lo_a, lo_b))), Some(clone(list.slice(data, hi_a, hi_b))))
+        }
     }
     Chunk(
         data_at,
@@ -3066,102 +3401,2546 @@ fn write_chunk_var_masked(
     )
 }
 
-fn probe_i64_wants_dict(vals: List[i64], row_lo: u64, row_hi: u64) -> bool {
-    let n = row_hi - row_lo
-    if n <= 2048 {
-        return true
-    }
-    let cap = 1024u64
-    let mask = cap - 1
-    let mut slots: List[u32] = list.with_capacity(cap)
-    list.fill(mut slots, cap, EMPTY_SLOT)
-    let mut keys: List[u64] = list.with_capacity(512)
-    for i in 0u64 .. 512 {
-        let v: u64 = int.truncate(vals[row_lo + i])
-        let mut pos = hash_u64(v) & mask
-        loop {
-            let cur = slots[pos]
-            if cur == EMPTY_SLOT {
-                slots[pos] = int.narrow(list.len(keys))
-                list.push(mut keys, v)
-                break
-            }
-            if keys[int.widen(cur)] == v {
-                break
-            }
-            pos = (pos + 1) & mask
+fn probe_slot32(slots: List[u32], keys: List[u32], mask: u64, v: u32) -> bool {
+    let mut pos = hash_u64(int.widen(v)) & mask
+    loop {
+        let cur = slots[pos]
+        if cur == EMPTY_SLOT {
+            return false
         }
-    }
-    if list.len(keys) <= 480 {
-        return true
-    }
-    let step = (n - 512) / 64
-    let mut hits = 0u64
-    for s in 0u64 .. 64 {
-        let probe_v: u64 = int.truncate(vals[row_lo + 512 + s * step])
-        let mut pos = hash_u64(probe_v) & mask
-        loop {
-            let cur = slots[pos]
-            if cur == EMPTY_SLOT {
-                break
-            }
-            if keys[int.widen(cur)] == probe_v {
-                hits += 1
-                break
-            }
-            pos = (pos + 1) & mask
+        if keys[int.widen(cur)] == v {
+            return true
         }
+        pos = (pos + 1) & mask
     }
-    hits >= 4
 }
 
-fn probe_i32_wants_dict(vals: List[i32], row_lo: u64, row_hi: u64) -> bool {
-    let n = row_hi - row_lo
-    if n <= 2048 {
-        return true
+fn probe_slot64(slots: List[u32], keys: List[u64], mask: u64, v: u64) -> bool {
+    let mut pos = hash_u64(v) & mask
+    loop {
+        let cur = slots[pos]
+        if cur == EMPTY_SLOT {
+            return false
+        }
+        if keys[int.widen(cur)] == v {
+            return true
+        }
+        pos = (pos + 1) & mask
     }
-    let cap = 1024u64
-    let mask = cap - 1
+}
+
+fn write_chunk_bool_masked(
+    mut out: Bytes,
+    base: u64,
+    column: Column,
+    vals: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    valid: Bytes,
+    nulls: u64,
+    mut compression: PageCompression,
+    mut page_buf: Bytes,
+    mut zstd_buf: Bytes,
+) -> Chunk {
+    let start = list.len(out)
+    let budget = PAGE_BYTES - 32
+    let rows = row_hi - row_lo
+    let mut plain_size = 0u64
+    let data_at = base + start
+    let mut has0 = false
+    let mut has1 = false
+    let mut pos = row_lo
+    while pos < row_hi {
+        let rem_rows = row_hi - pos
+        let max_bytes = (
+            if column.nullable {
+                4 + 10 + (rem_rows + 7) / 8
+            } else {
+                0
+            }
+        )
+            + (rem_rows + 7) / 8
+        let end = if max_bytes <= budget {
+            row_hi
+        } else {
+            let step = ((budget - 32) * 8)
+                / if column.nullable {
+                    2u64
+                } else {
+                    1u64
+                }
+            order.min(row_hi, pos + order.max(1u64, step))
+        }
+        let page_rows = end - pos
+        let page_vals = count_valid_in(valid, pos, end)
+        list.clear(mut page_buf)
+        if column.nullable {
+            levels_u8(mut page_buf, valid, pos, page_rows, page_vals == page_rows, page_vals == 0)
+        }
+        list.reserve(mut page_buf, (page_vals + 7) / 8)
+        let mut bits = 0u8
+        let mut used = 0u8
+        for r in pos .. end {
+            if valid[r] == 1 {
+                let b = vals[r]
+                if b == 0 {
+                    has0 = true
+                } else {
+                    has1 = true
+                }
+                bits |= (b & 1) << used
+                used += 1
+                if used == 8 {
+                    list.push(mut page_buf, bits)
+                    bits = 0
+                    used = 0
+                }
+            }
+        }
+        if used != 0 {
+            list.push(mut page_buf, bits)
+        }
+        plain_size += write_page_buf(
+            mut out,
+            page_buf,
+            page_rows,
+            false,
+            0,
+            mut compression,
+            mut zstd_buf,
+        )
+        pos = end
+    }
+    let (take min, take max): (Option[Bytes], Option[Bytes]) = if !has0 && !has1 {
+        (None, None)
+    } else {
+        let lo_b: u8 = if has0 {
+            0u8
+        } else {
+            1u8
+        }
+        let hi_b: u8 = if has1 {
+            1u8
+        } else {
+            0u8
+        }
+        (Some([lo_b]), Some([hi_b]))
+    }
+    Chunk(
+        data_at,
+        dict_at: None,
+        values: rows,
+        plain_size,
+        stored_size: list.len(out) - start,
+        nulls,
+        nans: 0,
+        min: take min,
+        max: take max,
+    )
+}
+
+fn dict_i8_range(
+    vals: List[i8],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+) -> Option[ColDict32] {
+    let rows = row_hi - row_lo
+    let non_nulls = rows - nulls
+    if non_nulls == 0 {
+        return None
+    }
+    let mut slots: List[u16] = list.with_capacity(256)
+    list.fill(mut slots, 256, 0xffffu16)
+    let mut keys: List[u32] = list.with_capacity(64)
+    let mut ids: List[u32] = list.with_capacity(non_nulls)
+    if nulls == 0 {
+        for r in row_lo .. row_hi {
+            let v = vals[r]
+            let u: u8 = int.truncate(v)
+            let idx: u64 = int.widen(u)
+            let cur = slots[idx]
+            if cur == 0xffffu16 {
+                let id: u32 = int.truncate(list.len(keys))
+                slots[idx] = int.truncate(id)
+                let s32: i32 = int.widen(v)
+                list.push(mut keys, int.truncate(s32))
+                list.push(mut ids, id)
+            } else {
+                list.push(mut ids, int.widen(cur))
+            }
+        }
+    } else {
+        for r in row_lo .. row_hi {
+            if valid[r] == 0 {
+                continue
+            }
+            let v = vals[r]
+            let u: u8 = int.truncate(v)
+            let idx: u64 = int.widen(u)
+            let cur = slots[idx]
+            if cur == 0xffffu16 {
+                let id: u32 = int.truncate(list.len(keys))
+                slots[idx] = int.truncate(id)
+                let s32: i32 = int.widen(v)
+                list.push(mut keys, int.truncate(s32))
+                list.push(mut ids, id)
+            } else {
+                list.push(mut ids, int.widen(cur))
+            }
+        }
+    }
+    let count = list.len(keys)
+    let width = dict_width(count)
+    let packed = ((rows + 7) / 8) * int.widen(width)
+    if count * 4 + packed + 32 >= non_nulls * 4 {
+        return None
+    }
+    Some(ColDict32(keys: take keys, ids: take ids, width))
+}
+
+fn dict_u8_range(
+    vals: Bytes,
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+) -> Option[ColDict32] {
+    let rows = row_hi - row_lo
+    let non_nulls = rows - nulls
+    if non_nulls == 0 {
+        return None
+    }
+    let mut slots: List[u16] = list.with_capacity(256)
+    list.fill(mut slots, 256, 0xffffu16)
+    let mut keys: List[u32] = list.with_capacity(64)
+    let mut ids: List[u32] = list.with_capacity(non_nulls)
+    if nulls == 0 {
+        for r in row_lo .. row_hi {
+            let v = vals[r]
+            let idx: u64 = int.widen(v)
+            let cur = slots[idx]
+            if cur == 0xffffu16 {
+                let id: u32 = int.truncate(list.len(keys))
+                slots[idx] = int.truncate(id)
+                list.push(mut keys, int.widen(v))
+                list.push(mut ids, id)
+            } else {
+                list.push(mut ids, int.widen(cur))
+            }
+        }
+    } else {
+        for r in row_lo .. row_hi {
+            if valid[r] == 0 {
+                continue
+            }
+            let v = vals[r]
+            let idx: u64 = int.widen(v)
+            let cur = slots[idx]
+            if cur == 0xffffu16 {
+                let id: u32 = int.truncate(list.len(keys))
+                slots[idx] = int.truncate(id)
+                list.push(mut keys, int.widen(v))
+                list.push(mut ids, id)
+            } else {
+                list.push(mut ids, int.widen(cur))
+            }
+        }
+    }
+    let count = list.len(keys)
+    let width = dict_width(count)
+    let packed = ((rows + 7) / 8) * int.widen(width)
+    if count * 4 + packed + 32 >= non_nulls * 4 {
+        return None
+    }
+    Some(ColDict32(keys: take keys, ids: take ids, width))
+}
+
+fn write_chunk_i8_plain_range(
+    mut out: Bytes,
+    base: u64,
+    column: Column,
+    vals: List[i8],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+    mut compression: PageCompression,
+    mut page_buf: Bytes,
+    mut zstd_buf: Bytes,
+) -> Chunk {
+    let start = list.len(out)
+    let budget = PAGE_BYTES - 32
+    let rows = row_hi - row_lo
+    let has_valid = column.nullable && nulls > 0
+    let mut rem_vals = rows - nulls
+    let mut plain_size = 0u64
+    let data_at = base + start
+    let mut has_ex = false
+    let mut lo_i = 0i32
+    let mut hi_i = 0i32
+    let mut pos = row_lo
+    let empty_valid: Bytes = list.new()
+    let max_per_page = (
+        budget -
+            if column.nullable {
+                16
+            } else {
+                0
+            }
+    )
+        / 4
+    while pos < row_hi {
+        let rem_rows = row_hi - pos
+        let max_levels = if column.nullable {
+            4 + 10 + (rem_rows + 7) / 8
+        } else {
+            0
+        }
+        let (end, page_vals) = if max_levels + rem_vals * 4 <= budget {
+            (row_hi, rem_vals)
+        } else if !has_valid {
+            let rhi = order.min(row_hi, pos + max_per_page)
+            (rhi, rhi - pos)
+        } else {
+            let mut rhi = pos
+            let mut pv = 0u64
+            while rhi < row_hi {
+                let next_r = rhi + 1
+                let next_v = pv + int.widen(valid[rhi])
+                let est = 4 + 10 + (next_r - pos + 7) / 8 + next_v * 4
+                if est > budget && rhi > pos {
+                    break
+                }
+                rhi = next_r
+                pv = next_v
+            }
+            (rhi, pv)
+        }
+        let page_rows = end - pos
+        list.clear(mut page_buf)
+        if column.nullable {
+            if has_valid {
+                levels_u8(
+                    mut page_buf,
+                    valid,
+                    pos,
+                    page_rows,
+                    page_vals == page_rows,
+                    page_vals == 0,
+                )
+            } else {
+                levels_u8(mut page_buf, empty_valid, 0, page_rows, true, false)
+            }
+        }
+        list.reserve(mut page_buf, page_vals * 4)
+        if !has_valid {
+            for r in pos .. end {
+                let s32: i32 = int.widen(vals[r])
+                let w: u32 = int.truncate(s32)
+                list.put_word_le(mut page_buf, w)
+                if !has_ex {
+                    lo_i = s32
+                    hi_i = s32
+                    has_ex = true
+                } else {
+                    if s32 < lo_i {
+                        lo_i = s32
+                    }
+                    if s32 > hi_i {
+                        hi_i = s32
+                    }
+                }
+            }
+        } else {
+            for r in pos .. end {
+                if valid[r] == 1 {
+                    let s32: i32 = int.widen(vals[r])
+                    let w: u32 = int.truncate(s32)
+                    list.put_word_le(mut page_buf, w)
+                    if !has_ex {
+                        lo_i = s32
+                        hi_i = s32
+                        has_ex = true
+                    } else {
+                        if s32 < lo_i {
+                            lo_i = s32
+                        }
+                        if s32 > hi_i {
+                            hi_i = s32
+                        }
+                    }
+                }
+            }
+        }
+        plain_size += write_page_buf(
+            mut out,
+            page_buf,
+            page_rows,
+            false,
+            0,
+            mut compression,
+            mut zstd_buf,
+        )
+        pos = end
+        rem_vals -= page_vals
+    }
+    let (take min, take max) = if has_ex {
+        (Some(bound32(int.truncate(lo_i))), Some(bound32(int.truncate(hi_i))))
+    } else {
+        (None, None)
+    }
+    Chunk(
+        data_at,
+        dict_at: None,
+        values: rows,
+        plain_size,
+        stored_size: list.len(out) - start,
+        nulls,
+        nans: 0,
+        min: take min,
+        max: take max,
+    )
+}
+
+fn write_chunk_u8_plain_range(
+    mut out: Bytes,
+    base: u64,
+    column: Column,
+    vals: Bytes,
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+    mut compression: PageCompression,
+    mut page_buf: Bytes,
+    mut zstd_buf: Bytes,
+) -> Chunk {
+    let start = list.len(out)
+    let budget = PAGE_BYTES - 32
+    let rows = row_hi - row_lo
+    let has_valid = column.nullable && nulls > 0
+    let mut rem_vals = rows - nulls
+    let mut plain_size = 0u64
+    let data_at = base + start
+    let mut has_ex = false
+    let mut lo_u = 0u32
+    let mut hi_u = 0u32
+    let mut pos = row_lo
+    let empty_valid: Bytes = list.new()
+    let max_per_page = (
+        budget -
+            if column.nullable {
+                16
+            } else {
+                0
+            }
+    )
+        / 4
+    while pos < row_hi {
+        let rem_rows = row_hi - pos
+        let max_levels = if column.nullable {
+            4 + 10 + (rem_rows + 7) / 8
+        } else {
+            0
+        }
+        let (end, page_vals) = if max_levels + rem_vals * 4 <= budget {
+            (row_hi, rem_vals)
+        } else if !has_valid {
+            let rhi = order.min(row_hi, pos + max_per_page)
+            (rhi, rhi - pos)
+        } else {
+            let mut rhi = pos
+            let mut pv = 0u64
+            while rhi < row_hi {
+                let next_r = rhi + 1
+                let next_v = pv + int.widen(valid[rhi])
+                let est = 4 + 10 + (next_r - pos + 7) / 8 + next_v * 4
+                if est > budget && rhi > pos {
+                    break
+                }
+                rhi = next_r
+                pv = next_v
+            }
+            (rhi, pv)
+        }
+        let page_rows = end - pos
+        list.clear(mut page_buf)
+        if column.nullable {
+            if has_valid {
+                levels_u8(
+                    mut page_buf,
+                    valid,
+                    pos,
+                    page_rows,
+                    page_vals == page_rows,
+                    page_vals == 0,
+                )
+            } else {
+                levels_u8(mut page_buf, empty_valid, 0, page_rows, true, false)
+            }
+        }
+        list.reserve(mut page_buf, page_vals * 4)
+        if !has_valid {
+            for r in pos .. end {
+                let w: u32 = int.widen(vals[r])
+                list.put_word_le(mut page_buf, w)
+                if !has_ex {
+                    lo_u = w
+                    hi_u = w
+                    has_ex = true
+                } else {
+                    if w < lo_u {
+                        lo_u = w
+                    }
+                    if w > hi_u {
+                        hi_u = w
+                    }
+                }
+            }
+        } else {
+            for r in pos .. end {
+                if valid[r] == 1 {
+                    let w: u32 = int.widen(vals[r])
+                    list.put_word_le(mut page_buf, w)
+                    if !has_ex {
+                        lo_u = w
+                        hi_u = w
+                        has_ex = true
+                    } else {
+                        if w < lo_u {
+                            lo_u = w
+                        }
+                        if w > hi_u {
+                            hi_u = w
+                        }
+                    }
+                }
+            }
+        }
+        plain_size += write_page_buf(
+            mut out,
+            page_buf,
+            page_rows,
+            false,
+            0,
+            mut compression,
+            mut zstd_buf,
+        )
+        pos = end
+        rem_vals -= page_vals
+    }
+    let (take min, take max) = if has_ex {
+        (Some(bound32(lo_u)), Some(bound32(hi_u)))
+    } else {
+        (None, None)
+    }
+    Chunk(
+        data_at,
+        dict_at: None,
+        values: rows,
+        plain_size,
+        stored_size: list.len(out) - start,
+        nulls,
+        nans: 0,
+        min: take min,
+        max: take max,
+    )
+}
+
+fn dict_i16_range(
+    vals: List[i16],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+) -> Option[ColDict32] {
+    let rows = row_hi - row_lo
+    let non_nulls = rows - nulls
+    if non_nulls == 0 {
+        return None
+    }
+    if non_nulls < 1024 {
+        let mut cap = 64u64
+        let mut mask = cap - 1
+        let mut slots: List[u32] = list.with_capacity(cap)
+        list.fill(mut slots, cap, EMPTY_SLOT)
+        let mut keys: List[u32] = list.with_capacity(64)
+        let mut ids: List[u32] = list.with_capacity(non_nulls)
+        let mut limit = (cap * 6) / 10
+        for r in row_lo .. row_hi {
+            if nulls != 0 && valid[r] == 0 {
+                continue
+            }
+            let s32: i32 = int.widen(vals[r])
+            let v: u32 = int.truncate(s32)
+            let mut pos = hash_u64(int.widen(v)) & mask
+            loop {
+                let cur = slots[pos]
+                if cur == EMPTY_SLOT {
+                    let count = list.len(keys)
+                    let id: u32 = int.truncate(count)
+                    slots[pos] = id
+                    list.push(mut keys, v)
+                    list.push(mut ids, id)
+                    if count + 1 >= limit {
+                        cap *= 2
+                        mask = cap - 1
+                        limit = (cap * 6) / 10
+                        list.clear(mut slots)
+                        list.fill(mut slots, cap, EMPTY_SLOT)
+                        for k in 0u64 .. list.len(keys) {
+                            let mut p = hash_u64(int.widen(keys[k])) & mask
+                            while slots[p] != EMPTY_SLOT {
+                                p = (p + 1) & mask
+                            }
+                            slots[p] = int.truncate(k)
+                        }
+                    }
+                    break
+                }
+                if keys[int.widen(cur)] == v {
+                    list.push(mut ids, cur)
+                    break
+                }
+                pos = (pos + 1) & mask
+            }
+        }
+        let count = list.len(keys)
+        let width = dict_width(count)
+        let packed = ((rows + 7) / 8) * int.widen(width)
+        if count * 4 + packed + 32 >= non_nulls * 4 {
+            return None
+        }
+        return Some(ColDict32(keys: take keys, ids: take ids, width))
+    }
+    let mut slots: List[u16] = list.with_capacity(65536)
+    list.fill(mut slots, 65536, 0u16)
+    let mut has_65535 = false
+    let mut key_65535 = 0u64
+    let mut keys: List[u32] = list.with_capacity(256)
+    let mut ids: List[u32] = list.with_capacity(order.min(non_nulls, 512u64))
+    if nulls == 0 {
+        for i in 0u64 .. rows {
+            if i == 512 {
+                if rows > 2048 && list.len(keys) > 480 {
+                    let step = (rows - 512) / 64
+                    let mut hits = 0u64
+                    for s in 0u64 .. 64 {
+                        let pu: u16 = int.truncate(vals[row_lo + 512 + s * step])
+                        if slots[int.widen(pu)] != 0u16 {
+                            hits += 1
+                        }
+                    }
+                    if hits < 4 {
+                        return None
+                    }
+                }
+                list.reserve(mut ids, rows - 512)
+            } else if i == 4096 && rows > 8192 && list.len(keys) > 3840 {
+                let step = (rows - 4096) / 64
+                let mut hits = 0u64
+                for s in 0u64 .. 64 {
+                    let pu: u16 = int.truncate(vals[row_lo + 4096 + s * step])
+                    if slots[int.widen(pu)] != 0u16 {
+                        hits += 1
+                    }
+                }
+                if hits < 4 {
+                    return None
+                }
+            }
+            let v = vals[row_lo + i]
+            let u: u16 = int.truncate(v)
+            let idx: u64 = int.widen(u)
+            let cur = slots[idx]
+            if cur != 0u16 {
+                list.push(mut ids, int.widen(cur) - 1)
+            } else if has_65535 && idx == key_65535 {
+                list.push(mut ids, 65535u32)
+            } else {
+                let count = list.len(keys)
+                let id: u32 = int.truncate(count)
+                if count < 65535u64 {
+                    slots[idx] = int.truncate(count + 1)
+                } else {
+                    has_65535 = true
+                    key_65535 = idx
+                }
+                let s32: i32 = int.widen(v)
+                list.push(mut keys, int.truncate(s32))
+                list.push(mut ids, id)
+            }
+        }
+    } else {
+        let mut seen = 0u64
+        for r in row_lo .. row_hi {
+            if valid[r] == 0 {
+                continue
+            }
+            if seen == 512 {
+                if non_nulls > 2048 && list.len(keys) > 480 {
+                    let step = (non_nulls - 512) / 64
+                    let mut hits = 0u64
+                    let mut pr = r
+                    let mut nv = 512u64
+                    let mut target = 512u64
+                    let mut probes = 0u64
+                    while pr < row_hi && probes < 64 {
+                        if valid[pr] == 1 {
+                            if nv == target {
+                                let pu: u16 = int.truncate(vals[pr])
+                                if slots[int.widen(pu)] != 0u16 {
+                                    hits += 1
+                                }
+                                probes += 1
+                                target += step
+                            }
+                            nv += 1
+                        }
+                        pr += 1
+                    }
+                    if hits < 4 {
+                        return None
+                    }
+                }
+                list.reserve(mut ids, non_nulls - 512)
+            } else if seen == 4096 && non_nulls > 8192 && list.len(keys) > 3840 {
+                let step = (non_nulls - 4096) / 64
+                let mut hits = 0u64
+                let mut pr = r
+                let mut nv = 4096u64
+                let mut target = 4096u64
+                let mut probes = 0u64
+                while pr < row_hi && probes < 64 {
+                    if valid[pr] == 1 {
+                        if nv == target {
+                            let pu: u16 = int.truncate(vals[pr])
+                            if slots[int.widen(pu)] != 0u16 {
+                                hits += 1
+                            }
+                            probes += 1
+                            target += step
+                        }
+                        nv += 1
+                    }
+                    pr += 1
+                }
+                if hits < 4 {
+                    return None
+                }
+            }
+            seen += 1
+            let v = vals[r]
+            let u: u16 = int.truncate(v)
+            let idx: u64 = int.widen(u)
+            let cur = slots[idx]
+            if cur != 0u16 {
+                list.push(mut ids, int.widen(cur) - 1)
+            } else if has_65535 && idx == key_65535 {
+                list.push(mut ids, 65535u32)
+            } else {
+                let count = list.len(keys)
+                let id: u32 = int.truncate(count)
+                if count < 65535u64 {
+                    slots[idx] = int.truncate(count + 1)
+                } else {
+                    has_65535 = true
+                    key_65535 = idx
+                }
+                let s32: i32 = int.widen(v)
+                list.push(mut keys, int.truncate(s32))
+                list.push(mut ids, id)
+            }
+        }
+    }
+    let count = list.len(keys)
+    let width = dict_width(count)
+    let packed = ((rows + 7) / 8) * int.widen(width)
+    if count * 4 + packed + 32 >= non_nulls * 4 {
+        return None
+    }
+    Some(ColDict32(keys: take keys, ids: take ids, width))
+}
+
+fn dict_u16_range(
+    vals: List[u16],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+) -> Option[ColDict32] {
+    let rows = row_hi - row_lo
+    let non_nulls = rows - nulls
+    if non_nulls == 0 {
+        return None
+    }
+    if non_nulls < 1024 {
+        let mut cap = 64u64
+        let mut mask = cap - 1
+        let mut slots: List[u32] = list.with_capacity(cap)
+        list.fill(mut slots, cap, EMPTY_SLOT)
+        let mut keys: List[u32] = list.with_capacity(64)
+        let mut ids: List[u32] = list.with_capacity(non_nulls)
+        let mut limit = (cap * 6) / 10
+        for r in row_lo .. row_hi {
+            if nulls != 0 && valid[r] == 0 {
+                continue
+            }
+            let v: u32 = int.widen(vals[r])
+            let mut pos = hash_u64(int.widen(v)) & mask
+            loop {
+                let cur = slots[pos]
+                if cur == EMPTY_SLOT {
+                    let count = list.len(keys)
+                    let id: u32 = int.truncate(count)
+                    slots[pos] = id
+                    list.push(mut keys, v)
+                    list.push(mut ids, id)
+                    if count + 1 >= limit {
+                        cap *= 2
+                        mask = cap - 1
+                        limit = (cap * 6) / 10
+                        list.clear(mut slots)
+                        list.fill(mut slots, cap, EMPTY_SLOT)
+                        for k in 0u64 .. list.len(keys) {
+                            let mut p = hash_u64(int.widen(keys[k])) & mask
+                            while slots[p] != EMPTY_SLOT {
+                                p = (p + 1) & mask
+                            }
+                            slots[p] = int.truncate(k)
+                        }
+                    }
+                    break
+                }
+                if keys[int.widen(cur)] == v {
+                    list.push(mut ids, cur)
+                    break
+                }
+                pos = (pos + 1) & mask
+            }
+        }
+        let count = list.len(keys)
+        let width = dict_width(count)
+        let packed = ((rows + 7) / 8) * int.widen(width)
+        if count * 4 + packed + 32 >= non_nulls * 4 {
+            return None
+        }
+        return Some(ColDict32(keys: take keys, ids: take ids, width))
+    }
+    let mut slots: List[u16] = list.with_capacity(65536)
+    list.fill(mut slots, 65536, 0u16)
+    let mut has_65535 = false
+    let mut key_65535 = 0u64
+    let mut keys: List[u32] = list.with_capacity(256)
+    let mut ids: List[u32] = list.with_capacity(order.min(non_nulls, 512u64))
+    if nulls == 0 {
+        for i in 0u64 .. rows {
+            if i == 512 {
+                if rows > 2048 && list.len(keys) > 480 {
+                    let step = (rows - 512) / 64
+                    let mut hits = 0u64
+                    for s in 0u64 .. 64 {
+                        if slots[int.widen(vals[row_lo + 512 + s * step])] != 0u16 {
+                            hits += 1
+                        }
+                    }
+                    if hits < 4 {
+                        return None
+                    }
+                }
+                list.reserve(mut ids, rows - 512)
+            } else if i == 4096 && rows > 8192 && list.len(keys) > 3840 {
+                let step = (rows - 4096) / 64
+                let mut hits = 0u64
+                for s in 0u64 .. 64 {
+                    if slots[int.widen(vals[row_lo + 4096 + s * step])] != 0u16 {
+                        hits += 1
+                    }
+                }
+                if hits < 4 {
+                    return None
+                }
+            }
+            let v = vals[row_lo + i]
+            let idx: u64 = int.widen(v)
+            let cur = slots[idx]
+            if cur != 0u16 {
+                list.push(mut ids, int.widen(cur) - 1)
+            } else if has_65535 && idx == key_65535 {
+                list.push(mut ids, 65535u32)
+            } else {
+                let count = list.len(keys)
+                let id: u32 = int.truncate(count)
+                if count < 65535u64 {
+                    slots[idx] = int.truncate(count + 1)
+                } else {
+                    has_65535 = true
+                    key_65535 = idx
+                }
+                list.push(mut keys, int.widen(v))
+                list.push(mut ids, id)
+            }
+        }
+    } else {
+        let mut seen = 0u64
+        for r in row_lo .. row_hi {
+            if valid[r] == 0 {
+                continue
+            }
+            if seen == 512 {
+                if non_nulls > 2048 && list.len(keys) > 480 {
+                    let step = (non_nulls - 512) / 64
+                    let mut hits = 0u64
+                    let mut pr = r
+                    let mut nv = 512u64
+                    let mut target = 512u64
+                    let mut probes = 0u64
+                    while pr < row_hi && probes < 64 {
+                        if valid[pr] == 1 {
+                            if nv == target {
+                                if slots[int.widen(vals[pr])] != 0u16 {
+                                    hits += 1
+                                }
+                                probes += 1
+                                target += step
+                            }
+                            nv += 1
+                        }
+                        pr += 1
+                    }
+                    if hits < 4 {
+                        return None
+                    }
+                }
+                list.reserve(mut ids, non_nulls - 512)
+            } else if seen == 4096 && non_nulls > 8192 && list.len(keys) > 3840 {
+                let step = (non_nulls - 4096) / 64
+                let mut hits = 0u64
+                let mut pr = r
+                let mut nv = 4096u64
+                let mut target = 4096u64
+                let mut probes = 0u64
+                while pr < row_hi && probes < 64 {
+                    if valid[pr] == 1 {
+                        if nv == target {
+                            if slots[int.widen(vals[pr])] != 0u16 {
+                                hits += 1
+                            }
+                            probes += 1
+                            target += step
+                        }
+                        nv += 1
+                    }
+                    pr += 1
+                }
+                if hits < 4 {
+                    return None
+                }
+            }
+            seen += 1
+            let v = vals[r]
+            let idx: u64 = int.widen(v)
+            let cur = slots[idx]
+            if cur != 0u16 {
+                list.push(mut ids, int.widen(cur) - 1)
+            } else if has_65535 && idx == key_65535 {
+                list.push(mut ids, 65535u32)
+            } else {
+                let count = list.len(keys)
+                let id: u32 = int.truncate(count)
+                if count < 65535u64 {
+                    slots[idx] = int.truncate(count + 1)
+                } else {
+                    has_65535 = true
+                    key_65535 = idx
+                }
+                list.push(mut keys, int.widen(v))
+                list.push(mut ids, id)
+            }
+        }
+    }
+    let count = list.len(keys)
+    let width = dict_width(count)
+    let packed = ((rows + 7) / 8) * int.widen(width)
+    if count * 4 + packed + 32 >= non_nulls * 4 {
+        return None
+    }
+    Some(ColDict32(keys: take keys, ids: take ids, width))
+}
+
+fn write_chunk_i16_plain_range(
+    mut out: Bytes,
+    base: u64,
+    column: Column,
+    vals: List[i16],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+    mut compression: PageCompression,
+    mut page_buf: Bytes,
+    mut zstd_buf: Bytes,
+) -> Chunk {
+    let start = list.len(out)
+    let budget = PAGE_BYTES - 32
+    let rows = row_hi - row_lo
+    let has_valid = column.nullable && nulls > 0
+    let mut rem_vals = rows - nulls
+    let mut plain_size = 0u64
+    let data_at = base + start
+    let mut has_ex = false
+    let mut lo_i = 0i32
+    let mut hi_i = 0i32
+    let mut pos = row_lo
+    let empty_valid: Bytes = list.new()
+    let max_per_page = (
+        budget -
+            if column.nullable {
+                16
+            } else {
+                0
+            }
+    )
+        / 4
+    while pos < row_hi {
+        let rem_rows = row_hi - pos
+        let max_levels = if column.nullable {
+            4 + 10 + (rem_rows + 7) / 8
+        } else {
+            0
+        }
+        let (end, page_vals) = if max_levels + rem_vals * 4 <= budget {
+            (row_hi, rem_vals)
+        } else if !has_valid {
+            let rhi = order.min(row_hi, pos + max_per_page)
+            (rhi, rhi - pos)
+        } else {
+            let mut rhi = pos
+            let mut pv = 0u64
+            while rhi < row_hi {
+                let next_r = rhi + 1
+                let next_v = pv + int.widen(valid[rhi])
+                let est = 4 + 10 + (next_r - pos + 7) / 8 + next_v * 4
+                if est > budget && rhi > pos {
+                    break
+                }
+                rhi = next_r
+                pv = next_v
+            }
+            (rhi, pv)
+        }
+        let page_rows = end - pos
+        list.clear(mut page_buf)
+        if column.nullable {
+            if has_valid {
+                levels_u8(
+                    mut page_buf,
+                    valid,
+                    pos,
+                    page_rows,
+                    page_vals == page_rows,
+                    page_vals == 0,
+                )
+            } else {
+                levels_u8(mut page_buf, empty_valid, 0, page_rows, true, false)
+            }
+        }
+        list.reserve(mut page_buf, page_vals * 4)
+        if !has_valid {
+            for r in pos .. end {
+                let s32: i32 = int.widen(vals[r])
+                let w: u32 = int.truncate(s32)
+                list.put_word_le(mut page_buf, w)
+                if !has_ex {
+                    lo_i = s32
+                    hi_i = s32
+                    has_ex = true
+                } else {
+                    if s32 < lo_i {
+                        lo_i = s32
+                    }
+                    if s32 > hi_i {
+                        hi_i = s32
+                    }
+                }
+            }
+        } else {
+            for r in pos .. end {
+                if valid[r] == 1 {
+                    let s32: i32 = int.widen(vals[r])
+                    let w: u32 = int.truncate(s32)
+                    list.put_word_le(mut page_buf, w)
+                    if !has_ex {
+                        lo_i = s32
+                        hi_i = s32
+                        has_ex = true
+                    } else {
+                        if s32 < lo_i {
+                            lo_i = s32
+                        }
+                        if s32 > hi_i {
+                            hi_i = s32
+                        }
+                    }
+                }
+            }
+        }
+        plain_size += write_page_buf(
+            mut out,
+            page_buf,
+            page_rows,
+            false,
+            0,
+            mut compression,
+            mut zstd_buf,
+        )
+        pos = end
+        rem_vals -= page_vals
+    }
+    let (take min, take max) = if has_ex {
+        (Some(bound32(int.truncate(lo_i))), Some(bound32(int.truncate(hi_i))))
+    } else {
+        (None, None)
+    }
+    Chunk(
+        data_at,
+        dict_at: None,
+        values: rows,
+        plain_size,
+        stored_size: list.len(out) - start,
+        nulls,
+        nans: 0,
+        min: take min,
+        max: take max,
+    )
+}
+
+fn write_chunk_u16_plain_range(
+    mut out: Bytes,
+    base: u64,
+    column: Column,
+    vals: List[u16],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+    mut compression: PageCompression,
+    mut page_buf: Bytes,
+    mut zstd_buf: Bytes,
+) -> Chunk {
+    let start = list.len(out)
+    let budget = PAGE_BYTES - 32
+    let rows = row_hi - row_lo
+    let has_valid = column.nullable && nulls > 0
+    let mut rem_vals = rows - nulls
+    let mut plain_size = 0u64
+    let data_at = base + start
+    let mut has_ex = false
+    let mut lo_u = 0u32
+    let mut hi_u = 0u32
+    let mut pos = row_lo
+    let empty_valid: Bytes = list.new()
+    let max_per_page = (
+        budget -
+            if column.nullable {
+                16
+            } else {
+                0
+            }
+    )
+        / 4
+    while pos < row_hi {
+        let rem_rows = row_hi - pos
+        let max_levels = if column.nullable {
+            4 + 10 + (rem_rows + 7) / 8
+        } else {
+            0
+        }
+        let (end, page_vals) = if max_levels + rem_vals * 4 <= budget {
+            (row_hi, rem_vals)
+        } else if !has_valid {
+            let rhi = order.min(row_hi, pos + max_per_page)
+            (rhi, rhi - pos)
+        } else {
+            let mut rhi = pos
+            let mut pv = 0u64
+            while rhi < row_hi {
+                let next_r = rhi + 1
+                let next_v = pv + int.widen(valid[rhi])
+                let est = 4 + 10 + (next_r - pos + 7) / 8 + next_v * 4
+                if est > budget && rhi > pos {
+                    break
+                }
+                rhi = next_r
+                pv = next_v
+            }
+            (rhi, pv)
+        }
+        let page_rows = end - pos
+        list.clear(mut page_buf)
+        if column.nullable {
+            if has_valid {
+                levels_u8(
+                    mut page_buf,
+                    valid,
+                    pos,
+                    page_rows,
+                    page_vals == page_rows,
+                    page_vals == 0,
+                )
+            } else {
+                levels_u8(mut page_buf, empty_valid, 0, page_rows, true, false)
+            }
+        }
+        list.reserve(mut page_buf, page_vals * 4)
+        if !has_valid {
+            for r in pos .. end {
+                let w: u32 = int.widen(vals[r])
+                list.put_word_le(mut page_buf, w)
+                if !has_ex {
+                    lo_u = w
+                    hi_u = w
+                    has_ex = true
+                } else {
+                    if w < lo_u {
+                        lo_u = w
+                    }
+                    if w > hi_u {
+                        hi_u = w
+                    }
+                }
+            }
+        } else {
+            for r in pos .. end {
+                if valid[r] == 1 {
+                    let w: u32 = int.widen(vals[r])
+                    list.put_word_le(mut page_buf, w)
+                    if !has_ex {
+                        lo_u = w
+                        hi_u = w
+                        has_ex = true
+                    } else {
+                        if w < lo_u {
+                            lo_u = w
+                        }
+                        if w > hi_u {
+                            hi_u = w
+                        }
+                    }
+                }
+            }
+        }
+        plain_size += write_page_buf(
+            mut out,
+            page_buf,
+            page_rows,
+            false,
+            0,
+            mut compression,
+            mut zstd_buf,
+        )
+        pos = end
+        rem_vals -= page_vals
+    }
+    let (take min, take max) = if has_ex {
+        (Some(bound32(lo_u)), Some(bound32(hi_u)))
+    } else {
+        (None, None)
+    }
+    Chunk(
+        data_at,
+        dict_at: None,
+        values: rows,
+        plain_size,
+        stored_size: list.len(out) - start,
+        nulls,
+        nans: 0,
+        min: take min,
+        max: take max,
+    )
+}
+
+fn dict_i32_range(
+    vals: List[i32],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+) -> Option[ColDict32] {
+    let rows = row_hi - row_lo
+    let non_nulls = rows - nulls
+    if non_nulls == 0 {
+        return None
+    }
+    let plain = non_nulls * 4
+    let mut cap = 64u64
+    let mut mask = cap - 1
     let mut slots: List[u32] = list.with_capacity(cap)
     list.fill(mut slots, cap, EMPTY_SLOT)
-    let mut keys: List[u32] = list.with_capacity(512)
-    for i in 0u64 .. 512 {
-        let v: u32 = int.truncate(vals[row_lo + i])
+    let mut keys: List[u32] = list.with_capacity(64)
+    let mut ids: List[u32] = list.with_capacity(order.min(non_nulls, 512u64))
+    let mut limit = (cap * 6) / 10
+    let mut seen = 0u64
+    for r in row_lo .. row_hi {
+        if nulls != 0 && valid[r] == 0 {
+            continue
+        }
+        if seen == 512 {
+            if non_nulls > 2048 && list.len(keys) > 480 {
+                let step = (non_nulls - 512) / 64
+                let mut hits = 0u64
+                if nulls == 0 {
+                    for s in 0u64 .. 64 {
+                        let pv: u32 = int.truncate(vals[row_lo + 512 + s * step])
+                        if probe_slot32(slots, keys, mask, pv) {
+                            hits += 1
+                        }
+                    }
+                } else {
+                    let mut pr = r
+                    let mut nv = 512u64
+                    let mut target = 512u64
+                    let mut probes = 0u64
+                    while pr < row_hi && probes < 64 {
+                        if valid[pr] == 1 {
+                            if nv == target {
+                                let pv: u32 = int.truncate(vals[pr])
+                                if probe_slot32(slots, keys, mask, pv) {
+                                    hits += 1
+                                }
+                                probes += 1
+                                target += step
+                            }
+                            nv += 1
+                        }
+                        pr += 1
+                    }
+                }
+                if hits < 4 {
+                    return None
+                }
+            }
+            list.reserve(mut ids, non_nulls - 512)
+        } else if seen == 4096 && non_nulls > 8192 && list.len(keys) > 3840 {
+            let step = (non_nulls - 4096) / 64
+            let mut hits = 0u64
+            if nulls == 0 {
+                for s in 0u64 .. 64 {
+                    let pv: u32 = int.truncate(vals[row_lo + 4096 + s * step])
+                    if probe_slot32(slots, keys, mask, pv) {
+                        hits += 1
+                    }
+                }
+            } else {
+                let mut pr = r
+                let mut nv = 4096u64
+                let mut target = 4096u64
+                let mut probes = 0u64
+                while pr < row_hi && probes < 64 {
+                    if valid[pr] == 1 {
+                        if nv == target {
+                            let pv: u32 = int.truncate(vals[pr])
+                            if probe_slot32(slots, keys, mask, pv) {
+                                hits += 1
+                            }
+                            probes += 1
+                            target += step
+                        }
+                        nv += 1
+                    }
+                    pr += 1
+                }
+            }
+            if hits < 4 {
+                return None
+            }
+        }
+        seen += 1
+        let v: u32 = int.truncate(vals[r])
         let mut pos = hash_u64(int.widen(v)) & mask
         loop {
             let cur = slots[pos]
             if cur == EMPTY_SLOT {
-                slots[pos] = int.narrow(list.len(keys))
+                let count = list.len(keys)
+                if count == DICT_ENTRIES || (count + 1) * 4 > PAGE_BYTES {
+                    return None
+                }
+                let id: u32 = int.narrow(count)
+                slots[pos] = id
                 list.push(mut keys, v)
+                list.push(mut ids, id)
+                if count + 1 >= limit {
+                    cap *= 2
+                    mask = cap - 1
+                    limit = (cap * 6) / 10
+                    list.clear(mut slots)
+                    list.fill(mut slots, cap, EMPTY_SLOT)
+                    for k in 0u64 .. list.len(keys) {
+                        let mut p = hash_u64(int.widen(keys[k])) & mask
+                        while slots[p] != EMPTY_SLOT {
+                            p = (p + 1) & mask
+                        }
+                        slots[p] = int.narrow(k)
+                    }
+                }
                 break
             }
             if keys[int.widen(cur)] == v {
+                list.push(mut ids, cur)
                 break
             }
             pos = (pos + 1) & mask
         }
     }
-    if list.len(keys) <= 480 {
-        return true
+    let count = list.len(keys)
+    let width = dict_width(count)
+    let packed = ((rows + 7) / 8) * int.widen(width)
+    if count * 4 + packed + 32 >= plain {
+        return None
     }
-    let step = (n - 512) / 64
-    let mut hits = 0u64
-    for s in 0u64 .. 64 {
-        let probe_v: u32 = int.truncate(vals[row_lo + 512 + s * step])
-        let mut pos = hash_u64(int.widen(probe_v)) & mask
+    Some(ColDict32(keys: take keys, ids: take ids, width))
+}
+
+fn dict_u32_masked(
+    vals: List[u32],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+) -> Option[ColDict32] {
+    let rows = row_hi - row_lo
+    let non_nulls = rows - nulls
+    if non_nulls == 0 {
+        return None
+    }
+    let plain = non_nulls * 4
+    let mut cap = 64u64
+    let mut mask = cap - 1
+    let mut slots: List[u32] = list.with_capacity(cap)
+    list.fill(mut slots, cap, EMPTY_SLOT)
+    let mut keys: List[u32] = list.with_capacity(64)
+    let mut ids: List[u32] = list.with_capacity(order.min(non_nulls, 512u64))
+    let mut limit = (cap * 6) / 10
+    let mut seen = 0u64
+    for r in row_lo .. row_hi {
+        if valid[r] == 0 {
+            continue
+        }
+        if seen == 512 {
+            if non_nulls > 2048 && list.len(keys) > 480 {
+                let step = (non_nulls - 512) / 64
+                let mut hits = 0u64
+                let mut pr = r
+                let mut nv = 512u64
+                let mut target = 512u64
+                let mut probes = 0u64
+                while pr < row_hi && probes < 64 {
+                    if valid[pr] == 1 {
+                        if nv == target {
+                            if probe_slot32(slots, keys, mask, vals[pr]) {
+                                hits += 1
+                            }
+                            probes += 1
+                            target += step
+                        }
+                        nv += 1
+                    }
+                    pr += 1
+                }
+                if hits < 4 {
+                    return None
+                }
+            }
+            list.reserve(mut ids, non_nulls - 512)
+        } else if seen == 4096 && non_nulls > 8192 && list.len(keys) > 3840 {
+            let step = (non_nulls - 4096) / 64
+            let mut hits = 0u64
+            let mut pr = r
+            let mut nv = 4096u64
+            let mut target = 4096u64
+            let mut probes = 0u64
+            while pr < row_hi && probes < 64 {
+                if valid[pr] == 1 {
+                    if nv == target {
+                        if probe_slot32(slots, keys, mask, vals[pr]) {
+                            hits += 1
+                        }
+                        probes += 1
+                        target += step
+                    }
+                    nv += 1
+                }
+                pr += 1
+            }
+            if hits < 4 {
+                return None
+            }
+        }
+        seen += 1
+        let v = vals[r]
+        let mut pos = hash_u64(int.widen(v)) & mask
         loop {
             let cur = slots[pos]
             if cur == EMPTY_SLOT {
+                let count = list.len(keys)
+                if count == DICT_ENTRIES || (count + 1) * 4 > PAGE_BYTES {
+                    return None
+                }
+                let id: u32 = int.narrow(count)
+                slots[pos] = id
+                list.push(mut keys, v)
+                list.push(mut ids, id)
+                if count + 1 >= limit {
+                    cap *= 2
+                    mask = cap - 1
+                    limit = (cap * 6) / 10
+                    list.clear(mut slots)
+                    list.fill(mut slots, cap, EMPTY_SLOT)
+                    for k in 0u64 .. list.len(keys) {
+                        let mut p = hash_u64(int.widen(keys[k])) & mask
+                        while slots[p] != EMPTY_SLOT {
+                            p = (p + 1) & mask
+                        }
+                        slots[p] = int.narrow(k)
+                    }
+                }
                 break
             }
-            if keys[int.widen(cur)] == probe_v {
-                hits += 1
+            if keys[int.widen(cur)] == v {
+                list.push(mut ids, cur)
                 break
             }
             pos = (pos + 1) & mask
         }
     }
-    hits >= 4
+    let count = list.len(keys)
+    let width = dict_width(count)
+    let packed = ((rows + 7) / 8) * int.widen(width)
+    if count * 4 + packed + 32 >= plain {
+        return None
+    }
+    Some(ColDict32(keys: take keys, ids: take ids, width))
+}
+
+fn dict_i64_range(
+    vals: List[i64],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+) -> Option[ColDict64] {
+    let rows = row_hi - row_lo
+    let non_nulls = rows - nulls
+    if non_nulls == 0 {
+        return None
+    }
+    let plain = non_nulls * 8
+    let mut cap = 64u64
+    let mut mask = cap - 1
+    let mut slots: List[u32] = list.with_capacity(cap)
+    list.fill(mut slots, cap, EMPTY_SLOT)
+    let mut keys: List[u64] = list.with_capacity(64)
+    let mut ids: List[u32] = list.with_capacity(order.min(non_nulls, 512u64))
+    let mut limit = (cap * 6) / 10
+    let mut seen = 0u64
+    for r in row_lo .. row_hi {
+        if nulls != 0 && valid[r] == 0 {
+            continue
+        }
+        if seen == 512 {
+            if non_nulls > 2048 && list.len(keys) > 480 {
+                let step = (non_nulls - 512) / 64
+                let mut hits = 0u64
+                if nulls == 0 {
+                    for s in 0u64 .. 64 {
+                        let pv: u64 = int.truncate(vals[row_lo + 512 + s * step])
+                        if probe_slot64(slots, keys, mask, pv) {
+                            hits += 1
+                        }
+                    }
+                } else {
+                    let mut pr = r
+                    let mut nv = 512u64
+                    let mut target = 512u64
+                    let mut probes = 0u64
+                    while pr < row_hi && probes < 64 {
+                        if valid[pr] == 1 {
+                            if nv == target {
+                                let pv: u64 = int.truncate(vals[pr])
+                                if probe_slot64(slots, keys, mask, pv) {
+                                    hits += 1
+                                }
+                                probes += 1
+                                target += step
+                            }
+                            nv += 1
+                        }
+                        pr += 1
+                    }
+                }
+                if hits < 4 {
+                    return None
+                }
+            }
+            list.reserve(mut ids, non_nulls - 512)
+        } else if seen == 4096 && non_nulls > 8192 && list.len(keys) > 3840 {
+            let step = (non_nulls - 4096) / 64
+            let mut hits = 0u64
+            if nulls == 0 {
+                for s in 0u64 .. 64 {
+                    let pv: u64 = int.truncate(vals[row_lo + 4096 + s * step])
+                    if probe_slot64(slots, keys, mask, pv) {
+                        hits += 1
+                    }
+                }
+            } else {
+                let mut pr = r
+                let mut nv = 4096u64
+                let mut target = 4096u64
+                let mut probes = 0u64
+                while pr < row_hi && probes < 64 {
+                    if valid[pr] == 1 {
+                        if nv == target {
+                            let pv: u64 = int.truncate(vals[pr])
+                            if probe_slot64(slots, keys, mask, pv) {
+                                hits += 1
+                            }
+                            probes += 1
+                            target += step
+                        }
+                        nv += 1
+                    }
+                    pr += 1
+                }
+            }
+            if hits < 4 {
+                return None
+            }
+        }
+        seen += 1
+        let v: u64 = int.truncate(vals[r])
+        let mut pos = hash_u64(v) & mask
+        loop {
+            let cur = slots[pos]
+            if cur == EMPTY_SLOT {
+                let count = list.len(keys)
+                if count == DICT_ENTRIES || (count + 1) * 8 > PAGE_BYTES {
+                    return None
+                }
+                let id: u32 = int.narrow(count)
+                slots[pos] = id
+                list.push(mut keys, v)
+                list.push(mut ids, id)
+                if count + 1 >= limit {
+                    cap *= 2
+                    mask = cap - 1
+                    limit = (cap * 6) / 10
+                    list.clear(mut slots)
+                    list.fill(mut slots, cap, EMPTY_SLOT)
+                    for k in 0u64 .. list.len(keys) {
+                        let mut p = hash_u64(keys[k]) & mask
+                        while slots[p] != EMPTY_SLOT {
+                            p = (p + 1) & mask
+                        }
+                        slots[p] = int.narrow(k)
+                    }
+                }
+                break
+            }
+            if keys[int.widen(cur)] == v {
+                list.push(mut ids, cur)
+                break
+            }
+            pos = (pos + 1) & mask
+        }
+    }
+    let count = list.len(keys)
+    let width = dict_width(count)
+    let packed = ((rows + 7) / 8) * int.widen(width)
+    if count * 8 + packed + 32 >= plain {
+        return None
+    }
+    Some(ColDict64(keys: take keys, ids: take ids, width))
+}
+
+fn dict_u64_masked(
+    vals: List[u64],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+) -> Option[ColDict64] {
+    let rows = row_hi - row_lo
+    let non_nulls = rows - nulls
+    if non_nulls == 0 {
+        return None
+    }
+    let plain = non_nulls * 8
+    let mut cap = 64u64
+    let mut mask = cap - 1
+    let mut slots: List[u32] = list.with_capacity(cap)
+    list.fill(mut slots, cap, EMPTY_SLOT)
+    let mut keys: List[u64] = list.with_capacity(64)
+    let mut ids: List[u32] = list.with_capacity(order.min(non_nulls, 512u64))
+    let mut limit = (cap * 6) / 10
+    let mut seen = 0u64
+    for r in row_lo .. row_hi {
+        if valid[r] == 0 {
+            continue
+        }
+        if seen == 512 {
+            if non_nulls > 2048 && list.len(keys) > 480 {
+                let step = (non_nulls - 512) / 64
+                let mut hits = 0u64
+                let mut pr = r
+                let mut nv = 512u64
+                let mut target = 512u64
+                let mut probes = 0u64
+                while pr < row_hi && probes < 64 {
+                    if valid[pr] == 1 {
+                        if nv == target {
+                            if probe_slot64(slots, keys, mask, vals[pr]) {
+                                hits += 1
+                            }
+                            probes += 1
+                            target += step
+                        }
+                        nv += 1
+                    }
+                    pr += 1
+                }
+                if hits < 4 {
+                    return None
+                }
+            }
+            list.reserve(mut ids, non_nulls - 512)
+        } else if seen == 4096 && non_nulls > 8192 && list.len(keys) > 3840 {
+            let step = (non_nulls - 4096) / 64
+            let mut hits = 0u64
+            let mut pr = r
+            let mut nv = 4096u64
+            let mut target = 4096u64
+            let mut probes = 0u64
+            while pr < row_hi && probes < 64 {
+                if valid[pr] == 1 {
+                    if nv == target {
+                        if probe_slot64(slots, keys, mask, vals[pr]) {
+                            hits += 1
+                        }
+                        probes += 1
+                        target += step
+                    }
+                    nv += 1
+                }
+                pr += 1
+            }
+            if hits < 4 {
+                return None
+            }
+        }
+        seen += 1
+        let v = vals[r]
+        let mut pos = hash_u64(v) & mask
+        loop {
+            let cur = slots[pos]
+            if cur == EMPTY_SLOT {
+                let count = list.len(keys)
+                if count == DICT_ENTRIES || (count + 1) * 8 > PAGE_BYTES {
+                    return None
+                }
+                let id: u32 = int.narrow(count)
+                slots[pos] = id
+                list.push(mut keys, v)
+                list.push(mut ids, id)
+                if count + 1 >= limit {
+                    cap *= 2
+                    mask = cap - 1
+                    limit = (cap * 6) / 10
+                    list.clear(mut slots)
+                    list.fill(mut slots, cap, EMPTY_SLOT)
+                    for k in 0u64 .. list.len(keys) {
+                        let mut p = hash_u64(keys[k]) & mask
+                        while slots[p] != EMPTY_SLOT {
+                            p = (p + 1) & mask
+                        }
+                        slots[p] = int.narrow(k)
+                    }
+                }
+                break
+            }
+            if keys[int.widen(cur)] == v {
+                list.push(mut ids, cur)
+                break
+            }
+            pos = (pos + 1) & mask
+        }
+    }
+    let count = list.len(keys)
+    let width = dict_width(count)
+    let packed = ((rows + 7) / 8) * int.widen(width)
+    if count * 8 + packed + 32 >= plain {
+        return None
+    }
+    Some(ColDict64(keys: take keys, ids: take ids, width))
+}
+
+fn dict_f64_range(
+    vals: List[f64],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+) -> Option[ColDict64] {
+    let rows = row_hi - row_lo
+    let non_nulls = rows - nulls
+    if non_nulls == 0 {
+        return None
+    }
+    let plain = non_nulls * 8
+    let mut cap = 64u64
+    let mut mask = cap - 1
+    let mut slots: List[u32] = list.with_capacity(cap)
+    list.fill(mut slots, cap, EMPTY_SLOT)
+    let mut keys: List[u64] = list.with_capacity(64)
+    let mut ids: List[u32] = list.with_capacity(order.min(non_nulls, 512u64))
+    let mut limit = (cap * 6) / 10
+    let mut seen = 0u64
+    for r in row_lo .. row_hi {
+        if nulls != 0 && valid[r] == 0 {
+            continue
+        }
+        if seen == 512 {
+            if non_nulls > 2048 && list.len(keys) > 480 {
+                let step = (non_nulls - 512) / 64
+                let mut hits = 0u64
+                if nulls == 0 {
+                    for s in 0u64 .. 64 {
+                        let pv = float.to_bits64(vals[row_lo + 512 + s * step])
+                        if probe_slot64(slots, keys, mask, pv) {
+                            hits += 1
+                        }
+                    }
+                } else {
+                    let mut pr = r
+                    let mut nv = 512u64
+                    let mut target = 512u64
+                    let mut probes = 0u64
+                    while pr < row_hi && probes < 64 {
+                        if valid[pr] == 1 {
+                            if nv == target {
+                                let pv = float.to_bits64(vals[pr])
+                                if probe_slot64(slots, keys, mask, pv) {
+                                    hits += 1
+                                }
+                                probes += 1
+                                target += step
+                            }
+                            nv += 1
+                        }
+                        pr += 1
+                    }
+                }
+                if hits < 4 {
+                    return None
+                }
+            }
+            list.reserve(mut ids, non_nulls - 512)
+        } else if seen == 4096 && non_nulls > 8192 && list.len(keys) > 3840 {
+            let step = (non_nulls - 4096) / 64
+            let mut hits = 0u64
+            if nulls == 0 {
+                for s in 0u64 .. 64 {
+                    let pv = float.to_bits64(vals[row_lo + 4096 + s * step])
+                    if probe_slot64(slots, keys, mask, pv) {
+                        hits += 1
+                    }
+                }
+            } else {
+                let mut pr = r
+                let mut nv = 4096u64
+                let mut target = 4096u64
+                let mut probes = 0u64
+                while pr < row_hi && probes < 64 {
+                    if valid[pr] == 1 {
+                        if nv == target {
+                            let pv = float.to_bits64(vals[pr])
+                            if probe_slot64(slots, keys, mask, pv) {
+                                hits += 1
+                            }
+                            probes += 1
+                            target += step
+                        }
+                        nv += 1
+                    }
+                    pr += 1
+                }
+            }
+            if hits < 4 {
+                return None
+            }
+        }
+        seen += 1
+        let v = float.to_bits64(vals[r])
+        let mut pos = hash_u64(v) & mask
+        loop {
+            let cur = slots[pos]
+            if cur == EMPTY_SLOT {
+                let count = list.len(keys)
+                if count == DICT_ENTRIES || (count + 1) * 8 > PAGE_BYTES {
+                    return None
+                }
+                let id: u32 = int.narrow(count)
+                slots[pos] = id
+                list.push(mut keys, v)
+                list.push(mut ids, id)
+                if count + 1 >= limit {
+                    cap *= 2
+                    mask = cap - 1
+                    limit = (cap * 6) / 10
+                    list.clear(mut slots)
+                    list.fill(mut slots, cap, EMPTY_SLOT)
+                    for k in 0u64 .. list.len(keys) {
+                        let mut p = hash_u64(keys[k]) & mask
+                        while slots[p] != EMPTY_SLOT {
+                            p = (p + 1) & mask
+                        }
+                        slots[p] = int.narrow(k)
+                    }
+                }
+                break
+            }
+            if keys[int.widen(cur)] == v {
+                list.push(mut ids, cur)
+                break
+            }
+            pos = (pos + 1) & mask
+        }
+    }
+    let count = list.len(keys)
+    let width = dict_width(count)
+    let packed = ((rows + 7) / 8) * int.widen(width)
+    if count * 8 + packed + 32 >= plain {
+        return None
+    }
+    Some(ColDict64(keys: take keys, ids: take ids, width))
+}
+
+fn write_chunk_i32_plain_masked(
+    mut out: Bytes,
+    base: u64,
+    column: Column,
+    vals: List[i32],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+    mut compression: PageCompression,
+    mut page_buf: Bytes,
+    mut zstd_buf: Bytes,
+) -> Chunk {
+    let start = list.len(out)
+    let budget = PAGE_BYTES - 32
+    let rows = row_hi - row_lo
+    let mut rem_vals = rows - nulls
+    let mut plain_size = 0u64
+    let data_at = base + start
+    let mut has_ex = false
+    let mut lo_i = 0i32
+    let mut hi_i = 0i32
+    let mut pos = row_lo
+    while pos < row_hi {
+        let rem_rows = row_hi - pos
+        let max_levels = 4 + 10 + (rem_rows + 7) / 8
+        let (end, page_vals) = if max_levels + rem_vals * 4 <= budget {
+            (row_hi, rem_vals)
+        } else {
+            let mut rhi = pos
+            let mut pv = 0u64
+            while rhi < row_hi {
+                let next_r = rhi + 1
+                let next_v = pv + int.widen(valid[rhi])
+                let est = 4 + 10 + (next_r - pos + 7) / 8 + next_v * 4
+                if est > budget && rhi > pos {
+                    break
+                }
+                rhi = next_r
+                pv = next_v
+            }
+            (rhi, pv)
+        }
+        let page_rows = end - pos
+        list.clear(mut page_buf)
+        levels_u8(mut page_buf, valid, pos, page_rows, page_vals == page_rows, page_vals == 0)
+        list.reserve(mut page_buf, page_vals * 4)
+        for r in pos .. end {
+            if valid[r] == 1 {
+                let v = vals[r]
+                let w: u32 = int.truncate(v)
+                list.put_word_le(mut page_buf, w)
+                if !has_ex {
+                    lo_i = v
+                    hi_i = v
+                    has_ex = true
+                } else {
+                    if v < lo_i {
+                        lo_i = v
+                    }
+                    if v > hi_i {
+                        hi_i = v
+                    }
+                }
+            }
+        }
+        plain_size += write_page_buf(
+            mut out,
+            page_buf,
+            page_rows,
+            false,
+            0,
+            mut compression,
+            mut zstd_buf,
+        )
+        pos = end
+        rem_vals -= page_vals
+    }
+    let (take min, take max) = if has_ex {
+        (Some(bound32(int.truncate(lo_i))), Some(bound32(int.truncate(hi_i))))
+    } else {
+        (None, None)
+    }
+    Chunk(
+        data_at,
+        dict_at: None,
+        values: rows,
+        plain_size,
+        stored_size: list.len(out) - start,
+        nulls,
+        nans: 0,
+        min: take min,
+        max: take max,
+    )
+}
+
+fn write_chunk_u32_plain_masked(
+    mut out: Bytes,
+    base: u64,
+    column: Column,
+    vals: List[u32],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+    mut compression: PageCompression,
+    mut page_buf: Bytes,
+    mut zstd_buf: Bytes,
+) -> Chunk {
+    let start = list.len(out)
+    let budget = PAGE_BYTES - 32
+    let rows = row_hi - row_lo
+    let mut rem_vals = rows - nulls
+    let mut plain_size = 0u64
+    let data_at = base + start
+    let mut has_ex = false
+    let mut lo_u = 0u32
+    let mut hi_u = 0u32
+    let mut pos = row_lo
+    while pos < row_hi {
+        let rem_rows = row_hi - pos
+        let max_levels = 4 + 10 + (rem_rows + 7) / 8
+        let (end, page_vals) = if max_levels + rem_vals * 4 <= budget {
+            (row_hi, rem_vals)
+        } else {
+            let mut rhi = pos
+            let mut pv = 0u64
+            while rhi < row_hi {
+                let next_r = rhi + 1
+                let next_v = pv + int.widen(valid[rhi])
+                let est = 4 + 10 + (next_r - pos + 7) / 8 + next_v * 4
+                if est > budget && rhi > pos {
+                    break
+                }
+                rhi = next_r
+                pv = next_v
+            }
+            (rhi, pv)
+        }
+        let page_rows = end - pos
+        list.clear(mut page_buf)
+        levels_u8(mut page_buf, valid, pos, page_rows, page_vals == page_rows, page_vals == 0)
+        list.reserve(mut page_buf, page_vals * 4)
+        for r in pos .. end {
+            if valid[r] == 1 {
+                let w = vals[r]
+                list.put_word_le(mut page_buf, w)
+                if !has_ex {
+                    lo_u = w
+                    hi_u = w
+                    has_ex = true
+                } else {
+                    if w < lo_u {
+                        lo_u = w
+                    }
+                    if w > hi_u {
+                        hi_u = w
+                    }
+                }
+            }
+        }
+        plain_size += write_page_buf(
+            mut out,
+            page_buf,
+            page_rows,
+            false,
+            0,
+            mut compression,
+            mut zstd_buf,
+        )
+        pos = end
+        rem_vals -= page_vals
+    }
+    let (take min, take max) = if has_ex {
+        (Some(bound32(lo_u)), Some(bound32(hi_u)))
+    } else {
+        (None, None)
+    }
+    Chunk(
+        data_at,
+        dict_at: None,
+        values: rows,
+        plain_size,
+        stored_size: list.len(out) - start,
+        nulls,
+        nans: 0,
+        min: take min,
+        max: take max,
+    )
+}
+
+fn write_chunk_i64_plain_masked(
+    mut out: Bytes,
+    base: u64,
+    column: Column,
+    vals: List[i64],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+    mut compression: PageCompression,
+    mut page_buf: Bytes,
+    mut zstd_buf: Bytes,
+) -> Chunk {
+    let start = list.len(out)
+    let budget = PAGE_BYTES - 32
+    let rows = row_hi - row_lo
+    let mut rem_vals = rows - nulls
+    let mut plain_size = 0u64
+    let data_at = base + start
+    let mut has_ex = false
+    let mut lo_i = 0i64
+    let mut hi_i = 0i64
+    let mut pos = row_lo
+    while pos < row_hi {
+        let rem_rows = row_hi - pos
+        let max_levels = 4 + 10 + (rem_rows + 7) / 8
+        let (end, page_vals) = if max_levels + rem_vals * 8 <= budget {
+            (row_hi, rem_vals)
+        } else {
+            let mut rhi = pos
+            let mut pv = 0u64
+            while rhi < row_hi {
+                let next_r = rhi + 1
+                let next_v = pv + int.widen(valid[rhi])
+                let est = 4 + 10 + (next_r - pos + 7) / 8 + next_v * 8
+                if est > budget && rhi > pos {
+                    break
+                }
+                rhi = next_r
+                pv = next_v
+            }
+            (rhi, pv)
+        }
+        let page_rows = end - pos
+        list.clear(mut page_buf)
+        levels_u8(mut page_buf, valid, pos, page_rows, page_vals == page_rows, page_vals == 0)
+        list.reserve(mut page_buf, page_vals * 8)
+        for r in pos .. end {
+            if valid[r] == 1 {
+                let v = vals[r]
+                let w: u64 = int.truncate(v)
+                list.put_word_le(mut page_buf, w)
+                if !has_ex {
+                    lo_i = v
+                    hi_i = v
+                    has_ex = true
+                } else {
+                    if v < lo_i {
+                        lo_i = v
+                    }
+                    if v > hi_i {
+                        hi_i = v
+                    }
+                }
+            }
+        }
+        plain_size += write_page_buf(
+            mut out,
+            page_buf,
+            page_rows,
+            false,
+            0,
+            mut compression,
+            mut zstd_buf,
+        )
+        pos = end
+        rem_vals -= page_vals
+    }
+    let (take min, take max) = if has_ex {
+        (Some(bound64(int.truncate(lo_i))), Some(bound64(int.truncate(hi_i))))
+    } else {
+        (None, None)
+    }
+    Chunk(
+        data_at,
+        dict_at: None,
+        values: rows,
+        plain_size,
+        stored_size: list.len(out) - start,
+        nulls,
+        nans: 0,
+        min: take min,
+        max: take max,
+    )
+}
+
+fn write_chunk_u64_plain_masked(
+    mut out: Bytes,
+    base: u64,
+    column: Column,
+    vals: List[u64],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+    mut compression: PageCompression,
+    mut page_buf: Bytes,
+    mut zstd_buf: Bytes,
+) -> Chunk {
+    let start = list.len(out)
+    let budget = PAGE_BYTES - 32
+    let rows = row_hi - row_lo
+    let mut rem_vals = rows - nulls
+    let mut plain_size = 0u64
+    let data_at = base + start
+    let mut has_ex = false
+    let mut lo_u = 0u64
+    let mut hi_u = 0u64
+    let mut pos = row_lo
+    while pos < row_hi {
+        let rem_rows = row_hi - pos
+        let max_levels = 4 + 10 + (rem_rows + 7) / 8
+        let (end, page_vals) = if max_levels + rem_vals * 8 <= budget {
+            (row_hi, rem_vals)
+        } else {
+            let mut rhi = pos
+            let mut pv = 0u64
+            while rhi < row_hi {
+                let next_r = rhi + 1
+                let next_v = pv + int.widen(valid[rhi])
+                let est = 4 + 10 + (next_r - pos + 7) / 8 + next_v * 8
+                if est > budget && rhi > pos {
+                    break
+                }
+                rhi = next_r
+                pv = next_v
+            }
+            (rhi, pv)
+        }
+        let page_rows = end - pos
+        list.clear(mut page_buf)
+        levels_u8(mut page_buf, valid, pos, page_rows, page_vals == page_rows, page_vals == 0)
+        list.reserve(mut page_buf, page_vals * 8)
+        for r in pos .. end {
+            if valid[r] == 1 {
+                let w = vals[r]
+                list.put_word_le(mut page_buf, w)
+                if !has_ex {
+                    lo_u = w
+                    hi_u = w
+                    has_ex = true
+                } else {
+                    if w < lo_u {
+                        lo_u = w
+                    }
+                    if w > hi_u {
+                        hi_u = w
+                    }
+                }
+            }
+        }
+        plain_size += write_page_buf(
+            mut out,
+            page_buf,
+            page_rows,
+            false,
+            0,
+            mut compression,
+            mut zstd_buf,
+        )
+        pos = end
+        rem_vals -= page_vals
+    }
+    let (take min, take max) = if has_ex {
+        (Some(bound64(lo_u)), Some(bound64(hi_u)))
+    } else {
+        (None, None)
+    }
+    Chunk(
+        data_at,
+        dict_at: None,
+        values: rows,
+        plain_size,
+        stored_size: list.len(out) - start,
+        nulls,
+        nans: 0,
+        min: take min,
+        max: take max,
+    )
+}
+
+fn write_chunk_f32_plain_masked(
+    mut out: Bytes,
+    base: u64,
+    column: Column,
+    vals: List[f32],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+    mut compression: PageCompression,
+    mut page_buf: Bytes,
+    mut zstd_buf: Bytes,
+) -> Chunk {
+    let mut nans = 0u64
+    let start = list.len(out)
+    let budget = PAGE_BYTES - 32
+    let rows = row_hi - row_lo
+    let mut rem_vals = rows - nulls
+    let mut plain_size = 0u64
+    let data_at = base + start
+    let mut has_ex = false
+    let mut lo_w = 0u32
+    let mut hi_w = 0u32
+    let mut lo_o = 0u64
+    let mut hi_o = 0u64
+    let mut pos = row_lo
+    while pos < row_hi {
+        let rem_rows = row_hi - pos
+        let max_levels = 4 + 10 + (rem_rows + 7) / 8
+        let (end, page_vals) = if max_levels + rem_vals * 4 <= budget {
+            (row_hi, rem_vals)
+        } else {
+            let mut rhi = pos
+            let mut pv = 0u64
+            while rhi < row_hi {
+                let next_r = rhi + 1
+                let next_v = pv + int.widen(valid[rhi])
+                let est = 4 + 10 + (next_r - pos + 7) / 8 + next_v * 4
+                if est > budget && rhi > pos {
+                    break
+                }
+                rhi = next_r
+                pv = next_v
+            }
+            (rhi, pv)
+        }
+        let page_rows = end - pos
+        list.clear(mut page_buf)
+        levels_u8(mut page_buf, valid, pos, page_rows, page_vals == page_rows, page_vals == 0)
+        list.reserve(mut page_buf, page_vals * 4)
+        for r in pos .. end {
+            if valid[r] == 1 {
+                let w = float.to_bits32(vals[r])
+                list.put_word_le(mut page_buf, w)
+                if w & 0x7fffffffu32 > 0x7f800000u32 {
+                    nans += 1
+                } else {
+                    let o = ordered_bits(Float, int.widen(w))
+                    if !has_ex {
+                        lo_w = w
+                        hi_w = w
+                        lo_o = o
+                        hi_o = o
+                        has_ex = true
+                    } else {
+                        if o < lo_o {
+                            lo_o = o
+                            lo_w = w
+                        }
+                        if o > hi_o {
+                            hi_o = o
+                            hi_w = w
+                        }
+                    }
+                }
+            }
+        }
+        plain_size += write_page_buf(
+            mut out,
+            page_buf,
+            page_rows,
+            false,
+            0,
+            mut compression,
+            mut zstd_buf,
+        )
+        pos = end
+        rem_vals -= page_vals
+    }
+    let (take min, take max) = if has_ex {
+        let min_w = if lo_w & 0x7fffffffu32 == 0 {
+            0x80000000u32
+        } else {
+            lo_w
+        }
+        let max_w = if hi_w & 0x7fffffffu32 == 0 {
+            0u32
+        } else {
+            hi_w
+        }
+        (Some(bound32(min_w)), Some(bound32(max_w)))
+    } else {
+        (None, None)
+    }
+    Chunk(
+        data_at,
+        dict_at: None,
+        values: rows,
+        plain_size,
+        stored_size: list.len(out) - start,
+        nulls,
+        nans,
+        min: take min,
+        max: take max,
+    )
+}
+
+fn write_chunk_f64_plain_masked(
+    mut out: Bytes,
+    base: u64,
+    column: Column,
+    vals: List[f64],
+    valid: Bytes,
+    row_lo: u64,
+    row_hi: u64,
+    nulls: u64,
+    mut compression: PageCompression,
+    mut page_buf: Bytes,
+    mut zstd_buf: Bytes,
+) -> Chunk {
+    let mut nans = 0u64
+    let start = list.len(out)
+    let budget = PAGE_BYTES - 32
+    let rows = row_hi - row_lo
+    let mut rem_vals = rows - nulls
+    let mut plain_size = 0u64
+    let data_at = base + start
+    let mut has_ex = false
+    let mut lo_w = 0u64
+    let mut hi_w = 0u64
+    let mut lo_o = 0u64
+    let mut hi_o = 0u64
+    let mut pos = row_lo
+    while pos < row_hi {
+        let rem_rows = row_hi - pos
+        let max_levels = 4 + 10 + (rem_rows + 7) / 8
+        let (end, page_vals) = if max_levels + rem_vals * 8 <= budget {
+            (row_hi, rem_vals)
+        } else {
+            let mut rhi = pos
+            let mut pv = 0u64
+            while rhi < row_hi {
+                let next_r = rhi + 1
+                let next_v = pv + int.widen(valid[rhi])
+                let est = 4 + 10 + (next_r - pos + 7) / 8 + next_v * 8
+                if est > budget && rhi > pos {
+                    break
+                }
+                rhi = next_r
+                pv = next_v
+            }
+            (rhi, pv)
+        }
+        let page_rows = end - pos
+        list.clear(mut page_buf)
+        levels_u8(mut page_buf, valid, pos, page_rows, page_vals == page_rows, page_vals == 0)
+        list.reserve(mut page_buf, page_vals * 8)
+        for r in pos .. end {
+            if valid[r] == 1 {
+                let w = float.to_bits64(vals[r])
+                list.put_word_le(mut page_buf, w)
+                if w & 0x7fffffffffffffffu64 > 0x7ff0000000000000u64 {
+                    nans += 1
+                } else {
+                    let o = ordered_bits(Double, w)
+                    if !has_ex {
+                        lo_w = w
+                        hi_w = w
+                        lo_o = o
+                        hi_o = o
+                        has_ex = true
+                    } else {
+                        if o < lo_o {
+                            lo_o = o
+                            lo_w = w
+                        }
+                        if o > hi_o {
+                            hi_o = o
+                            hi_w = w
+                        }
+                    }
+                }
+            }
+        }
+        plain_size += write_page_buf(
+            mut out,
+            page_buf,
+            page_rows,
+            false,
+            0,
+            mut compression,
+            mut zstd_buf,
+        )
+        pos = end
+        rem_vals -= page_vals
+    }
+    let (take min, take max) = if has_ex {
+        let min_w = if lo_w & 0x7fffffffffffffffu64 == 0 {
+            0x8000000000000000u64
+        } else {
+            lo_w
+        }
+        let max_w = if hi_w & 0x7fffffffffffffffu64 == 0 {
+            0u64
+        } else {
+            hi_w
+        }
+        (Some(bound64(min_w)), Some(bound64(max_w)))
+    } else {
+        (None, None)
+    }
+    Chunk(
+        data_at,
+        dict_at: None,
+        values: rows,
+        plain_size,
+        stored_size: list.len(out) - start,
+        nulls,
+        nans,
+        min: take min,
+        max: take max,
+    )
 }
 
 fn write_chunk_i64_plain_direct(
@@ -3678,7 +6457,7 @@ fn write_chunk_input_range(
     mut zstd_buf: Bytes,
 ) -> Chunk {
     let rows = row_hi - row_lo
-    let non_nulls = rows - nulls
+    let start = list.len(out)
     let empty_valid: Bytes = list.new()
     match input {
         BoolCol(vals, valid) => if nulls == 0 {
@@ -3695,239 +6474,259 @@ fn write_chunk_input_range(
                 mut zstd_buf,
             )
         } else {
-            let vslice = list.slice(valid, row_lo, row_hi)
-            let mut compact: Bytes = list.with_capacity(non_nulls)
-            for i in 0u64 .. rows {
-                if vslice[i] == 1 {
-                    list.push(mut compact, vals[row_lo + i])
-                }
-            }
-            write_chunk_bool(
+            write_chunk_bool_masked(
                 mut out,
                 base,
                 column,
-                compact,
-                vslice,
+                vals,
+                row_lo,
+                row_hi,
+                valid,
                 nulls,
-                rows,
                 mut compression,
                 mut page_buf,
                 mut zstd_buf,
             )
         },
         Int8Col(vals, valid) => {
-            let mut words: List[u32] = list.with_capacity(non_nulls)
             let vslice = if nulls == 0 {
                 list.slice(empty_valid, 0, 0)
             } else {
                 list.slice(valid, row_lo, row_hi)
             }
-            if nulls == 0 {
-                for i in row_lo .. row_hi {
-                    let s32: i32 = int.widen(vals[i])
-                    list.push(mut words, int.truncate(s32))
-                }
+            if let Some(dict) = dict_i8_range(vals, valid, row_lo, row_hi, nulls) {
+                emit_dict32_chunk(
+                    mut out,
+                    base,
+                    start,
+                    column,
+                    dict,
+                    vslice,
+                    nulls,
+                    rows,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
             } else {
-                for i in 0u64 .. rows {
-                    if vslice[i] == 1 {
-                        let s32: i32 = int.widen(vals[row_lo + i])
-                        list.push(mut words, int.truncate(s32))
-                    }
-                }
+                write_chunk_i8_plain_range(
+                    mut out,
+                    base,
+                    column,
+                    vals,
+                    valid,
+                    row_lo,
+                    row_hi,
+                    nulls,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
             }
-            write_chunk_fixed32(
-                mut out,
-                base,
-                column,
-                words,
-                vslice,
-                nulls,
-                rows,
-                mut compression,
-                mut page_buf,
-                mut zstd_buf,
-            )
         },
         Int16Col(vals, valid) => {
-            let mut words: List[u32] = list.with_capacity(non_nulls)
             let vslice = if nulls == 0 {
                 list.slice(empty_valid, 0, 0)
             } else {
                 list.slice(valid, row_lo, row_hi)
             }
-            if nulls == 0 {
-                for i in row_lo .. row_hi {
-                    let s32: i32 = int.widen(vals[i])
-                    list.push(mut words, int.truncate(s32))
-                }
+            if let Some(dict) = dict_i16_range(vals, valid, row_lo, row_hi, nulls) {
+                emit_dict32_chunk(
+                    mut out,
+                    base,
+                    start,
+                    column,
+                    dict,
+                    vslice,
+                    nulls,
+                    rows,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
             } else {
-                for i in 0u64 .. rows {
-                    if vslice[i] == 1 {
-                        let s32: i32 = int.widen(vals[row_lo + i])
-                        list.push(mut words, int.truncate(s32))
-                    }
-                }
+                write_chunk_i16_plain_range(
+                    mut out,
+                    base,
+                    column,
+                    vals,
+                    valid,
+                    row_lo,
+                    row_hi,
+                    nulls,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
             }
-            write_chunk_fixed32(
-                mut out,
-                base,
-                column,
-                words,
-                vslice,
-                nulls,
-                rows,
-                mut compression,
-                mut page_buf,
-                mut zstd_buf,
-            )
         },
-        Int32Col(vals, valid) => if nulls == 0 && !probe_i32_wants_dict(vals, row_lo, row_hi) {
-            write_chunk_i32_plain_direct(
-                mut out,
-                base,
-                column,
-                vals,
-                row_lo,
-                row_hi,
-                mut compression,
-                mut page_buf,
-                mut zstd_buf,
-            )
-        } else {
-            let mut words: List[u32] = list.with_capacity(non_nulls)
+        Int32Col(vals, valid) => {
             let vslice = if nulls == 0 {
                 list.slice(empty_valid, 0, 0)
             } else {
                 list.slice(valid, row_lo, row_hi)
             }
-            if nulls == 0 {
-                for i in row_lo .. row_hi {
-                    list.push(mut words, int.truncate(vals[i]))
-                }
+            if let Some(dict) = dict_i32_range(vals, valid, row_lo, row_hi, nulls) {
+                emit_dict32_chunk(
+                    mut out,
+                    base,
+                    start,
+                    column,
+                    dict,
+                    vslice,
+                    nulls,
+                    rows,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
+            } else if nulls == 0 {
+                write_chunk_i32_plain_direct(
+                    mut out,
+                    base,
+                    column,
+                    vals,
+                    row_lo,
+                    row_hi,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
             } else {
-                for i in 0u64 .. rows {
-                    if vslice[i] == 1 {
-                        list.push(mut words, int.truncate(vals[row_lo + i]))
-                    }
-                }
+                write_chunk_i32_plain_masked(
+                    mut out,
+                    base,
+                    column,
+                    vals,
+                    valid,
+                    row_lo,
+                    row_hi,
+                    nulls,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
             }
-            write_chunk_fixed32(
-                mut out,
-                base,
-                column,
-                words,
-                vslice,
-                nulls,
-                rows,
-                mut compression,
-                mut page_buf,
-                mut zstd_buf,
-            )
         },
-        Int64Col(vals, valid) => if nulls == 0 && !probe_i64_wants_dict(vals, row_lo, row_hi) {
-            write_chunk_i64_plain_direct(
-                mut out,
-                base,
-                column,
-                vals,
-                row_lo,
-                row_hi,
-                mut compression,
-                mut page_buf,
-                mut zstd_buf,
-            )
-        } else {
-            let mut words: List[u64] = list.with_capacity(non_nulls)
+        Int64Col(vals, valid) => {
             let vslice = if nulls == 0 {
                 list.slice(empty_valid, 0, 0)
             } else {
                 list.slice(valid, row_lo, row_hi)
             }
-            if nulls == 0 {
-                for i in row_lo .. row_hi {
-                    list.push(mut words, int.truncate(vals[i]))
-                }
+            if let Some(dict) = dict_i64_range(vals, valid, row_lo, row_hi, nulls) {
+                emit_dict64_chunk(
+                    mut out,
+                    base,
+                    start,
+                    column,
+                    dict,
+                    vslice,
+                    nulls,
+                    rows,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
+            } else if nulls == 0 {
+                write_chunk_i64_plain_direct(
+                    mut out,
+                    base,
+                    column,
+                    vals,
+                    row_lo,
+                    row_hi,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
             } else {
-                for i in 0u64 .. rows {
-                    if vslice[i] == 1 {
-                        list.push(mut words, int.truncate(vals[row_lo + i]))
-                    }
-                }
+                write_chunk_i64_plain_masked(
+                    mut out,
+                    base,
+                    column,
+                    vals,
+                    valid,
+                    row_lo,
+                    row_hi,
+                    nulls,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
             }
-            write_chunk_fixed64(
-                mut out,
-                base,
-                column,
-                words,
-                vslice,
-                nulls,
-                rows,
-                mut compression,
-                mut page_buf,
-                mut zstd_buf,
-            )
         },
         Uint8Col(vals, valid) => {
-            let mut words: List[u32] = list.with_capacity(non_nulls)
             let vslice = if nulls == 0 {
                 list.slice(empty_valid, 0, 0)
             } else {
                 list.slice(valid, row_lo, row_hi)
             }
-            if nulls == 0 {
-                for i in row_lo .. row_hi {
-                    list.push(mut words, int.widen(vals[i]))
-                }
+            if let Some(dict) = dict_u8_range(vals, valid, row_lo, row_hi, nulls) {
+                emit_dict32_chunk(
+                    mut out,
+                    base,
+                    start,
+                    column,
+                    dict,
+                    vslice,
+                    nulls,
+                    rows,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
             } else {
-                for i in 0u64 .. rows {
-                    if vslice[i] == 1 {
-                        list.push(mut words, int.widen(vals[row_lo + i]))
-                    }
-                }
+                write_chunk_u8_plain_range(
+                    mut out,
+                    base,
+                    column,
+                    vals,
+                    valid,
+                    row_lo,
+                    row_hi,
+                    nulls,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
             }
-            write_chunk_fixed32(
-                mut out,
-                base,
-                column,
-                words,
-                vslice,
-                nulls,
-                rows,
-                mut compression,
-                mut page_buf,
-                mut zstd_buf,
-            )
         },
         Uint16Col(vals, valid) => {
-            let mut words: List[u32] = list.with_capacity(non_nulls)
             let vslice = if nulls == 0 {
                 list.slice(empty_valid, 0, 0)
             } else {
                 list.slice(valid, row_lo, row_hi)
             }
-            if nulls == 0 {
-                for i in row_lo .. row_hi {
-                    list.push(mut words, int.widen(vals[i]))
-                }
+            if let Some(dict) = dict_u16_range(vals, valid, row_lo, row_hi, nulls) {
+                emit_dict32_chunk(
+                    mut out,
+                    base,
+                    start,
+                    column,
+                    dict,
+                    vslice,
+                    nulls,
+                    rows,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
             } else {
-                for i in 0u64 .. rows {
-                    if vslice[i] == 1 {
-                        list.push(mut words, int.widen(vals[row_lo + i]))
-                    }
-                }
+                write_chunk_u16_plain_range(
+                    mut out,
+                    base,
+                    column,
+                    vals,
+                    valid,
+                    row_lo,
+                    row_hi,
+                    nulls,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
             }
-            write_chunk_fixed32(
-                mut out,
-                base,
-                column,
-                words,
-                vslice,
-                nulls,
-                rows,
-                mut compression,
-                mut page_buf,
-                mut zstd_buf,
-            )
         },
         Uint32Col(vals, valid) => if nulls == 0 {
             write_chunk_fixed32(
@@ -3944,24 +6743,35 @@ fn write_chunk_input_range(
             )
         } else {
             let vslice = list.slice(valid, row_lo, row_hi)
-            let mut words: List[u32] = list.with_capacity(non_nulls)
-            for i in 0u64 .. rows {
-                if vslice[i] == 1 {
-                    list.push(mut words, vals[row_lo + i])
-                }
+            if let Some(dict) = dict_u32_masked(vals, valid, row_lo, row_hi, nulls) {
+                emit_dict32_chunk(
+                    mut out,
+                    base,
+                    start,
+                    column,
+                    dict,
+                    vslice,
+                    nulls,
+                    rows,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
+            } else {
+                write_chunk_u32_plain_masked(
+                    mut out,
+                    base,
+                    column,
+                    vals,
+                    valid,
+                    row_lo,
+                    row_hi,
+                    nulls,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
             }
-            write_chunk_fixed32(
-                mut out,
-                base,
-                column,
-                words,
-                vslice,
-                nulls,
-                rows,
-                mut compression,
-                mut page_buf,
-                mut zstd_buf,
-            )
         },
         Uint64Col(vals, valid) => if nulls == 0 {
             write_chunk_fixed64(
@@ -3978,24 +6788,35 @@ fn write_chunk_input_range(
             )
         } else {
             let vslice = list.slice(valid, row_lo, row_hi)
-            let mut words: List[u64] = list.with_capacity(non_nulls)
-            for i in 0u64 .. rows {
-                if vslice[i] == 1 {
-                    list.push(mut words, vals[row_lo + i])
-                }
+            if let Some(dict) = dict_u64_masked(vals, valid, row_lo, row_hi, nulls) {
+                emit_dict64_chunk(
+                    mut out,
+                    base,
+                    start,
+                    column,
+                    dict,
+                    vslice,
+                    nulls,
+                    rows,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
+            } else {
+                write_chunk_u64_plain_masked(
+                    mut out,
+                    base,
+                    column,
+                    vals,
+                    valid,
+                    row_lo,
+                    row_hi,
+                    nulls,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
             }
-            write_chunk_fixed64(
-                mut out,
-                base,
-                column,
-                words,
-                vslice,
-                nulls,
-                rows,
-                mut compression,
-                mut page_buf,
-                mut zstd_buf,
-            )
         },
         Float32Col(vals, valid) => if nulls == 0 {
             write_chunk_f32_plain_direct(
@@ -4010,58 +6831,67 @@ fn write_chunk_input_range(
                 mut zstd_buf,
             )
         } else {
-            let vslice = list.slice(valid, row_lo, row_hi)
-            let mut words: List[u32] = list.with_capacity(non_nulls)
-            for i in 0u64 .. rows {
-                if vslice[i] == 1 {
-                    list.push(mut words, float.to_bits32(vals[row_lo + i]))
-                }
-            }
-            write_chunk_fixed32(
+            write_chunk_f32_plain_masked(
                 mut out,
                 base,
                 column,
-                words,
-                vslice,
+                vals,
+                valid,
+                row_lo,
+                row_hi,
                 nulls,
-                rows,
                 mut compression,
                 mut page_buf,
                 mut zstd_buf,
             )
         },
-        Float64Col(vals, valid) => if nulls == 0 {
-            write_chunk_f64_plain_direct(
-                mut out,
-                base,
-                column,
-                vals,
-                row_lo,
-                row_hi,
-                mut compression,
-                mut page_buf,
-                mut zstd_buf,
-            )
-        } else {
-            let vslice = list.slice(valid, row_lo, row_hi)
-            let mut words: List[u64] = list.with_capacity(non_nulls)
-            for i in 0u64 .. rows {
-                if vslice[i] == 1 {
-                    list.push(mut words, float.to_bits64(vals[row_lo + i]))
-                }
+        Float64Col(vals, valid) => {
+            let vslice = if nulls == 0 {
+                list.slice(empty_valid, 0, 0)
+            } else {
+                list.slice(valid, row_lo, row_hi)
             }
-            write_chunk_fixed64(
-                mut out,
-                base,
-                column,
-                words,
-                vslice,
-                nulls,
-                rows,
-                mut compression,
-                mut page_buf,
-                mut zstd_buf,
-            )
+            if let Some(dict) = dict_f64_range(vals, valid, row_lo, row_hi, nulls) {
+                emit_dict64_chunk(
+                    mut out,
+                    base,
+                    start,
+                    column,
+                    dict,
+                    vslice,
+                    nulls,
+                    rows,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
+            } else if nulls == 0 {
+                write_chunk_f64_plain_direct(
+                    mut out,
+                    base,
+                    column,
+                    vals,
+                    row_lo,
+                    row_hi,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
+            } else {
+                write_chunk_f64_plain_masked(
+                    mut out,
+                    base,
+                    column,
+                    vals,
+                    valid,
+                    row_lo,
+                    row_hi,
+                    nulls,
+                    mut compression,
+                    mut page_buf,
+                    mut zstd_buf,
+                )
+            }
         },
         TextCol(text, offsets, valid) => {
             let data = string.as_bytes(text)

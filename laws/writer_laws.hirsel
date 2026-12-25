@@ -308,3 +308,1135 @@ pub fn bounded_parts_preserve_every_row_and_footer() -> Result[(), String] {
     }
     Ok(())
 }
+
+fn walk_chunk_pages(raw: Bytes, chunk: ChunkInfo) -> Result[(u64, u64, u64), String] {
+    let mut at = chunk.offset
+    let end = chunk.offset + chunk.length
+    let mut dict_pages = 0u64
+    let mut rle_dict_pages = 0u64
+    let mut plain_pages = 0u64
+    while at < end {
+        let h = parse_page_header(raw, mut at) ?=> |_| "parse_page_header"
+        match h.kind {
+            Dict => {
+                dict_pages += 1
+            },
+            DataV1 | DataV2 => {
+                if h.encoding == 8 {
+                    rle_dict_pages += 1
+                } else if h.encoding == 0 {
+                    plain_pages += 1
+                }
+            },
+            OtherPage => (),
+        }
+        at += h.stored
+    }
+    if at != end {
+        return Error("page walk did not end at chunk boundary")
+    }
+    Ok((dict_pages, rle_dict_pages, plain_pages))
+}
+
+fn next_prng(mut state: u64) -> u64 {
+    let mut x = state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    state = x
+    x
+}
+
+fn cell_bits_eq(a: Cell, b: Cell) -> bool {
+    match (a, b) {
+        (Missing, Missing) => true,
+        (Flag(x), Flag(y)) => x == y,
+        (Signed(x), Signed(y)) => x == y,
+        (Unsigned(x), Unsigned(y)) => x == y,
+        (Real(x), Real(y)) => float.to_bits64(x) == float.to_bits64(y),
+        (Chars(x), Chars(y)) => x == y,
+        (Octets(x), Octets(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn opt_cell_bits_eq(a: Option[Cell], b: Option[Cell]) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => cell_bits_eq(x, y),
+        _ => false,
+    }
+}
+
+/// Differential & full-domain oracle for all direct-encoded scalar column types
+/// (`Bool`, `Int8/16/32/64`, `Uint8/16/32/64`, `Float32`) across low/medium/high
+/// cardinality, `< 1024` vs `>= 1024` direct-mapped 16-bit table threshold, full
+/// 65,536-distinct-key 16-bit saturation (`id == 65535`), nullable/non-nullable,
+/// and all-null chunks: verifies bit-identical parity with the row writer,
+/// cell-for-cell decode parity, and exact `Statistics`.
+@test
+pub fn direct_typed_integer_writers_match_row_oracle_and_stats() -> Result[(), String] {
+    let schema: List[
+        Column,
+    ] = [
+        Column(name: "b_null", kind: Bool, nullable: true),
+        Column(name: "i8_null", kind: Int(8), nullable: true),
+        Column(name: "u8_req", kind: Uint(8), nullable: false),
+        Column(name: "i16_lo", kind: Int(16), nullable: true),
+        Column(name: "i16_hi", kind: Int(16), nullable: false),
+        Column(name: "u16_lo", kind: Uint(16), nullable: true),
+        Column(name: "u16_hi", kind: Uint(16), nullable: true),
+        Column(name: "i32_lo", kind: Int(32), nullable: true),
+        Column(name: "i32_hi", kind: Int(32), nullable: false),
+        Column(name: "u32_null", kind: Uint(32), nullable: true),
+        Column(name: "i64_lo", kind: Int(64), nullable: true),
+        Column(name: "i64_hi", kind: Int(64), nullable: true),
+        Column(name: "u64_null", kind: Uint(64), nullable: true),
+        Column(name: "f32_null", kind: Float, nullable: true),
+    ]
+    let total_rows = 2900u64
+    let group_rows = 2500u64
+    let mut b_vals: Bytes = list.with_capacity(total_rows)
+    let mut b_v: Bytes = list.with_capacity(total_rows)
+    let mut i8_vals: List[i8] = list.with_capacity(total_rows)
+    let mut i8_v: Bytes = list.with_capacity(total_rows)
+    let mut u8_vals: Bytes = list.with_capacity(total_rows)
+    let mut i16_lo: List[i16] = list.with_capacity(total_rows)
+    let mut i16_lo_v: Bytes = list.with_capacity(total_rows)
+    let mut i16_hi: List[i16] = list.with_capacity(total_rows)
+    let mut u16_lo: List[u16] = list.with_capacity(total_rows)
+    let mut u16_lo_v: Bytes = list.with_capacity(total_rows)
+    let mut u16_hi: List[u16] = list.with_capacity(total_rows)
+    let mut u16_hi_v: Bytes = list.with_capacity(total_rows)
+    let mut i32_lo: List[i32] = list.with_capacity(total_rows)
+    let mut i32_lo_v: Bytes = list.with_capacity(total_rows)
+    let mut i32_hi: List[i32] = list.with_capacity(total_rows)
+    let mut u32_vals: List[u32] = list.with_capacity(total_rows)
+    let mut u32_v: Bytes = list.with_capacity(total_rows)
+    let mut i64_lo: List[i64] = list.with_capacity(total_rows)
+    let mut i64_lo_v: Bytes = list.with_capacity(total_rows)
+    let mut i64_hi: List[i64] = list.with_capacity(total_rows)
+    let mut i64_hi_v: Bytes = list.with_capacity(total_rows)
+    let mut u64_vals: List[u64] = list.with_capacity(total_rows)
+    let mut u64_v: Bytes = list.with_capacity(total_rows)
+    let mut f32_vals: List[f32] = list.with_capacity(total_rows)
+    let mut f32_v: Bytes = list.with_capacity(total_rows)
+
+    let mut rng = 0x123456789abcdef1u64
+    for i in 0u64 .. total_rows {
+        let r = next_prng(mut rng)
+        // Group 1 (rows 2500..2900, 400 rows < 1024) has all-null b_null.
+        if i >= group_rows || r % 5 == 0 {
+            list.push(mut b_vals, 0u8)
+            list.push(mut b_v, 0u8)
+        } else {
+            list.push(mut b_vals, int.truncate((r >> 3) & 1))
+            list.push(mut b_v, 1u8)
+        }
+        if i % 11 == 0 {
+            list.push(mut i8_vals, 0i8)
+            list.push(mut i8_v, 0u8)
+        } else if i == 1 {
+            list.push(mut i8_vals, -128i8)
+            list.push(mut i8_v, 1u8)
+        } else if i == 2 {
+            list.push(mut i8_vals, 127i8)
+            list.push(mut i8_v, 1u8)
+        } else {
+            let v: i8 = int.narrow(r % 37) - 18i8
+            list.push(mut i8_vals, v)
+            list.push(mut i8_v, 1u8)
+        }
+        list.push(mut u8_vals, int.truncate(r & 255))
+        if i % 7 == 0 {
+            list.push(mut i16_lo, 0i16)
+            list.push(mut i16_lo_v, 0u8)
+        } else if i == 3 {
+            list.push(mut i16_lo, -32768i16)
+            list.push(mut i16_lo_v, 1u8)
+        } else if i == 4 {
+            list.push(mut i16_lo, 32767i16)
+            list.push(mut i16_lo_v, 1u8)
+        } else {
+            let v: i16 = int.narrow(r % 25) - 12i16
+            list.push(mut i16_lo, v)
+            list.push(mut i16_lo_v, 1u8)
+        }
+        let hi16: i16 = int.truncate(int.wrapping_sub(i * 13, 15000))
+        list.push(mut i16_hi, hi16)
+        if i % 9 == 0 {
+            list.push(mut u16_lo, 0u16)
+            list.push(mut u16_lo_v, 0u8)
+        } else if i == 5 {
+            list.push(mut u16_lo, 65535u16)
+            list.push(mut u16_lo_v, 1u8)
+        } else {
+            list.push(mut u16_lo, int.truncate(r % 41))
+            list.push(mut u16_lo_v, 1u8)
+        }
+        if i % 13 == 0 {
+            list.push(mut u16_hi, 0u16)
+            list.push(mut u16_hi_v, 0u8)
+        } else {
+            list.push(mut u16_hi, int.truncate((i * 19 + 7) & 0xffff))
+            list.push(mut u16_hi_v, 1u8)
+        }
+        if i % 8 == 0 {
+            list.push(mut i32_lo, 0i32)
+            list.push(mut i32_lo_v, 0u8)
+        } else {
+            let v: i32 = int.narrow(r % 19) - 9i32
+            list.push(mut i32_lo, v)
+            list.push(mut i32_lo_v, 1u8)
+        }
+        let v32hi: i32 = if i == 0 {
+            -2147483648i32
+        } else if i == 1 {
+            2147483647i32
+        } else {
+            int.truncate(i * 100003 + 17)
+        }
+        list.push(mut i32_hi, v32hi)
+        if i % 10 == 0 {
+            list.push(mut u32_vals, 0u32)
+            list.push(mut u32_v, 0u8)
+        } else {
+            list.push(mut u32_vals, int.truncate(i * 99991 + 3))
+            list.push(mut u32_v, 1u8)
+        }
+        if i % 6 == 0 {
+            list.push(mut i64_lo, 0i64)
+            list.push(mut i64_lo_v, 0u8)
+        } else {
+            let v: i64 = int.truncate(r % 23) - 11i64
+            list.push(mut i64_lo, v)
+            list.push(mut i64_lo_v, 1u8)
+        }
+        if i % 15 == 0 {
+            list.push(mut i64_hi, 0i64)
+            list.push(mut i64_hi_v, 0u8)
+        } else if i == 1 {
+            list.push(mut i64_hi, -9223372036854775807i64 - 1i64)
+            list.push(mut i64_hi_v, 1u8)
+        } else if i == 2 {
+            list.push(mut i64_hi, 9223372036854775807i64)
+            list.push(mut i64_hi_v, 1u8)
+        } else {
+            let v: i64 = int.truncate(r)
+            list.push(mut i64_hi, v)
+            list.push(mut i64_hi_v, 1u8)
+        }
+        if i % 12 == 0 {
+            list.push(mut u64_vals, 0u64)
+            list.push(mut u64_v, 0u8)
+        } else if i == 3 {
+            list.push(mut u64_vals, 0xffffffffffffffffu64)
+            list.push(mut u64_v, 1u8)
+        } else {
+            list.push(mut u64_vals, r)
+            list.push(mut u64_v, 1u8)
+        }
+        if i % 7 == 0 {
+            list.push(mut f32_vals, 0.0f32)
+            list.push(mut f32_v, 0u8)
+        } else if i % 17 == 1 {
+            list.push(mut f32_vals, float.from_bits32(0x7fc00000u32))
+            list.push(mut f32_v, 1u8)
+        } else if i % 17 == 2 {
+            list.push(mut f32_vals, float.from_bits32(0x80000000u32))
+            list.push(mut f32_v, 1u8)
+        } else if i % 17 == 3 {
+            list.push(mut f32_vals, float.from_bits32(0x00000000u32))
+            list.push(mut f32_v, 1u8)
+        } else {
+            list.push(mut f32_vals, float.narrow(float.from_int(i % 200) - 100.0))
+            list.push(mut f32_v, 1u8)
+        }
+    }
+
+    for comp in [Uncompressed, Zstd(3)] {
+        let mut rw = writer(clone(schema), comp, group_rows) ?=> |_| "row writer"
+        for i in 0u64 .. total_rows {
+            if b_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_bool(mut rw, b_vals[i] != 0)
+            }
+            if i8_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_i64(mut rw, int.widen(i8_vals[i]))
+            }
+            push_u64(mut rw, int.widen(u8_vals[i]))
+            if i16_lo_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_i64(mut rw, int.widen(i16_lo[i]))
+            }
+            push_i64(mut rw, int.widen(i16_hi[i]))
+            if u16_lo_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_u64(mut rw, int.widen(u16_lo[i]))
+            }
+            if u16_hi_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_u64(mut rw, int.widen(u16_hi[i]))
+            }
+            if i32_lo_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_i64(mut rw, int.widen(i32_lo[i]))
+            }
+            push_i64(mut rw, int.widen(i32_hi[i]))
+            if u32_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_u64(mut rw, int.widen(u32_vals[i]))
+            }
+            if i64_lo_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_i64(mut rw, i64_lo[i])
+            }
+            if i64_hi_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_i64(mut rw, i64_hi[i])
+            }
+            if u64_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_u64(mut rw, u64_vals[i])
+            }
+            if f32_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_f32(mut rw, f32_vals[i])
+            }
+        }
+        let row_bytes = finish(take rw)
+        let col_inputs: List[
+            ColumnInput,
+        ] = [
+            BoolCol(clone(b_vals), clone(b_v)),
+            Int8Col(clone(i8_vals), clone(i8_v)),
+            Uint8Col(clone(u8_vals), list.new()),
+            Int16Col(clone(i16_lo), clone(i16_lo_v)),
+            Int16Col(clone(i16_hi), list.new()),
+            Uint16Col(clone(u16_lo), clone(u16_lo_v)),
+            Uint16Col(clone(u16_hi), clone(u16_hi_v)),
+            Int32Col(clone(i32_lo), clone(i32_lo_v)),
+            Int32Col(clone(i32_hi), list.new()),
+            Uint32Col(clone(u32_vals), clone(u32_v)),
+            Int64Col(clone(i64_lo), clone(i64_lo_v)),
+            Int64Col(clone(i64_hi), clone(i64_hi_v)),
+            Uint64Col(clone(u64_vals), clone(u64_v)),
+            Float32Col(clone(f32_vals), clone(f32_v)),
+        ]
+        let col_bytes = write_columns(clone(schema), comp, group_rows, list.new(), col_inputs)
+            ?=> |_| "write_columns"
+        if col_bytes != row_bytes {
+            return Error("direct typed integer writer diverged bit-for-bit from row writer")
+        }
+        let f = whole(col_bytes) ?=> |_| "whole"
+        let q = plan(f, everything()) ?=> |_| "plan"
+        for g in 0u64 .. list.len(f.groups) {
+            let batch = read_group(f, q, g, col_bytes, [], limits()) ?=> |_| "read_group"
+            let base_i = g * group_rows
+            let end_i = order.min(base_i + group_rows, total_rows)
+            for r in 0u64 .. (end_i - base_i) {
+                let i = base_i + r
+                let exp_i8 = if i8_v[i] == 0 {
+                    Missing
+                } else {
+                    Signed(int.widen(i8_vals[i]))
+                }
+                if !cell_bits_eq(batch.columns[1][r], exp_i8) {
+                    return Error("i8 mismatch at row \(i)")
+                }
+                let exp_i16_lo = if i16_lo_v[i] == 0 {
+                    Missing
+                } else {
+                    Signed(int.widen(i16_lo[i]))
+                }
+                if !cell_bits_eq(batch.columns[3][r], exp_i16_lo) {
+                    return Error("i16_lo mismatch at row \(i)")
+                }
+                if !cell_bits_eq(batch.columns[4][r], Signed(int.widen(i16_hi[i]))) {
+                    return Error("i16_hi mismatch at row \(i)")
+                }
+                let exp_u16_hi = if u16_hi_v[i] == 0 {
+                    Missing
+                } else {
+                    Unsigned(int.widen(u16_hi[i]))
+                }
+                if !cell_bits_eq(batch.columns[6][r], exp_u16_hi) {
+                    return Error("u16_hi mismatch at row \(i)")
+                }
+                if !cell_bits_eq(batch.columns[8][r], Signed(int.widen(i32_hi[i]))) {
+                    return Error("i32_hi mismatch at row \(i)")
+                }
+                let exp_i64_hi = if i64_hi_v[i] == 0 {
+                    Missing
+                } else {
+                    Signed(i64_hi[i])
+                }
+                if !cell_bits_eq(batch.columns[11][r], exp_i64_hi) {
+                    return Error("i64_hi mismatch at row \(i)")
+                }
+            }
+        }
+        // Group 0 stats checks: i8 min=-128 max=127, i16_lo min=-32768 max=32767, u16_lo max=65535.
+        let s_i8 = f.groups[0].chunks[1].stats
+        if !opt_cell_bits_eq(s_i8.min, Some(Signed(-128)))
+            || !opt_cell_bits_eq(s_i8.max, Some(Signed(127))) {
+            return Error("i8 min/max stats mismatch")
+        }
+        let s_i16 = f.groups[0].chunks[3].stats
+        if !opt_cell_bits_eq(s_i16.min, Some(Signed(-32768)))
+            || !opt_cell_bits_eq(s_i16.max, Some(Signed(32767))) {
+            return Error("i16_lo min/max stats mismatch")
+        }
+        let s_u16 = f.groups[0].chunks[5].stats
+        if !opt_cell_bits_eq(s_u16.max, Some(Unsigned(65535))) {
+            return Error("u16_lo max stats mismatch")
+        }
+        // Group 1 b_null is all-null.
+        let s_b1 = f.groups[1].chunks[0].stats
+        if s_b1.nulls != Some(400u64)
+            || !opt_cell_bits_eq(s_b1.min, None)
+            || !opt_cell_bits_eq(s_b1.max, None) {
+            return Error("all-null bool stats mismatch")
+        }
+        // High-cardinality i16_hi / u16_hi / i32_hi must bail out to PLAIN.
+        let (d_i16_hi, _, _) = walk_chunk_pages(col_bytes, f.groups[0].chunks[4])?
+        let (d_u16_hi, _, _) = walk_chunk_pages(col_bytes, f.groups[0].chunks[6])?
+        let (d_i16_lo, r_i16_lo, _) = walk_chunk_pages(col_bytes, f.groups[0].chunks[3])?
+        if d_i16_hi != 0 || d_u16_hi != 0 {
+            return Error("high-cardinality 16-bit columns must bail out to PLAIN")
+        }
+        if d_i16_lo != 1 || r_i16_lo == 0 {
+            return Error("low-cardinality i16 column must use RLE_DICTIONARY")
+        }
+    }
+
+    // Full 65,536-distinct-key saturation test for direct-mapped Int16 & Uint16 tables
+    // (explicitly exercises `id == 65535` / `has_65535` / `key_65535` on both insert and repeat).
+    let sat_rows = 200000u64
+    let sat_schema: List[
+        Column,
+    ] = [
+        Column(name: "s16", kind: Int(16), nullable: false),
+        Column(name: "u16", kind: Uint(16), nullable: false),
+    ]
+    let mut s16_vals: List[i16] = list.with_capacity(sat_rows)
+    let mut u16_vals: List[u16] = list.with_capacity(sat_rows)
+    let mut sat_rw = writer(clone(sat_schema), Uncompressed, sat_rows) ?=> |_| "sat writer"
+    for i in 0u64 .. sat_rows {
+        // First 600 rows repeat 0..255 so the 512-row and 4096-row probes both pass,
+        // then cycle through all 65,536 distinct 16-bit keys three times.
+        let k = if i < 600 {
+            i % 256
+        } else {
+            (i - 600) % 65536
+        }
+        let u: u16 = int.truncate(k)
+        let s: i16 = int.truncate(k)
+        list.push(mut s16_vals, s)
+        list.push(mut u16_vals, u)
+        push_i64(mut sat_rw, int.widen(s))
+        push_u64(mut sat_rw, int.widen(u))
+    }
+    let sat_row_bytes = finish(take sat_rw)
+    let sat_col_bytes = write_columns(
+        clone(sat_schema),
+        Uncompressed,
+        sat_rows,
+        list.new(),
+        [Int16Col(clone(s16_vals), list.new()), Uint16Col(clone(u16_vals), list.new())],
+    )
+        ?=> |_| "sat write_columns"
+    if sat_col_bytes != sat_row_bytes {
+        return Error("65536-key saturated 16-bit dict diverged from row writer")
+    }
+    let sf = whole(sat_col_bytes) ?=> |_| "sat whole"
+    let (ds0, rs0, ps0) = walk_chunk_pages(sat_col_bytes, sf.groups[0].chunks[0])?
+    let (ds1, rs1, ps1) = walk_chunk_pages(sat_col_bytes, sf.groups[0].chunks[1])?
+    if ds0 != 1 || rs0 == 0 || ps0 != 0 || ds1 != 1 || rs1 == 0 || ps1 != 0 {
+        return Error("65536-key saturated 16-bit columns must use RLE_DICTIONARY")
+    }
+    if !opt_cell_bits_eq(sf.groups[0].chunks[0].stats.min, Some(Signed(-32768)))
+        || !opt_cell_bits_eq(sf.groups[0].chunks[0].stats.max, Some(Signed(32767)))
+        || !opt_cell_bits_eq(sf.groups[0].chunks[1].stats.min, Some(Unsigned(0)))
+        || !opt_cell_bits_eq(sf.groups[0].chunks[1].stats.max, Some(Unsigned(65535))) {
+        return Error("65536-key saturated 16-bit stats mismatch")
+    }
+    let sq = plan(sf, everything()) ?=> |_| "sat plan"
+    let sbatch = read_group(sf, sq, 0, sat_col_bytes, [], limits()) ?=> |_| "sat read"
+    for i in 0u64 .. sat_rows {
+        if !cell_bits_eq(sbatch.columns[0][i], Signed(int.widen(s16_vals[i]))) {
+            return Error("65536-key s16 roundtrip mismatch at \(i)")
+        }
+        if !cell_bits_eq(sbatch.columns[1][i], Unsigned(int.widen(u16_vals[i]))) {
+            return Error("65536-key u16 roundtrip mismatch at \(i)")
+        }
+    }
+    Ok(())
+}
+
+/// Bit-exact `Float64` dictionary + PLAIN oracle: verifies `-0.0` vs `+0.0`,
+/// `±Inf`, multiple distinct NaN bit payloads, all-NaN, all-zeros, all-null,
+/// low-cardinality `RLE_DICTIONARY` activation, high-cardinality PLAIN bailout,
+/// exact `nans` / `min` / `max` / `nulls` stats, and bit-identical parity with
+/// the row writer across Uncompressed and Zstd(3).
+@test
+pub fn float64_dictionary_and_plain_preserve_bits_zero_sign_and_nan_stats() -> Result[(), String] {
+    let schema: List[
+        Column,
+    ] = [
+        Column(name: "dict_special", kind: Double, nullable: false),
+        Column(name: "dict_null", kind: Double, nullable: true),
+        Column(name: "all_nan", kind: Double, nullable: true),
+        Column(name: "zeros_only", kind: Double, nullable: false),
+        Column(name: "plain_hi", kind: Double, nullable: false),
+        Column(name: "plain_hi_null", kind: Double, nullable: true),
+        Column(name: "all_null", kind: Double, nullable: true),
+    ]
+    let rows = 2500u64
+    let neg_zero = 0x8000000000000000u64
+    let pos_zero = 0x0000000000000000u64
+    let pos_inf = 0x7ff0000000000000u64
+    let neg_inf = 0xfff0000000000000u64
+    let nan_a = 0x7ff8000000000000u64
+    let nan_b = 0xfff8000000000001u64
+    let nan_c = 0x7ff8000000001234u64
+    let nan_d = 0x7ff0000000000001u64
+    let palette: List[
+        u64,
+    ] = [
+        neg_zero,
+        pos_zero,
+        neg_inf,
+        pos_inf,
+        nan_a,
+        nan_b,
+        nan_c,
+        nan_d,
+        float.to_bits64(-1.5),
+        float.to_bits64(42.25),
+    ]
+
+    let mut c0: List[f64] = list.with_capacity(rows)
+    let mut c1: List[f64] = list.with_capacity(rows)
+    let mut c1_v: Bytes = list.with_capacity(rows)
+    let mut c2: List[f64] = list.with_capacity(rows)
+    let mut c2_v: Bytes = list.with_capacity(rows)
+    let mut c3: List[f64] = list.with_capacity(rows)
+    let mut c4: List[f64] = list.with_capacity(rows)
+    let mut c5: List[f64] = list.with_capacity(rows)
+    let mut c5_v: Bytes = list.with_capacity(rows)
+    let mut c6: List[f64] = list.with_capacity(rows)
+    let mut c6_v: Bytes = list.with_capacity(rows)
+
+    let mut exp_nans_0 = 0u64
+    let mut exp_nans_1 = 0u64
+    let mut exp_nulls_1 = 0u64
+    let mut exp_nans_2 = 0u64
+    let mut exp_nulls_2 = 0u64
+    let mut exp_nans_4 = 0u64
+    let mut exp_nans_5 = 0u64
+    let mut exp_nulls_5 = 0u64
+
+    for i in 0u64 .. rows {
+        let b0 = palette[i % 10]
+        list.push(mut c0, float.from_bits64(b0))
+        if b0 & 0x7fffffffffffffffu64 > 0x7ff0000000000000u64 {
+            exp_nans_0 += 1
+        }
+
+        if i % 5 == 0 {
+            list.push(mut c1, 0.0)
+            list.push(mut c1_v, 0u8)
+            exp_nulls_1 += 1
+        } else {
+            let b1 = palette[(i * 3) % 10]
+            list.push(mut c1, float.from_bits64(b1))
+            list.push(mut c1_v, 1u8)
+            if b1 & 0x7fffffffffffffffu64 > 0x7ff0000000000000u64 {
+                exp_nans_1 += 1
+            }
+        }
+
+        if i % 4 == 0 {
+            list.push(mut c2, 0.0)
+            list.push(mut c2_v, 0u8)
+            exp_nulls_2 += 1
+        } else {
+            let b2 = palette[4 + (i % 4)]
+            list.push(mut c2, float.from_bits64(b2))
+            list.push(mut c2_v, 1u8)
+            exp_nans_2 += 1
+        }
+
+        let b3 = if i % 2 == 0 {
+            neg_zero
+        } else {
+            pos_zero
+        }
+        list.push(mut c3, float.from_bits64(b3))
+
+        let b4 = if i == 0 {
+            neg_zero
+        } else if i == 1 {
+            pos_zero
+        } else if i == 2 {
+            nan_b
+        } else if i == 3 {
+            nan_c
+        } else {
+            float.to_bits64(float.from_int(i) * 0.125 + 0.01)
+        }
+        list.push(mut c4, float.from_bits64(b4))
+        if b4 & 0x7fffffffffffffffu64 > 0x7ff0000000000000u64 {
+            exp_nans_4 += 1
+        }
+
+        if i % 9 == 0 {
+            list.push(mut c5, 0.0)
+            list.push(mut c5_v, 0u8)
+            exp_nulls_5 += 1
+        } else {
+            let b5 = if i == 1 {
+                nan_a
+            } else if i == 2 {
+                nan_d
+            } else {
+                float.to_bits64(float.from_int(i) * -0.25 - 1.0)
+            }
+            list.push(mut c5, float.from_bits64(b5))
+            list.push(mut c5_v, 1u8)
+            if b5 & 0x7fffffffffffffffu64 > 0x7ff0000000000000u64 {
+                exp_nans_5 += 1
+            }
+        }
+
+        list.push(mut c6, 0.0)
+        list.push(mut c6_v, 0u8)
+    }
+
+    for comp in [Uncompressed, Zstd(3)] {
+        let mut rw = writer(clone(schema), comp, rows) ?=> |_| "f64 row writer"
+        for i in 0u64 .. rows {
+            push_f64(mut rw, c0[i])
+            if c1_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_f64(mut rw, c1[i])
+            }
+            if c2_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_f64(mut rw, c2[i])
+            }
+            push_f64(mut rw, c3[i])
+            push_f64(mut rw, c4[i])
+            if c5_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_f64(mut rw, c5[i])
+            }
+            push_null(mut rw)
+        }
+        let row_bytes = finish(take rw)
+        let col_bytes = write_columns(
+            clone(schema),
+            comp,
+            rows,
+            list.new(),
+            [
+                Float64Col(clone(c0), list.new()),
+                Float64Col(clone(c1), clone(c1_v)),
+                Float64Col(clone(c2), clone(c2_v)),
+                Float64Col(clone(c3), list.new()),
+                Float64Col(clone(c4), list.new()),
+                Float64Col(clone(c5), clone(c5_v)),
+                Float64Col(clone(c6), clone(c6_v)),
+            ],
+        )
+            ?=> |_| "f64 write_columns"
+        if col_bytes != row_bytes {
+            return Error("Float64 columnar writer diverged bit-for-bit from row writer")
+        }
+        let f = whole(col_bytes) ?=> |_| "f64 whole"
+        let chunks = f.groups[0].chunks
+        // Low-cardinality f64 columns MUST use RLE_DICTIONARY.
+        for ci in [0u64, 1u64, 2u64, 3u64] {
+            let (dp, rp, pp) = walk_chunk_pages(col_bytes, chunks[ci])?
+            if dp != 1 || rp == 0 || pp != 0 {
+                return Error("low-cardinality f64 col \(ci) must use RLE_DICTIONARY")
+            }
+        }
+        // High-cardinality f64 columns MUST bail out to PLAIN.
+        for ci in [4u64, 5u64, 6u64] {
+            let (dp, rp, pp) = walk_chunk_pages(col_bytes, chunks[ci])?
+            if dp != 0 || rp != 0 || pp == 0 {
+                return Error("high-cardinality/all-null f64 col \(ci) must use PLAIN")
+            }
+        }
+        // Exact stats & nan_count checks (especially in RLE_DICTIONARY mode!).
+        if chunks[0].stats.nans != Some(exp_nans_0)
+            || !opt_cell_bits_eq(chunks[0].stats.min, Some(Real(float.from_bits64(neg_inf))))
+            || !opt_cell_bits_eq(chunks[0].stats.max, Some(Real(float.from_bits64(pos_inf)))) {
+            return Error("dict_special f64 stats/nans mismatch")
+        }
+        if chunks[1].stats.nulls != Some(exp_nulls_1) || chunks[1].stats.nans != Some(exp_nans_1) {
+            return Error("dict_null f64 nulls/nans mismatch")
+        }
+        if chunks[2].stats.nulls != Some(exp_nulls_2)
+            || chunks[2].stats.nans != Some(exp_nans_2)
+            || !opt_cell_bits_eq(chunks[2].stats.min, None)
+            || !opt_cell_bits_eq(chunks[2].stats.max, None) {
+            return Error("all_nan f64 dict stats mismatch")
+        }
+        if chunks[3].stats.nans != Some(0u64)
+            || !opt_cell_bits_eq(chunks[3].stats.min, Some(Real(float.from_bits64(neg_zero))))
+            || !opt_cell_bits_eq(chunks[3].stats.max, Some(Real(float.from_bits64(pos_zero)))) {
+            return Error("zeros_only f64 dict stats must normalize min=-0.0 max=+0.0")
+        }
+        if chunks[4].stats.nans != Some(exp_nans_4)
+            || !opt_cell_bits_eq(chunks[4].stats.min, Some(Real(float.from_bits64(neg_zero)))) {
+            return Error("plain_hi f64 stats/nans mismatch")
+        }
+        if chunks[5].stats.nulls != Some(exp_nulls_5) || chunks[5].stats.nans != Some(exp_nans_5) {
+            return Error("plain_hi_null f64 stats/nans mismatch")
+        }
+        if chunks[6].stats.nulls != Some(rows)
+            || chunks[6].stats.nans != Some(0u64)
+            || !opt_cell_bits_eq(chunks[6].stats.min, None)
+            || !opt_cell_bits_eq(chunks[6].stats.max, None) {
+            return Error("all_null f64 stats mismatch")
+        }
+
+        // Bit-exact round-trip verification of EVERY single row (including -0.0, +0.0, and NaN payloads).
+        let q = plan(f, everything()) ?=> |_| "f64 plan"
+        let batch = read_group(f, q, 0, col_bytes, [], limits()) ?=> |_| "f64 read"
+        for i in 0u64 .. rows {
+            if !cell_bits_eq(batch.columns[0][i], Real(c0[i])) {
+                return Error("dict_special f64 bit mismatch at row \(i)")
+            }
+            let e1 = if c1_v[i] == 0 {
+                Missing
+            } else {
+                Real(c1[i])
+            }
+            if !cell_bits_eq(batch.columns[1][i], e1) {
+                return Error("dict_null f64 bit mismatch at row \(i)")
+            }
+            let e2 = if c2_v[i] == 0 {
+                Missing
+            } else {
+                Real(c2[i])
+            }
+            if !cell_bits_eq(batch.columns[2][i], e2) {
+                return Error("all_nan f64 bit mismatch at row \(i)")
+            }
+            if !cell_bits_eq(batch.columns[3][i], Real(c3[i])) {
+                return Error("zeros_only f64 sign bit mismatch at row \(i)")
+            }
+            if !cell_bits_eq(batch.columns[4][i], Real(c4[i])) {
+                return Error("plain_hi f64 bit mismatch at row \(i)")
+            }
+            let e5 = if c5_v[i] == 0 {
+                Missing
+            } else {
+                Real(c5[i])
+            }
+            if !cell_bits_eq(batch.columns[5][i], e5) {
+                return Error("plain_hi_null f64 bit mismatch at row \(i)")
+            }
+            if !cell_bits_eq(batch.columns[6][i], Missing) {
+                return Error("all_null f64 row \(i) not Missing")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn repeat_ascii(ch: u8, n: u64) -> String {
+    let mut b: Bytes = list.with_capacity(n)
+    list.fill(mut b, n, ch)
+    result.unwrap(string.from_utf8(take b))
+}
+
+/// Differential oracle for variable-length `TextCol` / `BlobCol`: exercises
+/// cached-hash rehashing across multiple table doublings, early high-cardinality
+/// bailout, `> 1 MiB` dictionary-to-PLAIN fallback (both non-null and masked),
+/// global min/max merging across dict + PLAIN fallback halves, and unified
+/// `> 64`-byte statistics capping.
+@test
+pub fn varlen_dict_bailout_and_plain_fallback_match_row_oracle_and_stats() -> Result[(), String] {
+    let schema: List[
+        Column,
+    ] = [
+        Column(name: "dict_rehash", kind: Text, nullable: false),
+        Column(name: "bailout_plain", kind: Text, nullable: false),
+        Column(name: "fb_small_stats", kind: Text, nullable: false),
+        Column(name: "fb_null_capped", kind: Text, nullable: true),
+        Column(name: "fb_blob_null", kind: Blob, nullable: true),
+        Column(name: "plain_null_capped", kind: Text, nullable: true),
+    ]
+    let rows = 3600u64
+    let pad240 = repeat_ascii(0x6du8, 240)
+    let pad1950 = repeat_ascii(0x6eu8, 1950)
+    let pad75 = repeat_ascii(0x70u8, 75)
+
+    let mut c0_s: List[String] = list.with_capacity(rows)
+    let mut c1_s: List[String] = list.with_capacity(rows)
+    let mut c2_s: List[String] = list.with_capacity(rows)
+    let mut c3_s: List[String] = list.with_capacity(rows)
+    let mut c3_v: Bytes = list.with_capacity(rows)
+    let mut c4_b: List[Bytes] = list.with_capacity(rows)
+    let mut c4_v: Bytes = list.with_capacity(rows)
+    let mut c5_s: List[String] = list.with_capacity(rows)
+    let mut c5_v: Bytes = list.with_capacity(rows)
+
+    for i in 0u64 .. rows {
+        // 400 distinct strings -> forces multiple hash-table doublings (64..1024).
+        list.push(mut c0_s, "rehash-key-\(i % 400)")
+        // 3600 unique strings -> triggers 512-row early bailout to PLAIN.
+        list.push(mut c1_s, "unique-comment-payload-\(i)-tail")
+
+        // First 2500 rows repeat 64 distinct ~250B strings (very low dict ratio);
+        // next 700 rows introduce ~2000B unique strings pushing dict_data > 1 MiB
+        // while keeping prefix dict savings > 20%; final rows include short global min/max.
+        if i < 2500 {
+            list.push(mut c2_s, "d\(i % 64)-\(pad240)")
+        } else if i == 3550 {
+            list.push(mut c2_s, "!global_min")
+        } else if i == 3551 {
+            list.push(mut c2_s, "~global_max")
+        } else {
+            list.push(mut c2_s, "u\(i)-\(pad1950)")
+        }
+
+        // Nullable fallback whose PLAIN fallback section contains a >64-byte global min,
+        // so unified stats cap must suppress both min and max to (None, None).
+        if i % 7 == 0 {
+            list.push(mut c3_s, "")
+            list.push(mut c3_v, 0u8)
+        } else if i < 2500 {
+            list.push(mut c3_s, "m\(i % 64)-\(pad240)")
+            list.push(mut c3_v, 1u8)
+        } else if i == 3552 {
+            list.push(mut c3_s, "!\(pad75)")
+            list.push(mut c3_v, 1u8)
+        } else {
+            list.push(mut c3_s, "u\(i)-\(pad1950)")
+            list.push(mut c3_v, 1u8)
+        }
+
+        // Nullable BlobCol fallback with short global min (0x00) in dict half and short
+        // global max (0xff) in fallback half.
+        if i % 9 == 0 {
+            list.push(mut c4_b, list.new())
+            list.push(mut c4_v, 0u8)
+        } else if i == 1 {
+            list.push(mut c4_b, b"\x00\x01")
+            list.push(mut c4_v, 1u8)
+        } else if i < 2500 {
+            let mut bb: Bytes = list.with_capacity(250)
+            list.push(mut bb, 0x40u8)
+            list.push(mut bb, int.truncate(i % 64))
+            list.append(mut bb, string.as_bytes(pad240))
+            list.push(mut c4_b, take bb)
+            list.push(mut c4_v, 1u8)
+        } else if i == 3553 {
+            list.push(mut c4_b, b"\xff\xfe")
+            list.push(mut c4_v, 1u8)
+        } else {
+            let mut bb: Bytes = list.with_capacity(1960)
+            list.push(mut bb, 0x50u8)
+            let w: u32 = int.truncate(i)
+            list.put_word_le(mut bb, w)
+            list.append(mut bb, string.as_bytes(pad1950))
+            list.push(mut c4_b, take bb)
+            list.push(mut c4_v, 1u8)
+        }
+
+        // Nullable pure-PLAIN column with >64-byte strings (tests masked PLAIN stats cap).
+        if i % 5 == 0 {
+            list.push(mut c5_s, "")
+            list.push(mut c5_v, 0u8)
+        } else {
+            list.push(mut c5_s, "long-\(i)-\(pad75)")
+            list.push(mut c5_v, 1u8)
+        }
+    }
+
+    // Pack TextCol / BlobCol flat buffers.
+    let mut t0 = string.new()
+    let mut o0: List[u64] = list.with_capacity(rows + 1)
+    list.push(mut o0, 0u64)
+    let mut t1 = string.new()
+    let mut o1: List[u64] = list.with_capacity(rows + 1)
+    list.push(mut o1, 0u64)
+    let mut t2 = string.new()
+    let mut o2: List[u64] = list.with_capacity(rows + 1)
+    list.push(mut o2, 0u64)
+    let mut t3 = string.new()
+    let mut o3: List[u64] = list.with_capacity(rows + 1)
+    list.push(mut o3, 0u64)
+    let mut b4: Bytes = list.new()
+    let mut o4: List[u64] = list.with_capacity(rows + 1)
+    list.push(mut o4, 0u64)
+    let mut t5 = string.new()
+    let mut o5: List[u64] = list.with_capacity(rows + 1)
+    list.push(mut o5, 0u64)
+    for i in 0u64 .. rows {
+        string.push(mut t0, c0_s[i])
+        list.push(mut o0, string.byte_len(t0))
+        string.push(mut t1, c1_s[i])
+        list.push(mut o1, string.byte_len(t1))
+        string.push(mut t2, c2_s[i])
+        list.push(mut o2, string.byte_len(t2))
+        string.push(mut t3, c3_s[i])
+        list.push(mut o3, string.byte_len(t3))
+        list.append(mut b4, c4_b[i])
+        list.push(mut o4, list.len(b4))
+        string.push(mut t5, c5_s[i])
+        list.push(mut o5, string.byte_len(t5))
+    }
+
+    for comp in [Uncompressed, Zstd(3)] {
+        let mut rw = writer(clone(schema), comp, rows) ?=> |_| "var row writer"
+        for i in 0u64 .. rows {
+            push_text(mut rw, c0_s[i])
+            push_text(mut rw, c1_s[i])
+            push_text(mut rw, c2_s[i])
+            if c3_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_text(mut rw, c3_s[i])
+            }
+            if c4_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_bytes(mut rw, c4_b[i])
+            }
+            if c5_v[i] == 0 {
+                push_null(mut rw)
+            } else {
+                push_text(mut rw, c5_s[i])
+            }
+        }
+        let row_bytes = finish(take rw)
+        let col_bytes = write_columns(
+            clone(schema),
+            comp,
+            rows,
+            list.new(),
+            [
+                TextCol(clone(t0), clone(o0), list.new()),
+                TextCol(clone(t1), clone(o1), list.new()),
+                TextCol(clone(t2), clone(o2), list.new()),
+                TextCol(clone(t3), clone(o3), clone(c3_v)),
+                BlobCol(clone(b4), clone(o4), clone(c4_v)),
+                TextCol(clone(t5), clone(o5), clone(c5_v)),
+            ],
+        )
+            ?=> |_| "var write_columns"
+        if col_bytes != row_bytes {
+            return Error("varlen columnar writer diverged bit-for-bit from row writer")
+        }
+        let f = whole(col_bytes) ?=> |_| "var whole"
+        let chunks = f.groups[0].chunks
+        let (d0, r0, p0) = walk_chunk_pages(col_bytes, chunks[0])?
+        if d0 != 1 || r0 == 0 || p0 != 0 {
+            return Error("dict_rehash must emit pure RLE_DICTIONARY")
+        }
+        let (d1, r1, p1) = walk_chunk_pages(col_bytes, chunks[1])?
+        if d1 != 0 || r1 != 0 || p1 == 0 {
+            return Error("bailout_plain must emit pure PLAIN")
+        }
+        for ci in [2u64, 3u64, 4u64] {
+            let (di, ri, pi) = walk_chunk_pages(col_bytes, chunks[ci])?
+            if di != 1 || ri == 0 || pi == 0 {
+                return Error(
+                    "fallback col \(ci) must emit Dict + RLE_DICTIONARY + PLAIN fallback pages",
+                )
+            }
+        }
+        let (d5, r5, p5) = walk_chunk_pages(col_bytes, chunks[5])?
+        if d5 != 0 || r5 != 0 || p5 == 0 {
+            return Error("plain_null_capped must emit pure PLAIN")
+        }
+        // Stats checks across dict + PLAIN fallback boundaries and >64B caps.
+        if !opt_cell_bits_eq(chunks[2].stats.min, Some(Octets(b"!global_min")))
+            || !opt_cell_bits_eq(chunks[2].stats.max, Some(Octets(b"~global_max"))) {
+            return Error("fb_small_stats min/max across dict+PLAIN fallback mismatch")
+        }
+        if !opt_cell_bits_eq(chunks[3].stats.min, None)
+            || !opt_cell_bits_eq(chunks[3].stats.max, None) {
+            return Error("fb_null_capped must suppress >64-byte stats across fallback")
+        }
+        if !opt_cell_bits_eq(chunks[4].stats.min, Some(Octets(b"\x00\x01")))
+            || !opt_cell_bits_eq(chunks[4].stats.max, Some(Octets(b"\xff\xfe"))) {
+            return Error("fb_blob_null min/max across dict+PLAIN fallback mismatch")
+        }
+        if !opt_cell_bits_eq(chunks[5].stats.min, None)
+            || !opt_cell_bits_eq(chunks[5].stats.max, None) {
+            return Error("plain_null_capped must suppress >64-byte stats")
+        }
+        // Cell-for-cell decode parity across all 6 columns.
+        let q = plan(f, everything()) ?=> |_| "var plan"
+        let batch = read_group(f, q, 0, col_bytes, [], limits()) ?=> |_| "var read"
+        for i in 0u64 .. rows {
+            if !cell_bits_eq(batch.columns[0][i], Chars(clone(c0_s[i]))) {
+                return Error("dict_rehash mismatch at \(i)")
+            }
+            if !cell_bits_eq(batch.columns[1][i], Chars(clone(c1_s[i]))) {
+                return Error("bailout_plain mismatch at \(i)")
+            }
+            if !cell_bits_eq(batch.columns[2][i], Chars(clone(c2_s[i]))) {
+                return Error("fb_small_stats mismatch at \(i)")
+            }
+            let e3 = if c3_v[i] == 0 {
+                Missing
+            } else {
+                Chars(clone(c3_s[i]))
+            }
+            if !cell_bits_eq(batch.columns[3][i], e3) {
+                return Error("fb_null_capped mismatch at \(i)")
+            }
+            let e4 = if c4_v[i] == 0 {
+                Missing
+            } else {
+                Octets(clone(c4_b[i]))
+            }
+            if !cell_bits_eq(batch.columns[4][i], e4) {
+                return Error("fb_blob_null mismatch at \(i)")
+            }
+            let e5 = if c5_v[i] == 0 {
+                Missing
+            } else {
+                Chars(clone(c5_s[i]))
+            }
+            if !cell_bits_eq(batch.columns[5][i], e5) {
+                return Error("plain_null_capped mismatch at \(i)")
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Property-based differential oracle for single-pass `hybrid_u32_range`,
+/// `hybrid_u32_size_range`, `hybrid`, `hybrid_size`, and `hybrid_u8` across
+/// widths `0..=32`, non-zero slice offsets with flanking sentinels, and
+/// arbitrary run/literal patterns against `spec_decode` and `hybrid_decode`.
+@test
+pub fn single_pass_hybrid_u32_range_and_u8_match_grammar_with_offsets() -> Result[(), String] {
+    let mut rng = 0x9e3779b97f4a7c15u64
+    for tc in 0u64 .. 300 {
+        let width: u32 = int.truncate(tc % 33)
+        let mask: u64 = if width == 0 {
+            0u64
+        } else if width == 32 {
+            0xffffffffu64
+        } else {
+            (1u64 << int.widen(width)) - 1u64
+        }
+        let base = next_prng(mut rng) % 19
+        let tail = next_prng(mut rng) % 13
+        let mut slice: List[u32] = list.new()
+        let pattern = tc % 5
+        if pattern == 0 {
+            // Boundary lengths 0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65 constant runs.
+            let lens: List[u64] = [0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65]
+            let n = lens[next_prng(mut rng) % list.len(lens)]
+            let v: u32 = int.truncate(next_prng(mut rng) & mask)
+            for _ in 0u64 .. n {
+                list.push(mut slice, v)
+            }
+        } else if pattern == 1 {
+            // Alternating short runs near RLE/bitpack threshold.
+            let segs = 2 + next_prng(mut rng) % 14
+            for _ in 0u64 .. segs {
+                let run = 1 + next_prng(mut rng) % 24
+                let v: u32 = int.truncate(next_prng(mut rng) & mask)
+                for _ in 0u64 .. run {
+                    list.push(mut slice, v)
+                }
+            }
+        } else {
+            // Mixed random literals + medium/long constant runs.
+            let segs = 1 + next_prng(mut rng) % 12
+            for _ in 0u64 .. segs {
+                let r = next_prng(mut rng)
+                if r % 3 == 0 {
+                    let run = 1 + (r >> 3) % 140
+                    let v: u32 = int.truncate(next_prng(mut rng) & mask)
+                    for _ in 0u64 .. run {
+                        list.push(mut slice, v)
+                    }
+                } else {
+                    let lit = 1 + (r >> 3) % 33
+                    for _ in 0u64 .. lit {
+                        let v: u32 = int.truncate(next_prng(mut rng) & mask)
+                        list.push(mut slice, v)
+                    }
+                }
+            }
+        }
+        let count = list.len(slice)
+        let mut padded: List[u32] = list.with_capacity(base + count + tail)
+        for p in 0u64 .. base {
+            list.push(mut padded, int.truncate((p + 1) & mask))
+        }
+        for x in slice {
+            list.push(mut padded, x)
+        }
+        for t in 0u64 .. tail {
+            list.push(mut padded, int.truncate((t + 7) & mask))
+        }
+
+        let mut ranged: Bytes = list.new()
+        hybrid_u32_range(mut ranged, padded, base, count, width)
+        let mut direct: Bytes = list.new()
+        hybrid(mut direct, slice, width)
+        if ranged != direct {
+            return Error("hybrid_u32_range != hybrid for case \(tc) width=\(width) base=\(base)")
+        }
+        let sz_range = hybrid_u32_size_range(padded, base, count, width)
+        let sz_direct = hybrid_size(slice, width)
+        if list.len(ranged) != sz_range || sz_range != sz_direct {
+            return Error("hybrid_size mismatch for case \(tc) width=\(width)")
+        }
+        if count > 0 {
+            let Some(got_spec) = spec_decode(ranged, int.widen(width), count) else {
+                return Error("spec_decode failed for case \(tc) width=\(width)")
+            }
+            if !same_width_one(got_spec, slice) {
+                return Error("spec_decode mismatch for case \(tc) width=\(width)")
+            }
+            let got_dec = hybrid_decode(ranged, 0, list.len(ranged), int.widen(width), count)
+                ?=> |_| "hybrid_decode failed"
+            if !same_width_one(got_dec, slice) {
+                return Error("hybrid_decode mismatch for case \(tc) width=\(width)")
+            }
+        }
+        if width == 1 {
+            let mut padded8: Bytes = list.with_capacity(list.len(padded))
+            for x in padded {
+                list.push(mut padded8, int.truncate(x))
+            }
+            let mut out8: Bytes = list.new()
+            hybrid_u8(mut out8, padded8, base, count)
+            if out8 != ranged {
+                return Error("hybrid_u8 != hybrid_u32_range(width=1) for case \(tc) base=\(base)")
+            }
+        }
+    }
+    Ok(())
+}
