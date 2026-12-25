@@ -17,6 +17,7 @@ pkg_v1.Package(
         ("assemble.hirsel", "parquet"),
         ("typed.hirsel", "parquet"),
         ("parallel.hirsel", "parquet"),
+        ("pool.hirsel", "parquet"),
     ],
     dependencies: [
         (
@@ -64,6 +65,7 @@ pkg_v1.Package(
             ("laws/hybrid_laws.hirsel", "parquet"),
             ("laws/tier0_laws.hirsel", "parquet"),
             ("laws/fuzz_oracle_laws.hirsel", "parquet"),
+            ("laws/knockout5_laws.hirsel", "parquet"),
         ],
         root_limit: Some(268435456),
         grants: [Tasks, ReadOnlyDir("suite")],

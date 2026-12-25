@@ -155,14 +155,7 @@ fn run() -> Result[(), u8] {
         parquet.limits(),
         0u64,
         fn(g: parquet.ColumnGroup, _ctx: u64) -> u64 {
-            let n = parquet.group_rows(g)
-            let raw = parquet.col_raw_bytes(g, 1)
-            let mut sum = 0u64
-            for r in 0u64 .. n {
-                let a: u32 = list.word_le(raw, r * 4)
-                sum += int.widen(a)
-            }
-            sum
+            parquet.col_agg_u64(g, 1).sum
         },
     )
         ?=> |_| 18

@@ -960,6 +960,208 @@ pub fn write_columns(
     Ok(finish(take w))
 }
 
+/// Derives the writer `Column` schema for a checked read `Plan` on `f`.
+/// Fails with `Unsupported` if any projected field has no supported `Kind`.
+pub fn plan_columns(f: File, p: Plan) -> Result[List[Column], Fault] {
+    check_projection(f, p)?
+    let mut cols: List[Column] = list.with_capacity(list.len(p.columns))
+    for i in p.columns {
+        let field = f.fields[i]
+        let kind = readable(f, i)?
+        list.push(mut cols, Column(name: clone(field.name), kind, nullable: field.nullable))
+    }
+    Ok(take cols)
+}
+
+/// Appends a decoded `ColumnGroup` directly into `w` without transposing into
+/// `List[Cell]` or `ColumnInput`. Respects `g`'s row filter mask (dropping
+/// filtered-out rows) and preserves dictionary-encoded columns without
+/// re-hashing. Flushes any open row-pushed group first.
+pub fn push_decoded_group(mut w: Writer, g: ColumnGroup) -> Result[(), Fault] {
+    if w.cursor != 0 {
+        return Error(Shape("push_decoded_group inside a row"))
+    }
+    let n = list.len(w.columns)
+    if list.len(g.cols) != n || list.len(g.fields) != n {
+        return Error(Shape("column count mismatch: expected \(n), got \(list.len(g.cols))"))
+    }
+    for i in 0u64 .. n {
+        let col = w.columns[i]
+        let field = g.fields[i]
+        match field.kind {
+            Some(k) if k == col.kind => (),
+            _ => return Error(Incompatible(clone(col.name))),
+        }
+    }
+    let out_rows = if g.all_pass {
+        g.rows
+    } else {
+        group_surviving_rows(g)
+    }
+    if out_rows > 0x7fffffff {
+        return Error(Rejected(GroupRows))
+    }
+    if w.pending_rows > 0 {
+        finish_group(mut w)
+    }
+    if out_rows == 0 {
+        return Ok(())
+    }
+    if g.all_pass || out_rows == g.rows {
+        for i in 0u64 .. n {
+            if g.fields[i].nullable
+                && !w.columns[i].nullable
+                && colbuf_has_nulls(g.cols[i], g.rows) {
+                return Error(UnexpectedNull(clone(w.columns[i].name)))
+            }
+        }
+        let mut chunks: List[Chunk] = list.with_capacity(n)
+        for i in 0u64 .. n {
+            let chunk = write_chunk_colbuf(
+                mut w.out,
+                w.flushed,
+                w.columns[i],
+                g.cols[i],
+                g.rows,
+                mut w.compression,
+                mut w.page_buf,
+                mut w.zstd_buf,
+            )
+            list.push(mut chunks, take chunk)
+        }
+        list.push(mut w.groups, Group(rows: g.rows, chunks: take chunks))
+        w.total_rows += g.rows
+        return Ok(())
+    }
+    let mask = group_row_mask(g)
+    let mut compacted: List[ColBuf] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let cb = compact_colbuf(g.cols[i], mask, g.rows, out_rows)
+        if g.fields[i].nullable && !w.columns[i].nullable && colbuf_has_nulls(cb, out_rows) {
+            return Error(UnexpectedNull(clone(w.columns[i].name)))
+        }
+        list.push(mut compacted, take cb)
+    }
+    let mut chunks: List[Chunk] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let chunk = write_chunk_colbuf(
+            mut w.out,
+            w.flushed,
+            w.columns[i],
+            compacted[i],
+            out_rows,
+            mut w.compression,
+            mut w.page_buf,
+            mut w.zstd_buf,
+        )
+        list.push(mut chunks, take chunk)
+    }
+    list.push(mut w.groups, Group(rows: out_rows, chunks: take chunks))
+    w.total_rows += out_rows
+    Ok(())
+}
+
+/// Transcodes planned row groups directly from an opened Parquet `File` and
+/// its complete `data` buffer into a new Parquet file with `compression`.
+/// Streams one decoded `ColBuf` chunk at a time into the writer (zero row
+/// transposition, zero `ColumnInput` conversion, zero dictionary re-hashing,
+/// and zero repeated footer parsing).
+pub fn transcode(
+    f: File,
+    p: Plan,
+    data: Bytes,
+    compression: Compression,
+    notes: List[(String, String)],
+    l: Limits,
+) -> Result[Bytes, Fault] {
+    let cols = plan_columns(f, p)?
+    let mut max_rows = 1u64
+    for gi in p.groups {
+        if gi < list.len(f.groups) && f.groups[gi].rows > max_rows {
+            max_rows = f.groups[gi].rows
+        }
+    }
+    if max_rows > 0x7fffffff {
+        return Error(Rejected(GroupRows))
+    }
+    let mut w = writer(clone(cols), compression, max_rows) ?=> |e| Rejected(e)
+    for (k, v) in notes {
+        note(mut w, clone(k), clone(v))
+    }
+    if list.len(p.groups) == 0 {
+        return Ok(finish(take w))
+    }
+    let span_idx = build_span_index(f.size, list.len(data), [(0u64, f.size)])?
+    let mut zr = new_zstd_reuse()
+    if option.is_some(p.filter) {
+        let mut fields: List[Field] = list.with_capacity(list.len(p.decode))
+        for i in p.decode {
+            list.push(mut fields, clone(f.fields[i]))
+        }
+        for n in 0u64 .. list.len(p.groups) {
+            let Decoded(
+                cols: dcols,
+                all_pass,
+                row_mask,
+                kept: _,
+            ) = decode_staged_with_index(f, p, n, data, span_idx, l, mut zr)?
+            let index = p.groups[n]
+            let cg = make_column_group(
+                index,
+                f.groups[index].rows,
+                all_pass,
+                list.len(p.columns),
+                fields,
+                take dcols,
+                take row_mask,
+            )?
+            push_decoded_group(mut w, cg)?
+        }
+        return Ok(finish(take w))
+    }
+    let nc = list.len(p.columns)
+    for n in 0u64 .. list.len(p.groups) {
+        let Ranges(spans: _, mut work) = checked_ranges(f, p, n, l)?
+        let index = p.groups[n]
+        let rg = f.groups[index]
+        if rg.rows == 0 {
+            continue
+        }
+        let mut budget = l.group_bytes
+        let mut chunks: List[Chunk] = list.with_capacity(nc)
+        for k in 0u64 .. nc {
+            let fi = p.columns[k]
+            let info = rg.chunks[fi]
+            let pos = span_index_at(span_idx, info.offset, info.length)?
+            let raw_view = list.slice(data, pos, pos + info.length)
+            let cb = decode_chunk_buf(
+                raw_view,
+                f.fields[fi],
+                cols[k].kind,
+                info,
+                l,
+                mut budget,
+                mut work,
+                mut zr,
+            )?
+            let ck = write_chunk_colbuf(
+                mut w.out,
+                w.flushed,
+                w.columns[k],
+                cb,
+                rg.rows,
+                mut w.compression,
+                mut w.page_buf,
+                mut w.zstd_buf,
+            )
+            list.push(mut chunks, take ck)
+        }
+        list.push(mut w.groups, Group(rows: rg.rows, chunks: take chunks))
+        w.total_rows += rg.rows
+    }
+    Ok(finish(take w))
+}
+
 /// Completes the file and returns its unreleased bytes: the whole file, or the
 /// tail after the last `release`.
 pub fn finish(take w0: Writer) -> Bytes {

@@ -283,8 +283,14 @@ fn zstd_decode_reused(
     }
 }
 
-fn validate_dict_ids(ids: List[u32], width: u64, dlen: u64) -> Result[(), Fault] {
-    if list.len(ids) == 0 {
+fn validate_dict_ids_range(
+    ids: List[u32],
+    lo: u64,
+    hi: u64,
+    width: u64,
+    dlen: u64,
+) -> Result[(), Fault] {
+    if lo >= hi {
         return Ok(())
     }
     if dlen == 0 {
@@ -294,7 +300,8 @@ fn validate_dict_ids(ids: List[u32], width: u64, dlen: u64) -> Result[(), Fault]
         return Ok(())
     }
     let mut mx = 0u32
-    for id in ids {
+    for k in lo .. hi {
+        let id = ids[k]
         if id > mx {
             mx = id
         }
@@ -303,6 +310,10 @@ fn validate_dict_ids(ids: List[u32], width: u64, dlen: u64) -> Result[(), Fault]
         return Error(corrupt("dictionary index"))
     }
     Ok(())
+}
+
+fn validate_dict_ids(ids: List[u32], width: u64, dlen: u64) -> Result[(), Fault] {
+    validate_dict_ids_range(ids, 0u64, list.len(ids), width, dlen)
 }
 
 fn decompress_into(
@@ -415,13 +426,261 @@ fn hybrid_decode_u8(
             }
             let take_values = order.min(groups * 8, want)
             let full = take_values / 8
-            for g in 0u64 .. full {
+            let mut g = 0u64
+            let bit_mask: Simd[
+                u8,
+                16,
+            ] = simd
+                .from([
+                1u8,
+                2u8,
+                4u8,
+                8u8,
+                16u8,
+                32u8,
+                64u8,
+                128u8,
+                1u8,
+                2u8,
+                4u8,
+                8u8,
+                16u8,
+                32u8,
+                64u8,
+                128u8,
+            ])
+            let ones: Simd[u8, 16] = simd.splat(1u8)
+            let idx0: Simd[
+                u8,
+                16,
+            ] = simd
+                .from([
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                1u8,
+                1u8,
+                1u8,
+                1u8,
+                1u8,
+                1u8,
+                1u8,
+                1u8,
+            ])
+            let idx1: Simd[
+                u8,
+                16,
+            ] = simd
+                .from([
+                2u8,
+                2u8,
+                2u8,
+                2u8,
+                2u8,
+                2u8,
+                2u8,
+                2u8,
+                3u8,
+                3u8,
+                3u8,
+                3u8,
+                3u8,
+                3u8,
+                3u8,
+                3u8,
+            ])
+            let idx2: Simd[
+                u8,
+                16,
+            ] = simd
+                .from([
+                4u8,
+                4u8,
+                4u8,
+                4u8,
+                4u8,
+                4u8,
+                4u8,
+                4u8,
+                5u8,
+                5u8,
+                5u8,
+                5u8,
+                5u8,
+                5u8,
+                5u8,
+                5u8,
+            ])
+            let idx3: Simd[
+                u8,
+                16,
+            ] = simd
+                .from([
+                6u8,
+                6u8,
+                6u8,
+                6u8,
+                6u8,
+                6u8,
+                6u8,
+                6u8,
+                7u8,
+                7u8,
+                7u8,
+                7u8,
+                7u8,
+                7u8,
+                7u8,
+                7u8,
+            ])
+            let idx4: Simd[
+                u8,
+                16,
+            ] = simd
+                .from([
+                8u8,
+                8u8,
+                8u8,
+                8u8,
+                8u8,
+                8u8,
+                8u8,
+                8u8,
+                9u8,
+                9u8,
+                9u8,
+                9u8,
+                9u8,
+                9u8,
+                9u8,
+                9u8,
+            ])
+            let idx5: Simd[
+                u8,
+                16,
+            ] = simd
+                .from([
+                10u8,
+                10u8,
+                10u8,
+                10u8,
+                10u8,
+                10u8,
+                10u8,
+                10u8,
+                11u8,
+                11u8,
+                11u8,
+                11u8,
+                11u8,
+                11u8,
+                11u8,
+                11u8,
+            ])
+            let idx6: Simd[
+                u8,
+                16,
+            ] = simd
+                .from([
+                12u8,
+                12u8,
+                12u8,
+                12u8,
+                12u8,
+                12u8,
+                12u8,
+                12u8,
+                13u8,
+                13u8,
+                13u8,
+                13u8,
+                13u8,
+                13u8,
+                13u8,
+                13u8,
+            ])
+            let idx7: Simd[
+                u8,
+                16,
+            ] = simd
+                .from([
+                14u8,
+                14u8,
+                14u8,
+                14u8,
+                14u8,
+                14u8,
+                14u8,
+                14u8,
+                15u8,
+                15u8,
+                15u8,
+                15u8,
+                15u8,
+                15u8,
+                15u8,
+                15u8,
+            ])
+            while g + 16 <= full {
+                let raw: Simd[u8, 16] = list.lanes(b, at + g)
+                let w0: u64 = list.word_le(b, at + g)
+                let w1: u64 = list.word_le(b, at + g + 8)
+                set += int.widen(int.count_ones(w0)) + int.widen(int.count_ones(w1))
+                list.put_lanes(
+                    mut out,
+                    simd.eq(simd.swizzle(raw, idx0) & bit_mask, bit_mask) & ones,
+                    16,
+                )
+                list.put_lanes(
+                    mut out,
+                    simd.eq(simd.swizzle(raw, idx1) & bit_mask, bit_mask) & ones,
+                    16,
+                )
+                list.put_lanes(
+                    mut out,
+                    simd.eq(simd.swizzle(raw, idx2) & bit_mask, bit_mask) & ones,
+                    16,
+                )
+                list.put_lanes(
+                    mut out,
+                    simd.eq(simd.swizzle(raw, idx3) & bit_mask, bit_mask) & ones,
+                    16,
+                )
+                list.put_lanes(
+                    mut out,
+                    simd.eq(simd.swizzle(raw, idx4) & bit_mask, bit_mask) & ones,
+                    16,
+                )
+                list.put_lanes(
+                    mut out,
+                    simd.eq(simd.swizzle(raw, idx5) & bit_mask, bit_mask) & ones,
+                    16,
+                )
+                list.put_lanes(
+                    mut out,
+                    simd.eq(simd.swizzle(raw, idx6) & bit_mask, bit_mask) & ones,
+                    16,
+                )
+                list.put_lanes(
+                    mut out,
+                    simd.eq(simd.swizzle(raw, idx7) & bit_mask, bit_mask) & ones,
+                    16,
+                )
+                g += 16
+            }
+            while g < full {
                 let byte = b[at + g]
                 let x: u64 = int.widen(byte)
                 let spread = int.wrapping_mul(x, 0x0101010101010101u64) & 0x8040201008040201u64
                 let word = ((spread + 0x00406070787c7e7fu64) >> 7) & 0x0101010101010101u64
                 list.put_word_le(mut out, word)
                 set += int.widen(int.count_ones(byte))
+                g += 1
             }
             let rem = take_values - full * 8
             if rem != 0 {
@@ -436,6 +695,965 @@ fn hybrid_decode_u8(
         }
     }
     Ok(set)
+}
+
+fn extract_192(w0: u64, w1: u64, w2: u64, bit: u64, width: u64, mask: u64) -> u32 noalloc {
+    let val = if bit < 64 {
+        if bit + width <= 64 {
+            (w0 >> bit) & mask
+        } else {
+            ((w0 >> bit) | (w1 << (64 - bit))) & mask
+        }
+    } else if bit < 128 {
+        let s = bit - 64
+        if s + width <= 64 {
+            (w1 >> s) & mask
+        } else {
+            ((w1 >> s) | (w2 << (64 - s))) & mask
+        }
+    } else {
+        (w2 >> (bit - 128)) & mask
+    }
+    int.narrow(val)
+}
+
+fn extract_256(w0: u64, w1: u64, w2: u64, w3: u64, bit: u64, width: u64, mask: u64) -> u32 noalloc {
+    let val = if bit < 64 {
+        if bit + width <= 64 {
+            (w0 >> bit) & mask
+        } else {
+            ((w0 >> bit) | (w1 << (64 - bit))) & mask
+        }
+    } else if bit < 128 {
+        let s = bit - 64
+        if s + width <= 64 {
+            (w1 >> s) & mask
+        } else {
+            ((w1 >> s) | (w2 << (64 - s))) & mask
+        }
+    } else if bit < 192 {
+        let s = bit - 128
+        if s + width <= 64 {
+            (w2 >> s) & mask
+        } else {
+            ((w2 >> s) | (w3 << (64 - s))) & mask
+        }
+    } else {
+        (w3 >> (bit - 192)) & mask
+    }
+    int.narrow(val)
+}
+
+fn unpack8_group(b: Bytes, p: u64, width: u64, mask: u64) -> Simd[u32, 8] noalloc {
+    match width {
+        1 => {
+            let x: u32 = int.widen(b[p])
+            simd
+                .from([
+                x & 1u32,
+                (x >> 1) & 1u32,
+                (x >> 2) & 1u32,
+                (x >> 3) & 1u32,
+                (x >> 4) & 1u32,
+                (x >> 5) & 1u32,
+                (x >> 6) & 1u32,
+                (x >> 7) & 1u32,
+            ])
+        },
+        2 => {
+            let w16: u16 = list.word_le(b, p)
+            let x: u32 = int.widen(w16)
+            simd
+                .from([
+                x & 3u32,
+                (x >> 2) & 3u32,
+                (x >> 4) & 3u32,
+                (x >> 6) & 3u32,
+                (x >> 8) & 3u32,
+                (x >> 10) & 3u32,
+                (x >> 12) & 3u32,
+                (x >> 14) & 3u32,
+            ])
+        },
+        3 => {
+            let lo16: u16 = list.word_le(b, p)
+            let x: u32 = int.widen(lo16) | (int.widen(b[p + 2]) << 16)
+            simd
+                .from([
+                x & 7u32,
+                (x >> 3) & 7u32,
+                (x >> 6) & 7u32,
+                (x >> 9) & 7u32,
+                (x >> 12) & 7u32,
+                (x >> 15) & 7u32,
+                (x >> 18) & 7u32,
+                (x >> 21) & 7u32,
+            ])
+        },
+        4 => {
+            let x: u32 = list.word_le(b, p)
+            simd
+                .from([
+                x & 15u32,
+                (x >> 4) & 15u32,
+                (x >> 8) & 15u32,
+                (x >> 12) & 15u32,
+                (x >> 16) & 15u32,
+                (x >> 20) & 15u32,
+                (x >> 24) & 15u32,
+                (x >> 28) & 15u32,
+            ])
+        },
+        5 => {
+            let lo32: u32 = list.word_le(b, p)
+            let hi32: u32 = list.word_le(b, p + 1)
+            let w: u64 = int.widen(lo32) | (int.widen(hi32) << 8)
+            simd
+                .from([
+                int.narrow(w & 0x1fu64),
+                int.narrow((w >> 5) & 0x1fu64),
+                int.narrow((w >> 10) & 0x1fu64),
+                int.narrow((w >> 15) & 0x1fu64),
+                int.narrow((w >> 20) & 0x1fu64),
+                int.narrow((w >> 25) & 0x1fu64),
+                int.narrow((w >> 30) & 0x1fu64),
+                int.narrow((w >> 35) & 0x1fu64),
+            ])
+        },
+        6 => {
+            let lo32: u32 = list.word_le(b, p)
+            let hi32: u32 = list.word_le(b, p + 2)
+            let w: u64 = int.widen(lo32) | (int.widen(hi32) << 16)
+            simd
+                .from([
+                int.narrow(w & 0x3fu64),
+                int.narrow((w >> 6) & 0x3fu64),
+                int.narrow((w >> 12) & 0x3fu64),
+                int.narrow((w >> 18) & 0x3fu64),
+                int.narrow((w >> 24) & 0x3fu64),
+                int.narrow((w >> 30) & 0x3fu64),
+                int.narrow((w >> 36) & 0x3fu64),
+                int.narrow((w >> 42) & 0x3fu64),
+            ])
+        },
+        7 => {
+            let lo32: u32 = list.word_le(b, p)
+            let hi32: u32 = list.word_le(b, p + 3)
+            let w: u64 = int.widen(lo32) | (int.widen(hi32) << 24)
+            simd
+                .from([
+                int.narrow(w & 0x7fu64),
+                int.narrow((w >> 7) & 0x7fu64),
+                int.narrow((w >> 14) & 0x7fu64),
+                int.narrow((w >> 21) & 0x7fu64),
+                int.narrow((w >> 28) & 0x7fu64),
+                int.narrow((w >> 35) & 0x7fu64),
+                int.narrow((w >> 42) & 0x7fu64),
+                int.narrow((w >> 49) & 0x7fu64),
+            ])
+        },
+        8 => {
+            let w: u64 = list.word_le(b, p)
+            simd
+                .from([
+                int.narrow(w & 0xffu64),
+                int.narrow((w >> 8) & 0xffu64),
+                int.narrow((w >> 16) & 0xffu64),
+                int.narrow((w >> 24) & 0xffu64),
+                int.narrow((w >> 32) & 0xffu64),
+                int.narrow((w >> 40) & 0xffu64),
+                int.narrow((w >> 48) & 0xffu64),
+                int.narrow((w >> 56) & 0xffu64),
+            ])
+        },
+        9 => {
+            let lo: u64 = list.word_le(b, p)
+            let hi: u64 = int.widen(b[p + 8])
+            simd
+                .from([
+                int.narrow(lo & 0x1ffu64),
+                int.narrow((lo >> 9) & 0x1ffu64),
+                int.narrow((lo >> 18) & 0x1ffu64),
+                int.narrow((lo >> 27) & 0x1ffu64),
+                int.narrow((lo >> 36) & 0x1ffu64),
+                int.narrow((lo >> 45) & 0x1ffu64),
+                int.narrow((lo >> 54) & 0x1ffu64),
+                int.narrow(((lo >> 63) | (hi << 1)) & 0x1ffu64),
+            ])
+        },
+        10 => {
+            let lo: u64 = list.word_le(b, p)
+            let hi16: u16 = list.word_le(b, p + 8)
+            let hi: u64 = int.widen(hi16)
+            simd
+                .from([
+                int.narrow(lo & 0x3ffu64),
+                int.narrow((lo >> 10) & 0x3ffu64),
+                int.narrow((lo >> 20) & 0x3ffu64),
+                int.narrow((lo >> 30) & 0x3ffu64),
+                int.narrow((lo >> 40) & 0x3ffu64),
+                int.narrow((lo >> 50) & 0x3ffu64),
+                int.narrow(((lo >> 60) | (hi << 4)) & 0x3ffu64),
+                int.narrow((hi >> 6) & 0x3ffu64),
+            ])
+        },
+        11 => {
+            let lo: u64 = list.word_le(b, p)
+            let hi_raw: u64 = list.word_le(b, p + 3)
+            let hi: u64 = hi_raw >> 40
+            simd
+                .from([
+                int.narrow(lo & 0x7ffu64),
+                int.narrow((lo >> 11) & 0x7ffu64),
+                int.narrow((lo >> 22) & 0x7ffu64),
+                int.narrow((lo >> 33) & 0x7ffu64),
+                int.narrow((lo >> 44) & 0x7ffu64),
+                int.narrow(((lo >> 55) | (hi << 9)) & 0x7ffu64),
+                int.narrow((hi >> 2) & 0x7ffu64),
+                int.narrow((hi >> 13) & 0x7ffu64),
+            ])
+        },
+        12 => {
+            let lo: u64 = list.word_le(b, p)
+            let hi32: u32 = list.word_le(b, p + 8)
+            let hi: u64 = int.widen(hi32)
+            simd
+                .from([
+                int.narrow(lo & 0xfffu64),
+                int.narrow((lo >> 12) & 0xfffu64),
+                int.narrow((lo >> 24) & 0xfffu64),
+                int.narrow((lo >> 36) & 0xfffu64),
+                int.narrow((lo >> 48) & 0xfffu64),
+                int.narrow(((lo >> 60) | (hi << 4)) & 0xfffu64),
+                int.narrow((hi >> 8) & 0xfffu64),
+                int.narrow((hi >> 20) & 0xfffu64),
+            ])
+        },
+        13 => {
+            let lo: u64 = list.word_le(b, p)
+            let hi_raw: u64 = list.word_le(b, p + 5)
+            let hi: u64 = hi_raw >> 24
+            simd
+                .from([
+                int.narrow(lo & 0x1fffu64),
+                int.narrow((lo >> 13) & 0x1fffu64),
+                int.narrow((lo >> 26) & 0x1fffu64),
+                int.narrow((lo >> 39) & 0x1fffu64),
+                int.narrow(((lo >> 52) | (hi << 12)) & 0x1fffu64),
+                int.narrow((hi >> 1) & 0x1fffu64),
+                int.narrow((hi >> 14) & 0x1fffu64),
+                int.narrow((hi >> 27) & 0x1fffu64),
+            ])
+        },
+        14 => {
+            let lo: u64 = list.word_le(b, p)
+            let hi_raw: u64 = list.word_le(b, p + 6)
+            let hi: u64 = hi_raw >> 16
+            simd
+                .from([
+                int.narrow(lo & 0x3fffu64),
+                int.narrow((lo >> 14) & 0x3fffu64),
+                int.narrow((lo >> 28) & 0x3fffu64),
+                int.narrow((lo >> 42) & 0x3fffu64),
+                int.narrow(((lo >> 56) | (hi << 8)) & 0x3fffu64),
+                int.narrow((hi >> 6) & 0x3fffu64),
+                int.narrow((hi >> 20) & 0x3fffu64),
+                int.narrow((hi >> 34) & 0x3fffu64),
+            ])
+        },
+        15 => {
+            let lo: u64 = list.word_le(b, p)
+            let hi_raw: u64 = list.word_le(b, p + 7)
+            let hi: u64 = hi_raw >> 8
+            simd
+                .from([
+                int.narrow(lo & 0x7fffu64),
+                int.narrow((lo >> 15) & 0x7fffu64),
+                int.narrow((lo >> 30) & 0x7fffu64),
+                int.narrow((lo >> 45) & 0x7fffu64),
+                int.narrow(((lo >> 60) | (hi << 4)) & 0x7fffu64),
+                int.narrow((hi >> 11) & 0x7fffu64),
+                int.narrow((hi >> 26) & 0x7fffu64),
+                int.narrow((hi >> 41) & 0x7fffu64),
+            ])
+        },
+        16 => {
+            let lo: u64 = list.word_le(b, p)
+            let hi: u64 = list.word_le(b, p + 8)
+            simd
+                .from([
+                int.narrow(lo & 0xffffu64),
+                int.narrow((lo >> 16) & 0xffffu64),
+                int.narrow((lo >> 32) & 0xffffu64),
+                int.narrow((lo >> 48) & 0xffffu64),
+                int.narrow(hi & 0xffffu64),
+                int.narrow((hi >> 16) & 0xffffu64),
+                int.narrow((hi >> 32) & 0xffffu64),
+                int.narrow((hi >> 48) & 0xffffu64),
+            ])
+        },
+        17 => {
+            let w0: u64 = list.word_le(b, p)
+            let w1: u64 = list.word_le(b, p + 8)
+            let w2: u64 = int.widen(b[p + 16])
+            simd
+                .from([
+                int.narrow(w0 & 0x1ffffu64),
+                int.narrow((w0 >> 17) & 0x1ffffu64),
+                int.narrow((w0 >> 34) & 0x1ffffu64),
+                int.narrow(((w0 >> 51) | (w1 << 13)) & 0x1ffffu64),
+                int.narrow((w1 >> 4) & 0x1ffffu64),
+                int.narrow((w1 >> 21) & 0x1ffffu64),
+                int.narrow((w1 >> 38) & 0x1ffffu64),
+                int.narrow(((w1 >> 55) | (w2 << 9)) & 0x1ffffu64),
+            ])
+        },
+        18 => {
+            let w0: u64 = list.word_le(b, p)
+            let w1: u64 = list.word_le(b, p + 8)
+            let w2_16: u16 = list.word_le(b, p + 16)
+            let w2: u64 = int.widen(w2_16)
+            simd
+                .from([
+                int.narrow(w0 & 0x3ffffu64),
+                int.narrow((w0 >> 18) & 0x3ffffu64),
+                int.narrow((w0 >> 36) & 0x3ffffu64),
+                int.narrow(((w0 >> 54) | (w1 << 10)) & 0x3ffffu64),
+                int.narrow((w1 >> 8) & 0x3ffffu64),
+                int.narrow((w1 >> 26) & 0x3ffffu64),
+                int.narrow((w1 >> 44) & 0x3ffffu64),
+                int.narrow(((w1 >> 62) | (w2 << 2)) & 0x3ffffu64),
+            ])
+        },
+        19 => {
+            let w0: u64 = list.word_le(b, p)
+            let w1: u64 = list.word_le(b, p + 8)
+            let w2_raw: u64 = list.word_le(b, p + 11)
+            let w2: u64 = w2_raw >> 40
+            simd
+                .from([
+                int.narrow(w0 & 0x7ffffu64),
+                int.narrow((w0 >> 19) & 0x7ffffu64),
+                int.narrow((w0 >> 38) & 0x7ffffu64),
+                int.narrow(((w0 >> 57) | (w1 << 7)) & 0x7ffffu64),
+                int.narrow((w1 >> 12) & 0x7ffffu64),
+                int.narrow((w1 >> 31) & 0x7ffffu64),
+                int.narrow(((w1 >> 50) | (w2 << 14)) & 0x7ffffu64),
+                int.narrow((w2 >> 5) & 0x7ffffu64),
+            ])
+        },
+        20 => {
+            let w0: u64 = list.word_le(b, p)
+            let w1: u64 = list.word_le(b, p + 8)
+            let w2_32: u32 = list.word_le(b, p + 16)
+            let w2: u64 = int.widen(w2_32)
+            simd
+                .from([
+                int.narrow(w0 & 0xfffffu64),
+                int.narrow((w0 >> 20) & 0xfffffu64),
+                int.narrow((w0 >> 40) & 0xfffffu64),
+                int.narrow(((w0 >> 60) | (w1 << 4)) & 0xfffffu64),
+                int.narrow((w1 >> 16) & 0xfffffu64),
+                int.narrow((w1 >> 36) & 0xfffffu64),
+                int.narrow(((w1 >> 56) | (w2 << 8)) & 0xfffffu64),
+                int.narrow((w2 >> 12) & 0xfffffu64),
+            ])
+        },
+        24 => {
+            let w0: u64 = list.word_le(b, p)
+            let w1: u64 = list.word_le(b, p + 8)
+            let w2: u64 = list.word_le(b, p + 16)
+            simd
+                .from([
+                int.narrow(w0 & 0xffffffu64),
+                int.narrow((w0 >> 24) & 0xffffffu64),
+                int.narrow(((w0 >> 48) | (w1 << 16)) & 0xffffffu64),
+                int.narrow((w1 >> 8) & 0xffffffu64),
+                int.narrow((w1 >> 32) & 0xffffffu64),
+                int.narrow(((w1 >> 56) | (w2 << 8)) & 0xffffffu64),
+                int.narrow((w2 >> 16) & 0xffffffu64),
+                int.narrow((w2 >> 40) & 0xffffffu64),
+            ])
+        },
+        32 => {
+            let w0: u64 = list.word_le(b, p)
+            let w1: u64 = list.word_le(b, p + 8)
+            let w2: u64 = list.word_le(b, p + 16)
+            let w3: u64 = list.word_le(b, p + 24)
+            simd
+                .from([
+                int.narrow(w0 & 0xffffffffu64),
+                int.narrow((w0 >> 32) & 0xffffffffu64),
+                int.narrow(w1 & 0xffffffffu64),
+                int.narrow((w1 >> 32) & 0xffffffffu64),
+                int.narrow(w2 & 0xffffffffu64),
+                int.narrow((w2 >> 32) & 0xffffffffu64),
+                int.narrow(w3 & 0xffffffffu64),
+                int.narrow((w3 >> 32) & 0xffffffffu64),
+            ])
+        },
+        _ => if width < 24 {
+            let w0: u64 = list.word_le(b, p)
+            let w1: u64 = list.word_le(b, p + 8)
+            let w2_raw: u64 = list.word_le(b, p + (width - 8))
+            let w2: u64 = w2_raw >> (8 * (24 - width))
+            simd
+                .from([
+                extract_192(w0, w1, w2, 0, width, mask),
+                extract_192(w0, w1, w2, width, width, mask),
+                extract_192(w0, w1, w2, width * 2, width, mask),
+                extract_192(w0, w1, w2, width * 3, width, mask),
+                extract_192(w0, w1, w2, width * 4, width, mask),
+                extract_192(w0, w1, w2, width * 5, width, mask),
+                extract_192(w0, w1, w2, width * 6, width, mask),
+                extract_192(w0, w1, w2, width * 7, width, mask),
+            ])
+        } else {
+            let w0: u64 = list.word_le(b, p)
+            let w1: u64 = list.word_le(b, p + 8)
+            let w2: u64 = list.word_le(b, p + 16)
+            let w3_raw: u64 = list.word_le(b, p + (width - 8))
+            let w3: u64 = w3_raw >> (8 * (32 - width))
+            simd
+                .from([
+                extract_256(w0, w1, w2, w3, 0, width, mask),
+                extract_256(w0, w1, w2, w3, width, width, mask),
+                extract_256(w0, w1, w2, w3, width * 2, width, mask),
+                extract_256(w0, w1, w2, w3, width * 3, width, mask),
+                extract_256(w0, w1, w2, w3, width * 4, width, mask),
+                extract_256(w0, w1, w2, w3, width * 5, width, mask),
+                extract_256(w0, w1, w2, w3, width * 6, width, mask),
+                extract_256(w0, w1, w2, w3, width * 7, width, mask),
+            ])
+        },
+    }
+}
+
+fn unpack_bitpacked_run(
+    b: Bytes,
+    at: u64,
+    width: u64,
+    mask: u64,
+    take_values: u64,
+    mut out: List[u32],
+) {
+    let full = take_values / 8
+    let rem = take_values - full * 8
+    let mut p = at
+    match width {
+        1 => for _ in 0u64 .. full {
+            let x: u32 = int.widen(b[p])
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                x & 1u32,
+                (x >> 1) & 1u32,
+                (x >> 2) & 1u32,
+                (x >> 3) & 1u32,
+                (x >> 4) & 1u32,
+                (x >> 5) & 1u32,
+                (x >> 6) & 1u32,
+                (x >> 7) & 1u32,
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 1
+        },
+        2 => for _ in 0u64 .. full {
+            let w16: u16 = list.word_le(b, p)
+            let x: u32 = int.widen(w16)
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                x & 3u32,
+                (x >> 2) & 3u32,
+                (x >> 4) & 3u32,
+                (x >> 6) & 3u32,
+                (x >> 8) & 3u32,
+                (x >> 10) & 3u32,
+                (x >> 12) & 3u32,
+                (x >> 14) & 3u32,
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 2
+        },
+        3 => for _ in 0u64 .. full {
+            let lo16: u16 = list.word_le(b, p)
+            let x: u32 = int.widen(lo16) | (int.widen(b[p + 2]) << 16)
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                x & 7u32,
+                (x >> 3) & 7u32,
+                (x >> 6) & 7u32,
+                (x >> 9) & 7u32,
+                (x >> 12) & 7u32,
+                (x >> 15) & 7u32,
+                (x >> 18) & 7u32,
+                (x >> 21) & 7u32,
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 3
+        },
+        4 => for _ in 0u64 .. full {
+            let x: u32 = list.word_le(b, p)
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                x & 15u32,
+                (x >> 4) & 15u32,
+                (x >> 8) & 15u32,
+                (x >> 12) & 15u32,
+                (x >> 16) & 15u32,
+                (x >> 20) & 15u32,
+                (x >> 24) & 15u32,
+                (x >> 28) & 15u32,
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 4
+        },
+        5 => for _ in 0u64 .. full {
+            let lo32: u32 = list.word_le(b, p)
+            let hi32: u32 = list.word_le(b, p + 1)
+            let w: u64 = int.widen(lo32) | (int.widen(hi32) << 8)
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(w & 0x1fu64),
+                int.narrow((w >> 5) & 0x1fu64),
+                int.narrow((w >> 10) & 0x1fu64),
+                int.narrow((w >> 15) & 0x1fu64),
+                int.narrow((w >> 20) & 0x1fu64),
+                int.narrow((w >> 25) & 0x1fu64),
+                int.narrow((w >> 30) & 0x1fu64),
+                int.narrow((w >> 35) & 0x1fu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 5
+        },
+        6 => for _ in 0u64 .. full {
+            let lo32: u32 = list.word_le(b, p)
+            let hi32: u32 = list.word_le(b, p + 2)
+            let w: u64 = int.widen(lo32) | (int.widen(hi32) << 16)
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(w & 0x3fu64),
+                int.narrow((w >> 6) & 0x3fu64),
+                int.narrow((w >> 12) & 0x3fu64),
+                int.narrow((w >> 18) & 0x3fu64),
+                int.narrow((w >> 24) & 0x3fu64),
+                int.narrow((w >> 30) & 0x3fu64),
+                int.narrow((w >> 36) & 0x3fu64),
+                int.narrow((w >> 42) & 0x3fu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 6
+        },
+        7 => for _ in 0u64 .. full {
+            let lo32: u32 = list.word_le(b, p)
+            let hi32: u32 = list.word_le(b, p + 3)
+            let w: u64 = int.widen(lo32) | (int.widen(hi32) << 24)
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(w & 0x7fu64),
+                int.narrow((w >> 7) & 0x7fu64),
+                int.narrow((w >> 14) & 0x7fu64),
+                int.narrow((w >> 21) & 0x7fu64),
+                int.narrow((w >> 28) & 0x7fu64),
+                int.narrow((w >> 35) & 0x7fu64),
+                int.narrow((w >> 42) & 0x7fu64),
+                int.narrow((w >> 49) & 0x7fu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 7
+        },
+        8 => for _ in 0u64 .. full {
+            let w: u64 = list.word_le(b, p)
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(w & 0xffu64),
+                int.narrow((w >> 8) & 0xffu64),
+                int.narrow((w >> 16) & 0xffu64),
+                int.narrow((w >> 24) & 0xffu64),
+                int.narrow((w >> 32) & 0xffu64),
+                int.narrow((w >> 40) & 0xffu64),
+                int.narrow((w >> 48) & 0xffu64),
+                int.narrow((w >> 56) & 0xffu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 8
+        },
+        9 => for _ in 0u64 .. full {
+            let lo: u64 = list.word_le(b, p)
+            let hi: u64 = int.widen(b[p + 8])
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(lo & 0x1ffu64),
+                int.narrow((lo >> 9) & 0x1ffu64),
+                int.narrow((lo >> 18) & 0x1ffu64),
+                int.narrow((lo >> 27) & 0x1ffu64),
+                int.narrow((lo >> 36) & 0x1ffu64),
+                int.narrow((lo >> 45) & 0x1ffu64),
+                int.narrow((lo >> 54) & 0x1ffu64),
+                int.narrow(((lo >> 63) | (hi << 1)) & 0x1ffu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 9
+        },
+        10 => for _ in 0u64 .. full {
+            let lo: u64 = list.word_le(b, p)
+            let hi16: u16 = list.word_le(b, p + 8)
+            let hi: u64 = int.widen(hi16)
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(lo & 0x3ffu64),
+                int.narrow((lo >> 10) & 0x3ffu64),
+                int.narrow((lo >> 20) & 0x3ffu64),
+                int.narrow((lo >> 30) & 0x3ffu64),
+                int.narrow((lo >> 40) & 0x3ffu64),
+                int.narrow((lo >> 50) & 0x3ffu64),
+                int.narrow(((lo >> 60) | (hi << 4)) & 0x3ffu64),
+                int.narrow((hi >> 6) & 0x3ffu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 10
+        },
+        11 => for _ in 0u64 .. full {
+            let lo: u64 = list.word_le(b, p)
+            let hi_raw: u64 = list.word_le(b, p + 3)
+            let hi: u64 = hi_raw >> 40
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(lo & 0x7ffu64),
+                int.narrow((lo >> 11) & 0x7ffu64),
+                int.narrow((lo >> 22) & 0x7ffu64),
+                int.narrow((lo >> 33) & 0x7ffu64),
+                int.narrow((lo >> 44) & 0x7ffu64),
+                int.narrow(((lo >> 55) | (hi << 9)) & 0x7ffu64),
+                int.narrow((hi >> 2) & 0x7ffu64),
+                int.narrow((hi >> 13) & 0x7ffu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 11
+        },
+        12 => for _ in 0u64 .. full {
+            let lo: u64 = list.word_le(b, p)
+            let hi32: u32 = list.word_le(b, p + 8)
+            let hi: u64 = int.widen(hi32)
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(lo & 0xfffu64),
+                int.narrow((lo >> 12) & 0xfffu64),
+                int.narrow((lo >> 24) & 0xfffu64),
+                int.narrow((lo >> 36) & 0xfffu64),
+                int.narrow((lo >> 48) & 0xfffu64),
+                int.narrow(((lo >> 60) | (hi << 4)) & 0xfffu64),
+                int.narrow((hi >> 8) & 0xfffu64),
+                int.narrow((hi >> 20) & 0xfffu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 12
+        },
+        13 => for _ in 0u64 .. full {
+            let lo: u64 = list.word_le(b, p)
+            let hi_raw: u64 = list.word_le(b, p + 5)
+            let hi: u64 = hi_raw >> 24
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(lo & 0x1fffu64),
+                int.narrow((lo >> 13) & 0x1fffu64),
+                int.narrow((lo >> 26) & 0x1fffu64),
+                int.narrow((lo >> 39) & 0x1fffu64),
+                int.narrow(((lo >> 52) | (hi << 12)) & 0x1fffu64),
+                int.narrow((hi >> 1) & 0x1fffu64),
+                int.narrow((hi >> 14) & 0x1fffu64),
+                int.narrow((hi >> 27) & 0x1fffu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 13
+        },
+        14 => for _ in 0u64 .. full {
+            let lo: u64 = list.word_le(b, p)
+            let hi_raw: u64 = list.word_le(b, p + 6)
+            let hi: u64 = hi_raw >> 16
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(lo & 0x3fffu64),
+                int.narrow((lo >> 14) & 0x3fffu64),
+                int.narrow((lo >> 28) & 0x3fffu64),
+                int.narrow((lo >> 42) & 0x3fffu64),
+                int.narrow(((lo >> 56) | (hi << 8)) & 0x3fffu64),
+                int.narrow((hi >> 6) & 0x3fffu64),
+                int.narrow((hi >> 20) & 0x3fffu64),
+                int.narrow((hi >> 34) & 0x3fffu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 14
+        },
+        15 => for _ in 0u64 .. full {
+            let lo: u64 = list.word_le(b, p)
+            let hi_raw: u64 = list.word_le(b, p + 7)
+            let hi: u64 = hi_raw >> 8
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(lo & 0x7fffu64),
+                int.narrow((lo >> 15) & 0x7fffu64),
+                int.narrow((lo >> 30) & 0x7fffu64),
+                int.narrow((lo >> 45) & 0x7fffu64),
+                int.narrow(((lo >> 60) | (hi << 4)) & 0x7fffu64),
+                int.narrow((hi >> 11) & 0x7fffu64),
+                int.narrow((hi >> 26) & 0x7fffu64),
+                int.narrow((hi >> 41) & 0x7fffu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 15
+        },
+        16 => for _ in 0u64 .. full {
+            let lo: u64 = list.word_le(b, p)
+            let hi: u64 = list.word_le(b, p + 8)
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(lo & 0xffffu64),
+                int.narrow((lo >> 16) & 0xffffu64),
+                int.narrow((lo >> 32) & 0xffffu64),
+                int.narrow((lo >> 48) & 0xffffu64),
+                int.narrow(hi & 0xffffu64),
+                int.narrow((hi >> 16) & 0xffffu64),
+                int.narrow((hi >> 32) & 0xffffu64),
+                int.narrow((hi >> 48) & 0xffffu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 16
+        },
+        17 => for _ in 0u64 .. full {
+            let w0: u64 = list.word_le(b, p)
+            let w1: u64 = list.word_le(b, p + 8)
+            let w2: u64 = int.widen(b[p + 16])
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(w0 & 0x1ffffu64),
+                int.narrow((w0 >> 17) & 0x1ffffu64),
+                int.narrow((w0 >> 34) & 0x1ffffu64),
+                int.narrow(((w0 >> 51) | (w1 << 13)) & 0x1ffffu64),
+                int.narrow((w1 >> 4) & 0x1ffffu64),
+                int.narrow((w1 >> 21) & 0x1ffffu64),
+                int.narrow((w1 >> 38) & 0x1ffffu64),
+                int.narrow(((w1 >> 55) | (w2 << 9)) & 0x1ffffu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 17
+        },
+        18 => for _ in 0u64 .. full {
+            let w0: u64 = list.word_le(b, p)
+            let w1: u64 = list.word_le(b, p + 8)
+            let w2_16: u16 = list.word_le(b, p + 16)
+            let w2: u64 = int.widen(w2_16)
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(w0 & 0x3ffffu64),
+                int.narrow((w0 >> 18) & 0x3ffffu64),
+                int.narrow((w0 >> 36) & 0x3ffffu64),
+                int.narrow(((w0 >> 54) | (w1 << 10)) & 0x3ffffu64),
+                int.narrow((w1 >> 8) & 0x3ffffu64),
+                int.narrow((w1 >> 26) & 0x3ffffu64),
+                int.narrow((w1 >> 44) & 0x3ffffu64),
+                int.narrow(((w1 >> 62) | (w2 << 2)) & 0x3ffffu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 18
+        },
+        19 => for _ in 0u64 .. full {
+            let w0: u64 = list.word_le(b, p)
+            let w1: u64 = list.word_le(b, p + 8)
+            let w2_raw: u64 = list.word_le(b, p + 11)
+            let w2: u64 = w2_raw >> 40
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(w0 & 0x7ffffu64),
+                int.narrow((w0 >> 19) & 0x7ffffu64),
+                int.narrow((w0 >> 38) & 0x7ffffu64),
+                int.narrow(((w0 >> 57) | (w1 << 7)) & 0x7ffffu64),
+                int.narrow((w1 >> 12) & 0x7ffffu64),
+                int.narrow((w1 >> 31) & 0x7ffffu64),
+                int.narrow(((w1 >> 50) | (w2 << 14)) & 0x7ffffu64),
+                int.narrow((w2 >> 5) & 0x7ffffu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 19
+        },
+        20 => for _ in 0u64 .. full {
+            let w0: u64 = list.word_le(b, p)
+            let w1: u64 = list.word_le(b, p + 8)
+            let w2_32: u32 = list.word_le(b, p + 16)
+            let w2: u64 = int.widen(w2_32)
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(w0 & 0xfffffu64),
+                int.narrow((w0 >> 20) & 0xfffffu64),
+                int.narrow((w0 >> 40) & 0xfffffu64),
+                int.narrow(((w0 >> 60) | (w1 << 4)) & 0xfffffu64),
+                int.narrow((w1 >> 16) & 0xfffffu64),
+                int.narrow((w1 >> 36) & 0xfffffu64),
+                int.narrow(((w1 >> 56) | (w2 << 8)) & 0xfffffu64),
+                int.narrow((w2 >> 12) & 0xfffffu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 20
+        },
+        24 => for _ in 0u64 .. full {
+            let w0: u64 = list.word_le(b, p)
+            let w1: u64 = list.word_le(b, p + 8)
+            let w2: u64 = list.word_le(b, p + 16)
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(w0 & 0xffffffu64),
+                int.narrow((w0 >> 24) & 0xffffffu64),
+                int.narrow(((w0 >> 48) | (w1 << 16)) & 0xffffffu64),
+                int.narrow((w1 >> 8) & 0xffffffu64),
+                int.narrow((w1 >> 32) & 0xffffffu64),
+                int.narrow(((w1 >> 56) | (w2 << 8)) & 0xffffffu64),
+                int.narrow((w2 >> 16) & 0xffffffu64),
+                int.narrow((w2 >> 40) & 0xffffffu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 24
+        },
+        32 => for _ in 0u64 .. full {
+            let w0: u64 = list.word_le(b, p)
+            let w1: u64 = list.word_le(b, p + 8)
+            let w2: u64 = list.word_le(b, p + 16)
+            let w3: u64 = list.word_le(b, p + 24)
+            let v: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                int.narrow(w0 & 0xffffffffu64),
+                int.narrow((w0 >> 32) & 0xffffffffu64),
+                int.narrow(w1 & 0xffffffffu64),
+                int.narrow((w1 >> 32) & 0xffffffffu64),
+                int.narrow(w2 & 0xffffffffu64),
+                int.narrow((w2 >> 32) & 0xffffffffu64),
+                int.narrow(w3 & 0xffffffffu64),
+                int.narrow((w3 >> 32) & 0xffffffffu64),
+            ])
+            list.put_lanes(mut out, v, 8)
+            p += 32
+        },
+        _ => if width < 24 {
+            let shift_hi = 8 * (24 - width)
+            let off_hi = width - 8
+            for _ in 0u64 .. full {
+                let w0: u64 = list.word_le(b, p)
+                let w1: u64 = list.word_le(b, p + 8)
+                let w2_raw: u64 = list.word_le(b, p + off_hi)
+                let w2: u64 = w2_raw >> shift_hi
+                let v: Simd[
+                    u32,
+                    8,
+                ] = simd
+                    .from([
+                    extract_192(w0, w1, w2, 0, width, mask),
+                    extract_192(w0, w1, w2, width, width, mask),
+                    extract_192(w0, w1, w2, width * 2, width, mask),
+                    extract_192(w0, w1, w2, width * 3, width, mask),
+                    extract_192(w0, w1, w2, width * 4, width, mask),
+                    extract_192(w0, w1, w2, width * 5, width, mask),
+                    extract_192(w0, w1, w2, width * 6, width, mask),
+                    extract_192(w0, w1, w2, width * 7, width, mask),
+                ])
+                list.put_lanes(mut out, v, 8)
+                p += width
+            }
+        } else {
+            let shift_hi = 8 * (32 - width)
+            let off_hi = width - 8
+            for _ in 0u64 .. full {
+                let w0: u64 = list.word_le(b, p)
+                let w1: u64 = list.word_le(b, p + 8)
+                let w2: u64 = list.word_le(b, p + 16)
+                let w3_raw: u64 = list.word_le(b, p + off_hi)
+                let w3: u64 = w3_raw >> shift_hi
+                let v: Simd[
+                    u32,
+                    8,
+                ] = simd
+                    .from([
+                    extract_256(w0, w1, w2, w3, 0, width, mask),
+                    extract_256(w0, w1, w2, w3, width, width, mask),
+                    extract_256(w0, w1, w2, w3, width * 2, width, mask),
+                    extract_256(w0, w1, w2, w3, width * 3, width, mask),
+                    extract_256(w0, w1, w2, w3, width * 4, width, mask),
+                    extract_256(w0, w1, w2, w3, width * 5, width, mask),
+                    extract_256(w0, w1, w2, w3, width * 6, width, mask),
+                    extract_256(w0, w1, w2, w3, width * 7, width, mask),
+                ])
+                list.put_lanes(mut out, v, 8)
+                p += width
+            }
+        },
+    }
+    if rem != 0 {
+        let v = unpack8_group(b, p, width, mask)
+        list.put_lanes(mut out, v, rem)
+    }
 }
 
 // Appends `count` values of the RLE/bit-packed hybrid in `b[start..end]` to `out`.
@@ -522,177 +1740,7 @@ fn hybrid_decode_into(
                 return Error(Truncated)
             }
             let span = groups * width
-            if width == 1 {
-                let full = take_values / 8
-                for g in 0u64 .. full {
-                    let byte: u32 = int.widen(b[at + g])
-                    list.push(mut out, byte & 1)
-                    list.push(mut out, (byte >> 1) & 1)
-                    list.push(mut out, (byte >> 2) & 1)
-                    list.push(mut out, (byte >> 3) & 1)
-                    list.push(mut out, (byte >> 4) & 1)
-                    list.push(mut out, (byte >> 5) & 1)
-                    list.push(mut out, (byte >> 6) & 1)
-                    list.push(mut out, (byte >> 7) & 1)
-                }
-                let rem = take_values - full * 8
-                if rem != 0 {
-                    let byte: u32 = int.widen(b[at + full])
-                    for j in 0u64 .. rem {
-                        list.push(mut out, (byte >> int.narrow(j)) & 1)
-                    }
-                }
-            } else if width <= 8 {
-                let full = take_values / 8
-                let mut p = at
-                for _ in 0u64 .. full {
-                    let w: u64 = if p + 8 <= end {
-                        list.word_le(b, p)
-                    } else {
-                        let mut tmp = 0u64
-                        for j in 0u64 .. width {
-                            tmp |= int.widen(b[p + j]) << (8 * j)
-                        }
-                        tmp
-                    }
-                    list.push(mut out, int.narrow(w & mask))
-                    list.push(mut out, int.narrow((w >> width) & mask))
-                    list.push(mut out, int.narrow((w >> (width * 2)) & mask))
-                    list.push(mut out, int.narrow((w >> (width * 3)) & mask))
-                    list.push(mut out, int.narrow((w >> (width * 4)) & mask))
-                    list.push(mut out, int.narrow((w >> (width * 5)) & mask))
-                    list.push(mut out, int.narrow((w >> (width * 6)) & mask))
-                    list.push(mut out, int.narrow((w >> (width * 7)) & mask))
-                    p += width
-                }
-                let rem = take_values - full * 8
-                if rem != 0 {
-                    let mut w = 0u64
-                    for j in 0u64 .. width {
-                        w |= int.widen(b[p + j]) << (8 * j)
-                    }
-                    for j in 0u64 .. rem {
-                        list.push(mut out, int.narrow((w >> (width * j)) & mask))
-                    }
-                }
-            } else if width == 10 {
-                let full = take_values / 8
-                let mut p = at
-                for _ in 0u64 .. full {
-                    let lo: u64 = list.word_le(b, p)
-                    let hi16: u16 = list.word_le(b, p + 8)
-                    let hi: u64 = int.widen(hi16)
-                    list.push(mut out, int.narrow(lo & 0x3ffu64))
-                    list.push(mut out, int.narrow((lo >> 10) & 0x3ffu64))
-                    list.push(mut out, int.narrow((lo >> 20) & 0x3ffu64))
-                    list.push(mut out, int.narrow((lo >> 30) & 0x3ffu64))
-                    list.push(mut out, int.narrow((lo >> 40) & 0x3ffu64))
-                    list.push(mut out, int.narrow((lo >> 50) & 0x3ffu64))
-                    list.push(mut out, int.narrow(((lo >> 60) | (hi << 4)) & 0x3ffu64))
-                    list.push(mut out, int.narrow((hi >> 6) & 0x3ffu64))
-                    p += 10
-                }
-                let rem = take_values - full * 8
-                if rem != 0 {
-                    let lo: u64 = list.word_le(b, p)
-                    let hi16: u16 = list.word_le(b, p + 8)
-                    let hi: u64 = int.widen(hi16)
-                    let mut bit = 0u64
-                    for _ in 0u64 .. rem {
-                        let val = if bit + 10 <= 64 {
-                            (lo >> bit) & 0x3ffu64
-                        } else if bit >= 64 {
-                            (hi >> (bit - 64)) & 0x3ffu64
-                        } else {
-                            ((lo >> bit) | (hi << (64 - bit))) & 0x3ffu64
-                        }
-                        list.push(mut out, int.narrow(val))
-                        bit += 10
-                    }
-                }
-            } else if width == 16 {
-                let full = take_values / 8
-                let mut p = at
-                for _ in 0u64 .. full {
-                    let lo: u64 = list.word_le(b, p)
-                    let hi: u64 = list.word_le(b, p + 8)
-                    list.push(mut out, int.narrow(lo & 0xffffu64))
-                    list.push(mut out, int.narrow((lo >> 16) & 0xffffu64))
-                    list.push(mut out, int.narrow((lo >> 32) & 0xffffu64))
-                    list.push(mut out, int.narrow((lo >> 48) & 0xffffu64))
-                    list.push(mut out, int.narrow(hi & 0xffffu64))
-                    list.push(mut out, int.narrow((hi >> 16) & 0xffffu64))
-                    list.push(mut out, int.narrow((hi >> 32) & 0xffffu64))
-                    list.push(mut out, int.narrow((hi >> 48) & 0xffffu64))
-                    p += 16
-                }
-                let rem = take_values - full * 8
-                for j in 0u64 .. rem {
-                    let v16: u16 = list.word_le(b, p + j * 2)
-                    list.push(mut out, int.widen(v16))
-                }
-            } else if width <= 15 {
-                let full = take_values / 8
-                let mut p = at
-                let hi_bytes = width - 8
-                for _ in 0u64 .. full {
-                    let lo: u64 = list.word_le(b, p)
-                    let hi: u64 = if p + 16 <= end {
-                        list.word_le(b, p + 8)
-                    } else {
-                        let mut tmp = 0u64
-                        for j in 0u64 .. hi_bytes {
-                            tmp |= int.widen(b[p + 8 + j]) << (8 * j)
-                        }
-                        tmp
-                    }
-                    let mut bit = 0u64
-                    for _ in 0u64 .. 8 {
-                        let val = if bit + width <= 64 {
-                            (lo >> bit) & mask
-                        } else if bit >= 64 {
-                            (hi >> (bit - 64)) & mask
-                        } else {
-                            ((lo >> bit) | (hi << (64 - bit))) & mask
-                        }
-                        list.push(mut out, int.narrow(val))
-                        bit += width
-                    }
-                    p += width
-                }
-                let rem = take_values - full * 8
-                if rem != 0 {
-                    let lo: u64 = list.word_le(b, p)
-                    let mut hi = 0u64
-                    for j in 0u64 .. hi_bytes {
-                        hi |= int.widen(b[p + 8 + j]) << (8 * j)
-                    }
-                    let mut bit = 0u64
-                    for _ in 0u64 .. rem {
-                        let val = if bit + width <= 64 {
-                            (lo >> bit) & mask
-                        } else if bit >= 64 {
-                            (hi >> (bit - 64)) & mask
-                        } else {
-                            ((lo >> bit) | (hi << (64 - bit))) & mask
-                        }
-                        list.push(mut out, int.narrow(val))
-                        bit += width
-                    }
-                }
-            } else {
-                for i in 0u64 .. take_values {
-                    let bit = i * width
-                    let mut word = 0u64
-                    let first = bit / 8
-                    let last = (bit + width + 7) / 8
-                    for j in first .. last {
-                        word |= int.widen(b[at + j]) << (8 * (j - first))
-                    }
-                    let x: u32 = int.narrow((word >> (bit % 8)) & mask)
-                    list.push(mut out, x)
-                }
-            }
+            unpack_bitpacked_run(b, at, width, mask, take_values, mut out)
             at += span
         }
     }
@@ -733,7 +1781,9 @@ const NULL_ID: u32 = 0xffffffffu32
 
 type ColBuf =
     BufRaw32(Bytes, Bytes, Kind)
+    | BufDict32(List[u32], List[u32], Kind)
     | BufRaw64(Bytes, Bytes, Kind)
+    | BufDict64(List[u64], List[u32], Kind)
     | BufBool(Bytes, Bytes)
     | BufVar(Bytes, List[u64], Bytes, bool)
     | BufDictVar(Bytes, List[u64], List[u32], bool)
@@ -806,6 +1856,7 @@ fn parse_var_entries(
     mut data: Bytes,
     mut offsets: List[u64],
 ) -> Result[(), Fault] {
+    let base_data = list.len(data)
     let mut at = start
     list.reserve(mut offsets, count)
     for _ in 0u64 .. count {
@@ -818,13 +1869,15 @@ fn parse_var_entries(
         if n > end - payload_at {
             return Error(Truncated)
         }
-        if is_text
-            && !option.is_some(string.view_utf8(list.slice(body, payload_at, payload_at + n))) {
+        let next_at = payload_at + n
+        if is_text && !option.is_some(string.view_utf8(list.slice(body, payload_at, next_at))) {
             return Error(Corrupt(joined("invalid UTF-8 in ", name)))
         }
-        list.append(mut data, list.slice(body, at, payload_at + n))
-        list.push(mut offsets, list.len(data))
-        at = payload_at + n
+        list.push(mut offsets, base_data + (next_at - start))
+        at = next_at
+    }
+    if at > start {
+        list.append(mut data, list.slice(body, start, at))
     }
     Ok(())
 }
@@ -1165,6 +2218,52 @@ fn empty_col_buf(kind: Kind) -> ColBuf {
     }
 }
 
+fn apply_dict_match_ids(
+    ids: List[u32],
+    id_base: u64,
+    count: u64,
+    decoded: u64,
+    dict_match: Bytes,
+    use_mask: bool,
+    mut mask: Bytes,
+    mut kept: u64,
+) {
+    if !use_mask {
+        let mut dropped = 0u64
+        for j in 0u64 .. count {
+            let m = dict_match[int.widen(ids[id_base + j])]
+            mask[decoded + j] = m
+            dropped += int.widen(1u8 - m)
+        }
+        kept -= dropped
+    } else {
+        let mut j = 0u64
+        while j + 8 <= count {
+            let mw: u64 = list.word_le(mask, decoded + j)
+            if mw == 0u64 {
+                j += 8
+                continue
+            }
+            for k in 0u64 .. 8 {
+                let r = decoded + j + k
+                if mask[r] != 0u8 && dict_match[int.widen(ids[id_base + j + k])] == 0u8 {
+                    mask[r] = 0u8
+                    kept -= 1
+                }
+            }
+            j += 8
+        }
+        while j < count {
+            let r = decoded + j
+            if mask[r] != 0u8 && dict_match[int.widen(ids[id_base + j])] == 0u8 {
+                mask[r] = 0u8
+                kept -= 1
+            }
+            j += 1
+        }
+    }
+}
+
 fn decode_chunk_raw32(
     chunk: Bytes,
     field: Field,
@@ -1185,19 +2284,22 @@ fn decode_chunk_raw32(
     let init_rows = order.min(rows, order.max(list.len(chunk) * 8, 256u64))
     let has_preds = list.len(col_preds) > 0
     let null_ok = !has_preds || terms_allow_null(col_preds)
-    let mut raw: Bytes = if materialize_col {
-        list.with_capacity(init_rows * 4)
-    } else {
-        list.new()
-    }
-    let mut valid: Bytes = if materialize_col && field.nullable {
-        list.with_capacity(init_rows)
-    } else {
-        list.new()
-    }
+    let mut raw: Bytes = list.new()
+    let mut valid: Bytes = list.new()
+    let mut raw_reserved = false
     let mut dict: List[u32] = list.new()
+    let mut orig_dict_len = 0u64
+    let mut lazy_dict = false
+    let mut dict_raw_off = 0u64
+    let mut dict_raw_len = 0u64
+    let mut dict_raw_buf: Bytes = list.new()
+    let full_width32 = match kind {
+        Int(32) | Uint(32) | Float => true,
+        _ => false,
+    }
     let mut dict_match: Bytes = list.new()
     let mut any_dict_match = true
+    let mut out_ids: List[u32] = list.new()
     let mut has_dict = false
     let mut any_unapplied_page = false
     let mut decoded = 0u64
@@ -1206,7 +2308,7 @@ fn decode_chunk_raw32(
     let end = list.len(chunk)
     let mut page_buf: Bytes = list.new()
     let mut present: Bytes = list.new()
-    let mut ids: List[u32] = list.new()
+    let mut tmp_ids: List[u32] = list.new()
     while decoded < rows {
         if at >= end {
             return Error(Truncated)
@@ -1230,6 +2332,7 @@ fn decode_chunk_raw32(
         if h.stored > end - at {
             return Error(Truncated)
         }
+        let page_start = at
         let stored: View[Bytes] = list.slice(chunk, at, at + h.stored)
         at += h.stored
         match h.kind {
@@ -1255,16 +2358,61 @@ fn decode_chunk_raw32(
                 if h.values > list.len(body) / 4 {
                     return Error(Truncated)
                 }
-                list.reserve(mut dict, h.values)
-                for k in 0u64 .. h.values {
-                    let w: u32 = list.word_le(body, k * 4)
-                    validate_word32(w, kind, field.name)?
-                    list.push(mut dict, w)
+                if h.values >= 0xffffffffu64 {
+                    return Error(Over("page_bytes"))
+                }
+                orig_dict_len = h.values
+                if full_width32
+                    && use_mask
+                    && !has_preds
+                    && materialize_col
+                    && h.values > 1024
+                    && kept * 8 < rows {
+                    lazy_dict = true
+                    if info.codec == 0 {
+                        dict_raw_off = page_start
+                        dict_raw_len = h.plain
+                    } else {
+                        dict_raw_buf = replace(mut page_buf, list.new())
+                    }
+                    list.reserve(mut dict, order.min(kept, init_rows))
+                } else if full_width32 {
+                    list.reserve(mut dict, h.values)
+                    let mut k = 0u64
+                    while k + 8 <= h.values {
+                        let p = k * 4
+                        let w0: u32 = list.word_le(body, p)
+                        let w1: u32 = list.word_le(body, p + 4)
+                        let w2: u32 = list.word_le(body, p + 8)
+                        let w3: u32 = list.word_le(body, p + 12)
+                        let w4: u32 = list.word_le(body, p + 16)
+                        let w5: u32 = list.word_le(body, p + 20)
+                        let w6: u32 = list.word_le(body, p + 24)
+                        let w7: u32 = list.word_le(body, p + 28)
+                        let v: Simd[u32, 8] = simd.from([w0, w1, w2, w3, w4, w5, w6, w7])
+                        list.put_lanes(mut dict, v, 8)
+                        k += 8
+                    }
+                    while k < h.values {
+                        let w: u32 = list.word_le(body, k * 4)
+                        list.push(mut dict, w)
+                        k += 1
+                    }
+                } else {
+                    list.reserve(mut dict, h.values)
+                    for k in 0u64 .. h.values {
+                        let w: u32 = list.word_le(body, k * 4)
+                        validate_word32(w, kind, field.name)?
+                        list.push(mut dict, w)
+                    }
                 }
                 if has_preds {
                     let (take dm, any) = build_dict_match_u32(dict, kind, col_preds)
                     dict_match = take dm
                     any_dict_match = any
+                }
+                if materialize_col {
+                    list.reserve(mut out_ids, init_rows)
                 }
                 has_dict = true
             },
@@ -1293,9 +2441,20 @@ fn decode_chunk_raw32(
                         zero_mask_range(mut mask, mut kept, decoded, h.values)
                     }
                     if materialize_col {
-                        list.fill(mut raw, h.values * 4, 0u8)
-                        if field.nullable {
-                            list.fill(mut valid, h.values, 0u8)
+                        if has_dict {
+                            list.fill(mut out_ids, h.values, NULL_ID)
+                        } else {
+                            if !raw_reserved {
+                                list.reserve(mut raw, init_rows * 4)
+                                if field.nullable {
+                                    list.reserve(mut valid, init_rows)
+                                }
+                                raw_reserved = true
+                            }
+                            list.fill(mut raw, h.values * 4, 0u8)
+                            if field.nullable {
+                                list.fill(mut valid, h.values, 0u8)
+                            }
                         }
                     }
                     decoded += h.values
@@ -1304,13 +2463,18 @@ fn decode_chunk_raw32(
                 }
                 let data_plain = h.plain - lead
                 let need_decomp = info.codec != 0 && (h.kind == DataV1 || h.compressed)
-                // Direct decompress into `raw` for non-nullable PLAIN pages!
-                if materialize_col
+                // Direct decompress into `raw` for non-nullable PLAIN pages when no dictionary!
+                if !has_dict
+                    && materialize_col
                     && !field.nullable
                     && h.encoding == 0
                     && data_plain % 4 == 0
                     && data_plain / 4 == h.values {
                     check_page_nulls(field, h, h.values, h.values)?
+                    if !raw_reserved {
+                        list.reserve(mut raw, init_rows * 4)
+                        raw_reserved = true
+                    }
                     let before = list.len(raw)
                     if need_decomp {
                         decompress_into(
@@ -1349,153 +2513,46 @@ fn decode_chunk_raw32(
                 list.clear(mut present)
                 let (start, set) = decode_levels_for_page(field, h, levels_view, body, mut present)?
                 let bend = list.len(body)
-                if materialize_col && field.nullable {
-                    list.append(mut valid, present)
-                }
-                match h.encoding {
-                    0 => {
-                        if set > (bend - start) / 4 {
-                            return Error(Truncated)
-                        }
-                        if !materialize_col && has_preds {
-                            if !field.nullable {
-                                validate_raw32(body, start, set, kind, field.name)?
-                                for j in 0u64 .. h.values {
-                                    let r = decoded + j
-                                    if mask[r] != 0u8 {
-                                        let w: u32 = list.word_le(body, start + j * 4)
-                                        if !eval_terms_u32(w, kind, col_preds) {
-                                            mask[r] = 0u8
-                                            kept -= 1
-                                        }
+                if has_dict {
+                    match h.encoding {
+                        2 | 8 => {
+                            if lazy_dict {
+                                list.clear(mut tmp_ids)
+                                let mut width = 0u64
+                                if set > 0 {
+                                    if start >= bend {
+                                        return Error(Truncated)
                                     }
+                                    width = int.widen(body[start])
+                                    hybrid_decode_into(
+                                        body,
+                                        start + 1,
+                                        bend,
+                                        width,
+                                        set,
+                                        mut tmp_ids,
+                                    )?
                                 }
-                            } else {
-                                let mut pos = start
-                                for j in 0u64 .. h.values {
-                                    let r = decoded + j
-                                    if present[j] == 1 {
-                                        let w: u32 = list.word_le(body, pos)
-                                        validate_word32(w, kind, field.name)?
-                                        pos += 4
-                                        if mask[r] != 0u8 && !eval_terms_u32(w, kind, col_preds) {
-                                            mask[r] = 0u8
-                                            kept -= 1
-                                        }
-                                    } else if mask[r] != 0u8 && !null_ok {
-                                        mask[r] = 0u8
-                                        kept -= 1
-                                    }
+                                validate_dict_ids_range(
+                                    tmp_ids,
+                                    0u64,
+                                    list.len(tmp_ids),
+                                    width,
+                                    orig_dict_len,
+                                )?
+                                let max_add = order.min(set, kept)
+                                if max_add >= 0xffffffffu64
+                                    || list.len(dict) >= 0xffffffffu64 - max_add {
+                                    return Error(Over("page_bytes"))
                                 }
-                            }
-                        } else {
-                            if !field.nullable || set == h.values {
-                                let before = list.len(raw)
-                                list.append(mut raw, list.slice(body, start, start + set * 4))
-                                validate_raw32(raw, before, set, kind, field.name)?
-                            } else {
-                                let mut pos = start
-                                for p in present {
-                                    if p == 1 {
-                                        let w: u32 = list.word_le(body, pos)
-                                        validate_word32(w, kind, field.name)?
-                                        list.put_word_le(mut raw, w)
-                                        pos += 4
-                                    } else {
-                                        list.put_word_le(mut raw, 0u32)
-                                    }
-                                }
-                            }
-                            if has_preds {
-                                any_unapplied_page = true
-                            }
-                        }
-                    },
-                    2 | 8 => {
-                        if !has_dict {
-                            return Error(corrupt("dictionary-encoded page without a dictionary"))
-                        }
-                        list.clear(mut ids)
-                        let mut width = 0u64
-                        if set > 0 {
-                            if start >= bend {
-                                return Error(Truncated)
-                            }
-                            width = int.widen(body[start])
-                            hybrid_decode_into(body, start + 1, bend, width, set, mut ids)?
-                        }
-                        validate_dict_ids(ids, width, list.len(dict))?
-                        if has_preds {
-                            if !field.nullable {
-                                if materialize_col {
-                                    let base = list.len(raw)
-                                    list.fill(mut raw, h.values * 4, 0u8)
-                                    if !use_mask {
-                                        let mut dropped = 0u64
-                                        for j in 0u64 .. h.values {
-                                            let idx: u64 = int.widen(ids[j])
-                                            let m = dict_match[idx]
-                                            mask[decoded + j] = m
-                                            if m != 0u8 {
-                                                list.set_word_le(mut raw, base + j * 4, dict[idx])
-                                            } else {
-                                                dropped += 1
-                                            }
-                                        }
-                                        kept -= dropped
-                                    } else {
-                                        let mut j = 0u64
-                                        while j + 8 <= h.values {
-                                            let mw: u64 = list.word_le(mask, decoded + j)
-                                            if mw == 0u64 {
-                                                j += 8
-                                                continue
-                                            }
-                                            for k in 0u64 .. 8 {
-                                                let r = decoded + j + k
-                                                if mask[r] != 0u8 {
-                                                    let idx: u64 = int.widen(ids[j + k])
-                                                    if dict_match[idx] == 0u8 {
-                                                        mask[r] = 0u8
-                                                        kept -= 1
-                                                    } else {
-                                                        list.set_word_le(
-                                                            mut raw,
-                                                            base + (j + k) * 4,
-                                                            dict[idx],
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                            j += 8
-                                        }
-                                        while j < h.values {
-                                            let r = decoded + j
-                                            if mask[r] != 0u8 {
-                                                let idx: u64 = int.widen(ids[j])
-                                                if dict_match[idx] == 0u8 {
-                                                    mask[r] = 0u8
-                                                    kept -= 1
-                                                } else {
-                                                    list.set_word_le(
-                                                        mut raw,
-                                                        base + j * 4,
-                                                        dict[idx],
-                                                    )
-                                                }
-                                            }
-                                            j += 1
-                                        }
-                                    }
-                                } else if !use_mask {
-                                    let mut dropped = 0u64
-                                    for j in 0u64 .. h.values {
-                                        let m = dict_match[int.widen(ids[j])]
-                                        mask[decoded + j] = m
-                                        dropped += int.widen(1u8 - m)
-                                    }
-                                    kept -= dropped
+                                let dict_bytes: View[Bytes] = if list.len(dict_raw_buf) > 0 {
+                                    list.slice(dict_raw_buf, 0, list.len(dict_raw_buf))
                                 } else {
+                                    list.slice(chunk, dict_raw_off, dict_raw_off + dict_raw_len)
+                                }
+                                let base_out = list.len(out_ids)
+                                list.fill(mut out_ids, h.values, NULL_ID)
+                                if !field.nullable || set == h.values {
                                     let mut j = 0u64
                                     while j + 8 <= h.values {
                                         let mw: u64 = list.word_le(mask, decoded + j)
@@ -1503,136 +2560,378 @@ fn decode_chunk_raw32(
                                             j += 8
                                             continue
                                         }
-                                        for k in 0u64 .. 8 {
-                                            let r = decoded + j + k
-                                            if mask[r] != 0u8
-                                                && dict_match[int.widen(ids[j + k])] == 0u8 {
-                                                mask[r] = 0u8
-                                                kept -= 1
+                                        for q in 0u64 .. 8 {
+                                            let jq = j + q
+                                            if mask[decoded + jq] != 0u8 {
+                                                let orig_id: u64 = int.widen(tmp_ids[jq])
+                                                let w: u32 = list.word_le(dict_bytes, orig_id * 4)
+                                                let nid = list.len(dict)
+                                                list.push(mut dict, w)
+                                                out_ids[base_out + jq] = int.narrow(nid)
                                             }
                                         }
                                         j += 8
                                     }
                                     while j < h.values {
-                                        let r = decoded + j
-                                        if mask[r] != 0u8 && dict_match[int.widen(ids[j])] == 0u8 {
-                                            mask[r] = 0u8
-                                            kept -= 1
+                                        if mask[decoded + j] != 0u8 {
+                                            let orig_id: u64 = int.widen(tmp_ids[j])
+                                            let w: u32 = list.word_le(dict_bytes, orig_id * 4)
+                                            let nid = list.len(dict)
+                                            list.push(mut dict, w)
+                                            out_ids[base_out + j] = int.narrow(nid)
                                         }
                                         j += 1
                                     }
-                                }
-                            } else if materialize_col {
-                                let base = list.len(raw)
-                                list.fill(mut raw, h.values * 4, 0u8)
-                                let mut next = 0u64
-                                for j in 0u64 .. h.values {
-                                    let r = decoded + j
-                                    if present[j] == 1 {
-                                        let idx: u64 = int.widen(ids[next])
-                                        next += 1
-                                        if mask[r] != 0u8 {
-                                            if dict_match[idx] == 0u8 {
-                                                mask[r] = 0u8
-                                                kept -= 1
-                                            } else {
-                                                list.set_word_le(mut raw, base + j * 4, dict[idx])
+                                } else {
+                                    let mut next = 0u64
+                                    for j in 0u64 .. h.values {
+                                        if present[j] == 1 {
+                                            let orig_id: u64 = int.widen(tmp_ids[next])
+                                            next += 1
+                                            if mask[decoded + j] != 0u8 {
+                                                let w: u32 = list.word_le(dict_bytes, orig_id * 4)
+                                                let nid = list.len(dict)
+                                                list.push(mut dict, w)
+                                                out_ids[base_out + j] = int.narrow(nid)
                                             }
                                         }
-                                    } else if mask[r] != 0u8 && !null_ok {
-                                        mask[r] = 0u8
-                                        kept -= 1
                                     }
                                 }
+                            } else if materialize_col && (!field.nullable || set == h.values) {
+                                let before = list.len(out_ids)
+                                let mut width = 0u64
+                                if set > 0 {
+                                    if start >= bend {
+                                        return Error(Truncated)
+                                    }
+                                    width = int.widen(body[start])
+                                    hybrid_decode_into(
+                                        body,
+                                        start + 1,
+                                        bend,
+                                        width,
+                                        set,
+                                        mut out_ids,
+                                    )?
+                                }
+                                validate_dict_ids_range(
+                                    out_ids,
+                                    before,
+                                    list.len(out_ids),
+                                    width,
+                                    orig_dict_len,
+                                )?
+                                if has_preds {
+                                    apply_dict_match_ids(
+                                        out_ids,
+                                        before,
+                                        h.values,
+                                        decoded,
+                                        dict_match,
+                                        use_mask,
+                                        mut mask,
+                                        mut kept,
+                                    )
+                                }
                             } else {
-                                let mut next = 0u64
-                                for j in 0u64 .. h.values {
-                                    let r = decoded + j
-                                    if present[j] == 1 {
-                                        let idx: u64 = int.widen(ids[next])
-                                        next += 1
-                                        if mask[r] != 0u8 && dict_match[idx] == 0u8 {
-                                            mask[r] = 0u8
-                                            kept -= 1
+                                list.clear(mut tmp_ids)
+                                let mut width = 0u64
+                                if set > 0 {
+                                    if start >= bend {
+                                        return Error(Truncated)
+                                    }
+                                    width = int.widen(body[start])
+                                    hybrid_decode_into(
+                                        body,
+                                        start + 1,
+                                        bend,
+                                        width,
+                                        set,
+                                        mut tmp_ids,
+                                    )?
+                                }
+                                validate_dict_ids_range(
+                                    tmp_ids,
+                                    0u64,
+                                    list.len(tmp_ids),
+                                    width,
+                                    orig_dict_len,
+                                )?
+                                if materialize_col {
+                                    let mut next = 0u64
+                                    for j in 0u64 .. h.values {
+                                        let r = decoded + j
+                                        if present[j] == 1 {
+                                            let id = tmp_ids[next]
+                                            next += 1
+                                            list.push(mut out_ids, id)
+                                            if has_preds
+                                                && mask[r] != 0u8
+                                                && dict_match[int.widen(id)] == 0u8 {
+                                                mask[r] = 0u8
+                                                kept -= 1
+                                            }
+                                        } else {
+                                            list.push(mut out_ids, NULL_ID)
+                                            if has_preds && mask[r] != 0u8 && !null_ok {
+                                                mask[r] = 0u8
+                                                kept -= 1
+                                            }
                                         }
-                                    } else if mask[r] != 0u8 && !null_ok {
-                                        mask[r] = 0u8
-                                        kept -= 1
+                                    }
+                                } else if has_preds {
+                                    if !field.nullable || set == h.values {
+                                        apply_dict_match_ids(
+                                            tmp_ids,
+                                            0u64,
+                                            h.values,
+                                            decoded,
+                                            dict_match,
+                                            use_mask,
+                                            mut mask,
+                                            mut kept,
+                                        )
+                                    } else {
+                                        let mut next = 0u64
+                                        for j in 0u64 .. h.values {
+                                            let r = decoded + j
+                                            if present[j] == 1 {
+                                                let idx: u64 = int.widen(tmp_ids[next])
+                                                next += 1
+                                                if mask[r] != 0u8 && dict_match[idx] == 0u8 {
+                                                    mask[r] = 0u8
+                                                    kept -= 1
+                                                }
+                                            } else if mask[r] != 0u8 && !null_ok {
+                                                mask[r] = 0u8
+                                                kept -= 1
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        } else if use_mask {
-                            let base = list.len(raw)
-                            list.fill(mut raw, h.values * 4, 0u8)
-                            if !field.nullable {
-                                let mut j = 0u64
-                                while j + 8 <= h.values {
-                                    let mw: u64 = list.word_le(mask, decoded + j)
-                                    if mw == 0u64 {
-                                        j += 8
-                                        continue
-                                    }
-                                    for k in 0u64 .. 8 {
-                                        if mask[decoded + j + k] != 0u8 {
-                                            list.set_word_le(
-                                                mut raw,
-                                                base + (j + k) * 4,
-                                                dict[int.widen(ids[j + k])],
-                                            )
+                        },
+                        0 => {
+                            if set > (bend - start) / 4 {
+                                return Error(Truncated)
+                            }
+                            validate_raw32(body, start, set, kind, field.name)?
+                            if !materialize_col {
+                                if has_preds {
+                                    if !field.nullable || set == h.values {
+                                        for j in 0u64 .. h.values {
+                                            let r = decoded + j
+                                            if mask[r] != 0u8 {
+                                                let w: u32 = list.word_le(body, start + j * 4)
+                                                if !eval_terms_u32(w, kind, col_preds) {
+                                                    mask[r] = 0u8
+                                                    kept -= 1
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        let mut pos = start
+                                        for j in 0u64 .. h.values {
+                                            let r = decoded + j
+                                            if present[j] == 1 {
+                                                let w: u32 = list.word_le(body, pos)
+                                                pos += 4
+                                                if mask[r] != 0u8
+                                                    && !eval_terms_u32(w, kind, col_preds) {
+                                                    mask[r] = 0u8
+                                                    kept -= 1
+                                                }
+                                            } else if mask[r] != 0u8 && !null_ok {
+                                                mask[r] = 0u8
+                                                kept -= 1
+                                            }
                                         }
                                     }
-                                    j += 8
                                 }
-                                while j < h.values {
-                                    if mask[decoded + j] != 0u8 {
-                                        list.set_word_le(
-                                            mut raw,
-                                            base + j * 4,
-                                            dict[int.widen(ids[j])],
-                                        )
+                            } else if use_mask && !has_preds {
+                                if set >= 0xffffffffu64 || list.len(dict) >= 0xffffffffu64 - set {
+                                    return Error(Over("page_bytes"))
+                                }
+                                let base_out = list.len(out_ids)
+                                list.fill(mut out_ids, h.values, NULL_ID)
+                                if !field.nullable || set == h.values {
+                                    let mut j = 0u64
+                                    while j + 8 <= h.values {
+                                        let mw: u64 = list.word_le(mask, decoded + j)
+                                        if mw == 0u64 {
+                                            j += 8
+                                            continue
+                                        }
+                                        for q in 0u64 .. 8 {
+                                            let jq = j + q
+                                            if mask[decoded + jq] != 0u8 {
+                                                let id = list.len(dict)
+                                                let w: u32 = list.word_le(body, start + jq * 4)
+                                                list.push(mut dict, w)
+                                                out_ids[base_out + jq] = int.narrow(id)
+                                            }
+                                        }
+                                        j += 8
                                     }
-                                    j += 1
+                                    while j < h.values {
+                                        if mask[decoded + j] != 0u8 {
+                                            let id = list.len(dict)
+                                            let w: u32 = list.word_le(body, start + j * 4)
+                                            list.push(mut dict, w)
+                                            out_ids[base_out + j] = int.narrow(id)
+                                        }
+                                        j += 1
+                                    }
+                                } else {
+                                    let mut pos = start
+                                    for j in 0u64 .. h.values {
+                                        if present[j] == 1 {
+                                            if mask[decoded + j] != 0u8 {
+                                                let id = list.len(dict)
+                                                let w: u32 = list.word_le(body, pos)
+                                                list.push(mut dict, w)
+                                                out_ids[base_out + j] = int.narrow(id)
+                                            }
+                                            pos += 4
+                                        }
+                                    }
                                 }
                             } else {
-                                let mut next = 0u64
-                                for j in 0u64 .. h.values {
-                                    if present[j] == 1 {
-                                        let idx: u64 = int.widen(ids[next])
-                                        next += 1
-                                        if mask[decoded + j] != 0u8 {
-                                            list.set_word_le(mut raw, base + j * 4, dict[idx])
+                                let base_id = list.len(dict)
+                                if set >= 0xffffffffu64 || base_id >= 0xffffffffu64 - set {
+                                    return Error(Over("page_bytes"))
+                                }
+                                list.reserve(mut dict, set)
+                                for k in 0u64 .. set {
+                                    let w: u32 = list.word_le(body, start + k * 4)
+                                    list.push(mut dict, w)
+                                }
+                                if !field.nullable || set == h.values {
+                                    for k in 0u64 .. set {
+                                        let idx = base_id + k
+                                        list.push(mut out_ids, int.narrow(idx))
+                                        if has_preds {
+                                            let r = decoded + k
+                                            if mask[r] != 0u8
+                                                && !eval_terms_u32(dict[idx], kind, col_preds) {
+                                                mask[r] = 0u8
+                                                kept -= 1
+                                            }
                                         }
+                                    }
+                                } else {
+                                    let mut next = 0u64
+                                    for j in 0u64 .. h.values {
+                                        let r = decoded + j
+                                        if present[j] == 1 {
+                                            let idx = base_id + next
+                                            next += 1
+                                            list.push(mut out_ids, int.narrow(idx))
+                                            if has_preds
+                                                && mask[r] != 0u8
+                                                && !eval_terms_u32(dict[idx], kind, col_preds) {
+                                                mask[r] = 0u8
+                                                kept -= 1
+                                            }
+                                        } else {
+                                            list.push(mut out_ids, NULL_ID)
+                                            if has_preds && mask[r] != 0u8 && !null_ok {
+                                                mask[r] = 0u8
+                                                kept -= 1
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        _ => return Error(Unsupported(string.from("value encoding"))),
+                    }
+                } else {
+                    if h.encoding != 0 {
+                        if h.encoding == 2 || h.encoding == 8 {
+                            return Error(corrupt("dictionary-encoded page without a dictionary"))
+                        }
+                        return Error(Unsupported(string.from("value encoding")))
+                    }
+                    if set > (bend - start) / 4 {
+                        return Error(Truncated)
+                    }
+                    if materialize_col {
+                        if !raw_reserved {
+                            list.reserve(mut raw, init_rows * 4)
+                            if field.nullable {
+                                list.reserve(mut valid, init_rows)
+                            }
+                            raw_reserved = true
+                        }
+                        if field.nullable {
+                            list.append(mut valid, present)
+                        }
+                    }
+                    if !materialize_col && has_preds {
+                        if !field.nullable {
+                            validate_raw32(body, start, set, kind, field.name)?
+                            for j in 0u64 .. h.values {
+                                let r = decoded + j
+                                if mask[r] != 0u8 {
+                                    let w: u32 = list.word_le(body, start + j * 4)
+                                    if !eval_terms_u32(w, kind, col_preds) {
+                                        mask[r] = 0u8
+                                        kept -= 1
                                     }
                                 }
                             }
                         } else {
-                            if !field.nullable {
-                                list.reserve(mut raw, h.values * 4)
-                                for id in ids {
-                                    list.put_word_le(mut raw, dict[int.widen(id)])
-                                }
-                            } else {
-                                list.reserve(mut raw, h.values * 4)
-                                let mut next = 0u64
-                                for p in present {
-                                    if p == 1 {
-                                        list.put_word_le(mut raw, dict[int.widen(ids[next])])
-                                        next += 1
-                                    } else {
-                                        list.put_word_le(mut raw, 0u32)
+                            let mut pos = start
+                            for j in 0u64 .. h.values {
+                                let r = decoded + j
+                                if present[j] == 1 {
+                                    let w: u32 = list.word_le(body, pos)
+                                    validate_word32(w, kind, field.name)?
+                                    pos += 4
+                                    if mask[r] != 0u8 && !eval_terms_u32(w, kind, col_preds) {
+                                        mask[r] = 0u8
+                                        kept -= 1
                                     }
+                                } else if mask[r] != 0u8 && !null_ok {
+                                    mask[r] = 0u8
+                                    kept -= 1
                                 }
                             }
                         }
-                    },
-                    _ => return Error(Unsupported(string.from("value encoding"))),
+                    } else {
+                        if !field.nullable || set == h.values {
+                            let before = list.len(raw)
+                            list.append(mut raw, list.slice(body, start, start + set * 4))
+                            validate_raw32(raw, before, set, kind, field.name)?
+                        } else {
+                            let mut pos = start
+                            for p in present {
+                                if p == 1 {
+                                    let w: u32 = list.word_le(body, pos)
+                                    validate_word32(w, kind, field.name)?
+                                    list.put_word_le(mut raw, w)
+                                    pos += 4
+                                } else {
+                                    list.put_word_le(mut raw, 0u32)
+                                }
+                            }
+                        }
+                        if has_preds {
+                            any_unapplied_page = true
+                        }
+                    }
                 }
                 decoded += h.values
                 page_idx += 1
             },
         }
     }
-    Ok((BufRaw32(take raw, take valid, kind), has_preds && !any_unapplied_page))
+    if has_dict {
+        Ok((BufDict32(take dict, take out_ids, kind), has_preds && !any_unapplied_page))
+    } else {
+        Ok((BufRaw32(take raw, take valid, kind), has_preds && !any_unapplied_page))
+    }
 }
 
 fn decode_chunk_raw64(
@@ -1655,19 +2954,18 @@ fn decode_chunk_raw64(
     let init_rows = order.min(rows, order.max(list.len(chunk) * 8, 256u64))
     let has_preds = list.len(col_preds) > 0
     let null_ok = !has_preds || terms_allow_null(col_preds)
-    let mut raw: Bytes = if materialize_col {
-        list.with_capacity(init_rows * 8)
-    } else {
-        list.new()
-    }
-    let mut valid: Bytes = if materialize_col && field.nullable {
-        list.with_capacity(init_rows)
-    } else {
-        list.new()
-    }
+    let mut raw: Bytes = list.new()
+    let mut valid: Bytes = list.new()
+    let mut raw_reserved = false
     let mut dict: List[u64] = list.new()
+    let mut orig_dict_len = 0u64
+    let mut lazy_dict = false
+    let mut dict_raw_off = 0u64
+    let mut dict_raw_len = 0u64
+    let mut dict_raw_buf: Bytes = list.new()
     let mut dict_match: Bytes = list.new()
     let mut any_dict_match = true
+    let mut out_ids: List[u32] = list.new()
     let mut has_dict = false
     let mut any_unapplied_page = false
     let mut decoded = 0u64
@@ -1676,7 +2974,7 @@ fn decode_chunk_raw64(
     let end = list.len(chunk)
     let mut page_buf: Bytes = list.new()
     let mut present: Bytes = list.new()
-    let mut ids: List[u32] = list.new()
+    let mut tmp_ids: List[u32] = list.new()
     while decoded < rows {
         if at >= end {
             return Error(Truncated)
@@ -1700,6 +2998,7 @@ fn decode_chunk_raw64(
         if h.stored > end - at {
             return Error(Truncated)
         }
+        let page_start = at
         let stored: View[Bytes] = list.slice(chunk, at, at + h.stored)
         at += h.stored
         match h.kind {
@@ -1725,15 +3024,45 @@ fn decode_chunk_raw64(
                 if h.values > list.len(body) / 8 {
                     return Error(Truncated)
                 }
-                list.reserve(mut dict, h.values)
-                for k in 0u64 .. h.values {
-                    let w: u64 = list.word_le(body, k * 8)
-                    list.push(mut dict, w)
+                if h.values >= 0xffffffffu64 {
+                    return Error(Over("page_bytes"))
+                }
+                orig_dict_len = h.values
+                if use_mask && !has_preds && materialize_col && h.values > 1024 && kept * 8 < rows {
+                    lazy_dict = true
+                    if info.codec == 0 {
+                        dict_raw_off = page_start
+                        dict_raw_len = h.plain
+                    } else {
+                        dict_raw_buf = replace(mut page_buf, list.new())
+                    }
+                    list.reserve(mut dict, order.min(kept, init_rows))
+                } else {
+                    list.reserve(mut dict, h.values)
+                    let mut k = 0u64
+                    while k + 4 <= h.values {
+                        let p = k * 8
+                        let w0: u64 = list.word_le(body, p)
+                        let w1: u64 = list.word_le(body, p + 8)
+                        let w2: u64 = list.word_le(body, p + 16)
+                        let w3: u64 = list.word_le(body, p + 24)
+                        let v: Simd[u64, 4] = simd.from([w0, w1, w2, w3])
+                        list.put_lanes(mut dict, v, 4)
+                        k += 4
+                    }
+                    while k < h.values {
+                        let w: u64 = list.word_le(body, k * 8)
+                        list.push(mut dict, w)
+                        k += 1
+                    }
                 }
                 if has_preds {
                     let (take dm, any) = build_dict_match_u64(dict, kind, col_preds)
                     dict_match = take dm
                     any_dict_match = any
+                }
+                if materialize_col {
+                    list.reserve(mut out_ids, init_rows)
                 }
                 has_dict = true
             },
@@ -1762,9 +3091,20 @@ fn decode_chunk_raw64(
                         zero_mask_range(mut mask, mut kept, decoded, h.values)
                     }
                     if materialize_col {
-                        list.fill(mut raw, h.values * 8, 0u8)
-                        if field.nullable {
-                            list.fill(mut valid, h.values, 0u8)
+                        if has_dict {
+                            list.fill(mut out_ids, h.values, NULL_ID)
+                        } else {
+                            if !raw_reserved {
+                                list.reserve(mut raw, init_rows * 8)
+                                if field.nullable {
+                                    list.reserve(mut valid, init_rows)
+                                }
+                                raw_reserved = true
+                            }
+                            list.fill(mut raw, h.values * 8, 0u8)
+                            if field.nullable {
+                                list.fill(mut valid, h.values, 0u8)
+                            }
                         }
                     }
                     decoded += h.values
@@ -1773,13 +3113,18 @@ fn decode_chunk_raw64(
                 }
                 let data_plain = h.plain - lead
                 let need_decomp = info.codec != 0 && (h.kind == DataV1 || h.compressed)
-                // Direct decompress into `raw` for non-nullable PLAIN pages!
-                if materialize_col
+                // Direct decompress into `raw` for non-nullable PLAIN pages when no dictionary!
+                if !has_dict
+                    && materialize_col
                     && !field.nullable
                     && h.encoding == 0
                     && data_plain % 8 == 0
                     && data_plain / 8 == h.values {
                     check_page_nulls(field, h, h.values, h.values)?
+                    if !raw_reserved {
+                        list.reserve(mut raw, init_rows * 8)
+                        raw_reserved = true
+                    }
                     if need_decomp {
                         decompress_into(
                             info.codec,
@@ -1816,148 +3161,46 @@ fn decode_chunk_raw64(
                 list.clear(mut present)
                 let (start, set) = decode_levels_for_page(field, h, levels_view, body, mut present)?
                 let bend = list.len(body)
-                if materialize_col && field.nullable {
-                    list.append(mut valid, present)
-                }
-                match h.encoding {
-                    0 => {
-                        if set > (bend - start) / 8 {
-                            return Error(Truncated)
-                        }
-                        if !materialize_col && has_preds {
-                            if !field.nullable {
-                                for j in 0u64 .. h.values {
-                                    let r = decoded + j
-                                    if mask[r] != 0u8 {
-                                        let w: u64 = list.word_le(body, start + j * 8)
-                                        if !eval_terms_u64(w, kind, col_preds) {
-                                            mask[r] = 0u8
-                                            kept -= 1
-                                        }
+                if has_dict {
+                    match h.encoding {
+                        2 | 8 => {
+                            if lazy_dict {
+                                list.clear(mut tmp_ids)
+                                let mut width = 0u64
+                                if set > 0 {
+                                    if start >= bend {
+                                        return Error(Truncated)
                                     }
+                                    width = int.widen(body[start])
+                                    hybrid_decode_into(
+                                        body,
+                                        start + 1,
+                                        bend,
+                                        width,
+                                        set,
+                                        mut tmp_ids,
+                                    )?
                                 }
-                            } else {
-                                let mut pos = start
-                                for j in 0u64 .. h.values {
-                                    let r = decoded + j
-                                    if present[j] == 1 {
-                                        let w: u64 = list.word_le(body, pos)
-                                        pos += 8
-                                        if mask[r] != 0u8 && !eval_terms_u64(w, kind, col_preds) {
-                                            mask[r] = 0u8
-                                            kept -= 1
-                                        }
-                                    } else if mask[r] != 0u8 && !null_ok {
-                                        mask[r] = 0u8
-                                        kept -= 1
-                                    }
+                                validate_dict_ids_range(
+                                    tmp_ids,
+                                    0u64,
+                                    list.len(tmp_ids),
+                                    width,
+                                    orig_dict_len,
+                                )?
+                                let max_add = order.min(set, kept)
+                                if max_add >= 0xffffffffu64
+                                    || list.len(dict) >= 0xffffffffu64 - max_add {
+                                    return Error(Over("page_bytes"))
                                 }
-                            }
-                        } else {
-                            if !field.nullable || set == h.values {
-                                list.append(mut raw, list.slice(body, start, start + set * 8))
-                            } else {
-                                let mut pos = start
-                                for p in present {
-                                    if p == 1 {
-                                        let w: u64 = list.word_le(body, pos)
-                                        list.put_word_le(mut raw, w)
-                                        pos += 8
-                                    } else {
-                                        list.put_word_le(mut raw, 0u64)
-                                    }
-                                }
-                            }
-                            if has_preds {
-                                any_unapplied_page = true
-                            }
-                        }
-                    },
-                    2 | 8 => {
-                        if !has_dict {
-                            return Error(corrupt("dictionary-encoded page without a dictionary"))
-                        }
-                        list.clear(mut ids)
-                        let mut width = 0u64
-                        if set > 0 {
-                            if start >= bend {
-                                return Error(Truncated)
-                            }
-                            width = int.widen(body[start])
-                            hybrid_decode_into(body, start + 1, bend, width, set, mut ids)?
-                        }
-                        validate_dict_ids(ids, width, list.len(dict))?
-                        if has_preds {
-                            if !field.nullable {
-                                if materialize_col {
-                                    let base = list.len(raw)
-                                    list.fill(mut raw, h.values * 8, 0u8)
-                                    if !use_mask {
-                                        let mut dropped = 0u64
-                                        for j in 0u64 .. h.values {
-                                            let idx: u64 = int.widen(ids[j])
-                                            let m = dict_match[idx]
-                                            mask[decoded + j] = m
-                                            if m != 0u8 {
-                                                list.set_word_le(mut raw, base + j * 8, dict[idx])
-                                            } else {
-                                                dropped += 1
-                                            }
-                                        }
-                                        kept -= dropped
-                                    } else {
-                                        let mut j = 0u64
-                                        while j + 8 <= h.values {
-                                            let mw: u64 = list.word_le(mask, decoded + j)
-                                            if mw == 0u64 {
-                                                j += 8
-                                                continue
-                                            }
-                                            for k in 0u64 .. 8 {
-                                                let r = decoded + j + k
-                                                if mask[r] != 0u8 {
-                                                    let idx: u64 = int.widen(ids[j + k])
-                                                    if dict_match[idx] == 0u8 {
-                                                        mask[r] = 0u8
-                                                        kept -= 1
-                                                    } else {
-                                                        list.set_word_le(
-                                                            mut raw,
-                                                            base + (j + k) * 8,
-                                                            dict[idx],
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                            j += 8
-                                        }
-                                        while j < h.values {
-                                            let r = decoded + j
-                                            if mask[r] != 0u8 {
-                                                let idx: u64 = int.widen(ids[j])
-                                                if dict_match[idx] == 0u8 {
-                                                    mask[r] = 0u8
-                                                    kept -= 1
-                                                } else {
-                                                    list.set_word_le(
-                                                        mut raw,
-                                                        base + j * 8,
-                                                        dict[idx],
-                                                    )
-                                                }
-                                            }
-                                            j += 1
-                                        }
-                                    }
-                                } else if !use_mask {
-                                    let mut dropped = 0u64
-                                    for j in 0u64 .. h.values {
-                                        let m = dict_match[int.widen(ids[j])]
-                                        mask[decoded + j] = m
-                                        dropped += int.widen(1u8 - m)
-                                    }
-                                    kept -= dropped
+                                let dict_bytes: View[Bytes] = if list.len(dict_raw_buf) > 0 {
+                                    list.slice(dict_raw_buf, 0, list.len(dict_raw_buf))
                                 } else {
+                                    list.slice(chunk, dict_raw_off, dict_raw_off + dict_raw_len)
+                                }
+                                let base_out = list.len(out_ids)
+                                list.fill(mut out_ids, h.values, NULL_ID)
+                                if !field.nullable || set == h.values {
                                     let mut j = 0u64
                                     while j + 8 <= h.values {
                                         let mw: u64 = list.word_le(mask, decoded + j)
@@ -1965,136 +3208,372 @@ fn decode_chunk_raw64(
                                             j += 8
                                             continue
                                         }
-                                        for k in 0u64 .. 8 {
-                                            let r = decoded + j + k
-                                            if mask[r] != 0u8
-                                                && dict_match[int.widen(ids[j + k])] == 0u8 {
-                                                mask[r] = 0u8
-                                                kept -= 1
+                                        for q in 0u64 .. 8 {
+                                            let jq = j + q
+                                            if mask[decoded + jq] != 0u8 {
+                                                let orig_id: u64 = int.widen(tmp_ids[jq])
+                                                let w: u64 = list.word_le(dict_bytes, orig_id * 8)
+                                                let nid = list.len(dict)
+                                                list.push(mut dict, w)
+                                                out_ids[base_out + jq] = int.narrow(nid)
                                             }
                                         }
                                         j += 8
                                     }
                                     while j < h.values {
-                                        let r = decoded + j
-                                        if mask[r] != 0u8 && dict_match[int.widen(ids[j])] == 0u8 {
-                                            mask[r] = 0u8
-                                            kept -= 1
+                                        if mask[decoded + j] != 0u8 {
+                                            let orig_id: u64 = int.widen(tmp_ids[j])
+                                            let w: u64 = list.word_le(dict_bytes, orig_id * 8)
+                                            let nid = list.len(dict)
+                                            list.push(mut dict, w)
+                                            out_ids[base_out + j] = int.narrow(nid)
                                         }
                                         j += 1
                                     }
-                                }
-                            } else if materialize_col {
-                                let base = list.len(raw)
-                                list.fill(mut raw, h.values * 8, 0u8)
-                                let mut next = 0u64
-                                for j in 0u64 .. h.values {
-                                    let r = decoded + j
-                                    if present[j] == 1 {
-                                        let idx: u64 = int.widen(ids[next])
-                                        next += 1
-                                        if mask[r] != 0u8 {
-                                            if dict_match[idx] == 0u8 {
-                                                mask[r] = 0u8
-                                                kept -= 1
-                                            } else {
-                                                list.set_word_le(mut raw, base + j * 8, dict[idx])
+                                } else {
+                                    let mut next = 0u64
+                                    for j in 0u64 .. h.values {
+                                        if present[j] == 1 {
+                                            let orig_id: u64 = int.widen(tmp_ids[next])
+                                            next += 1
+                                            if mask[decoded + j] != 0u8 {
+                                                let w: u64 = list.word_le(dict_bytes, orig_id * 8)
+                                                let nid = list.len(dict)
+                                                list.push(mut dict, w)
+                                                out_ids[base_out + j] = int.narrow(nid)
                                             }
                                         }
-                                    } else if mask[r] != 0u8 && !null_ok {
-                                        mask[r] = 0u8
-                                        kept -= 1
                                     }
                                 }
+                            } else if materialize_col && (!field.nullable || set == h.values) {
+                                let before = list.len(out_ids)
+                                let mut width = 0u64
+                                if set > 0 {
+                                    if start >= bend {
+                                        return Error(Truncated)
+                                    }
+                                    width = int.widen(body[start])
+                                    hybrid_decode_into(
+                                        body,
+                                        start + 1,
+                                        bend,
+                                        width,
+                                        set,
+                                        mut out_ids,
+                                    )?
+                                }
+                                validate_dict_ids_range(
+                                    out_ids,
+                                    before,
+                                    list.len(out_ids),
+                                    width,
+                                    orig_dict_len,
+                                )?
+                                if has_preds {
+                                    apply_dict_match_ids(
+                                        out_ids,
+                                        before,
+                                        h.values,
+                                        decoded,
+                                        dict_match,
+                                        use_mask,
+                                        mut mask,
+                                        mut kept,
+                                    )
+                                }
                             } else {
-                                let mut next = 0u64
-                                for j in 0u64 .. h.values {
-                                    let r = decoded + j
-                                    if present[j] == 1 {
-                                        let idx: u64 = int.widen(ids[next])
-                                        next += 1
-                                        if mask[r] != 0u8 && dict_match[idx] == 0u8 {
-                                            mask[r] = 0u8
-                                            kept -= 1
+                                list.clear(mut tmp_ids)
+                                let mut width = 0u64
+                                if set > 0 {
+                                    if start >= bend {
+                                        return Error(Truncated)
+                                    }
+                                    width = int.widen(body[start])
+                                    hybrid_decode_into(
+                                        body,
+                                        start + 1,
+                                        bend,
+                                        width,
+                                        set,
+                                        mut tmp_ids,
+                                    )?
+                                }
+                                validate_dict_ids_range(
+                                    tmp_ids,
+                                    0u64,
+                                    list.len(tmp_ids),
+                                    width,
+                                    orig_dict_len,
+                                )?
+                                if materialize_col {
+                                    let mut next = 0u64
+                                    for j in 0u64 .. h.values {
+                                        let r = decoded + j
+                                        if present[j] == 1 {
+                                            let id = tmp_ids[next]
+                                            next += 1
+                                            list.push(mut out_ids, id)
+                                            if has_preds
+                                                && mask[r] != 0u8
+                                                && dict_match[int.widen(id)] == 0u8 {
+                                                mask[r] = 0u8
+                                                kept -= 1
+                                            }
+                                        } else {
+                                            list.push(mut out_ids, NULL_ID)
+                                            if has_preds && mask[r] != 0u8 && !null_ok {
+                                                mask[r] = 0u8
+                                                kept -= 1
+                                            }
                                         }
-                                    } else if mask[r] != 0u8 && !null_ok {
-                                        mask[r] = 0u8
-                                        kept -= 1
+                                    }
+                                } else if has_preds {
+                                    if !field.nullable || set == h.values {
+                                        apply_dict_match_ids(
+                                            tmp_ids,
+                                            0u64,
+                                            h.values,
+                                            decoded,
+                                            dict_match,
+                                            use_mask,
+                                            mut mask,
+                                            mut kept,
+                                        )
+                                    } else {
+                                        let mut next = 0u64
+                                        for j in 0u64 .. h.values {
+                                            let r = decoded + j
+                                            if present[j] == 1 {
+                                                let idx: u64 = int.widen(tmp_ids[next])
+                                                next += 1
+                                                if mask[r] != 0u8 && dict_match[idx] == 0u8 {
+                                                    mask[r] = 0u8
+                                                    kept -= 1
+                                                }
+                                            } else if mask[r] != 0u8 && !null_ok {
+                                                mask[r] = 0u8
+                                                kept -= 1
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        } else if use_mask {
-                            let base = list.len(raw)
-                            list.fill(mut raw, h.values * 8, 0u8)
-                            if !field.nullable {
-                                let mut j = 0u64
-                                while j + 8 <= h.values {
-                                    let mw: u64 = list.word_le(mask, decoded + j)
-                                    if mw == 0u64 {
-                                        j += 8
-                                        continue
-                                    }
-                                    for k in 0u64 .. 8 {
-                                        if mask[decoded + j + k] != 0u8 {
-                                            list.set_word_le(
-                                                mut raw,
-                                                base + (j + k) * 8,
-                                                dict[int.widen(ids[j + k])],
-                                            )
+                        },
+                        0 => {
+                            if set > (bend - start) / 8 {
+                                return Error(Truncated)
+                            }
+                            if !materialize_col {
+                                if has_preds {
+                                    if !field.nullable || set == h.values {
+                                        for j in 0u64 .. h.values {
+                                            let r = decoded + j
+                                            if mask[r] != 0u8 {
+                                                let w: u64 = list.word_le(body, start + j * 8)
+                                                if !eval_terms_u64(w, kind, col_preds) {
+                                                    mask[r] = 0u8
+                                                    kept -= 1
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        let mut pos = start
+                                        for j in 0u64 .. h.values {
+                                            let r = decoded + j
+                                            if present[j] == 1 {
+                                                let w: u64 = list.word_le(body, pos)
+                                                pos += 8
+                                                if mask[r] != 0u8
+                                                    && !eval_terms_u64(w, kind, col_preds) {
+                                                    mask[r] = 0u8
+                                                    kept -= 1
+                                                }
+                                            } else if mask[r] != 0u8 && !null_ok {
+                                                mask[r] = 0u8
+                                                kept -= 1
+                                            }
                                         }
                                     }
-                                    j += 8
                                 }
-                                while j < h.values {
-                                    if mask[decoded + j] != 0u8 {
-                                        list.set_word_le(
-                                            mut raw,
-                                            base + j * 8,
-                                            dict[int.widen(ids[j])],
-                                        )
+                            } else if use_mask && !has_preds {
+                                if set >= 0xffffffffu64 || list.len(dict) >= 0xffffffffu64 - set {
+                                    return Error(Over("page_bytes"))
+                                }
+                                let base_out = list.len(out_ids)
+                                list.fill(mut out_ids, h.values, NULL_ID)
+                                if !field.nullable || set == h.values {
+                                    let mut j = 0u64
+                                    while j + 8 <= h.values {
+                                        let mw: u64 = list.word_le(mask, decoded + j)
+                                        if mw == 0u64 {
+                                            j += 8
+                                            continue
+                                        }
+                                        for q in 0u64 .. 8 {
+                                            let jq = j + q
+                                            if mask[decoded + jq] != 0u8 {
+                                                let id = list.len(dict)
+                                                let w: u64 = list.word_le(body, start + jq * 8)
+                                                list.push(mut dict, w)
+                                                out_ids[base_out + jq] = int.narrow(id)
+                                            }
+                                        }
+                                        j += 8
                                     }
-                                    j += 1
+                                    while j < h.values {
+                                        if mask[decoded + j] != 0u8 {
+                                            let id = list.len(dict)
+                                            let w: u64 = list.word_le(body, start + j * 8)
+                                            list.push(mut dict, w)
+                                            out_ids[base_out + j] = int.narrow(id)
+                                        }
+                                        j += 1
+                                    }
+                                } else {
+                                    let mut pos = start
+                                    for j in 0u64 .. h.values {
+                                        if present[j] == 1 {
+                                            if mask[decoded + j] != 0u8 {
+                                                let id = list.len(dict)
+                                                let w: u64 = list.word_le(body, pos)
+                                                list.push(mut dict, w)
+                                                out_ids[base_out + j] = int.narrow(id)
+                                            }
+                                            pos += 8
+                                        }
+                                    }
                                 }
                             } else {
-                                let mut next = 0u64
-                                for j in 0u64 .. h.values {
-                                    if present[j] == 1 {
-                                        let idx: u64 = int.widen(ids[next])
-                                        next += 1
-                                        if mask[decoded + j] != 0u8 {
-                                            list.set_word_le(mut raw, base + j * 8, dict[idx])
+                                let base_id = list.len(dict)
+                                if set >= 0xffffffffu64 || base_id >= 0xffffffffu64 - set {
+                                    return Error(Over("page_bytes"))
+                                }
+                                list.reserve(mut dict, set)
+                                for k in 0u64 .. set {
+                                    let w: u64 = list.word_le(body, start + k * 8)
+                                    list.push(mut dict, w)
+                                }
+                                if !field.nullable || set == h.values {
+                                    for k in 0u64 .. set {
+                                        let idx = base_id + k
+                                        list.push(mut out_ids, int.narrow(idx))
+                                        if has_preds {
+                                            let r = decoded + k
+                                            if mask[r] != 0u8
+                                                && !eval_terms_u64(dict[idx], kind, col_preds) {
+                                                mask[r] = 0u8
+                                                kept -= 1
+                                            }
                                         }
+                                    }
+                                } else {
+                                    let mut next = 0u64
+                                    for j in 0u64 .. h.values {
+                                        let r = decoded + j
+                                        if present[j] == 1 {
+                                            let idx = base_id + next
+                                            next += 1
+                                            list.push(mut out_ids, int.narrow(idx))
+                                            if has_preds
+                                                && mask[r] != 0u8
+                                                && !eval_terms_u64(dict[idx], kind, col_preds) {
+                                                mask[r] = 0u8
+                                                kept -= 1
+                                            }
+                                        } else {
+                                            list.push(mut out_ids, NULL_ID)
+                                            if has_preds && mask[r] != 0u8 && !null_ok {
+                                                mask[r] = 0u8
+                                                kept -= 1
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        _ => return Error(Unsupported(string.from("value encoding"))),
+                    }
+                } else {
+                    if h.encoding != 0 {
+                        if h.encoding == 2 || h.encoding == 8 {
+                            return Error(corrupt("dictionary-encoded page without a dictionary"))
+                        }
+                        return Error(Unsupported(string.from("value encoding")))
+                    }
+                    if set > (bend - start) / 8 {
+                        return Error(Truncated)
+                    }
+                    if materialize_col {
+                        if !raw_reserved {
+                            list.reserve(mut raw, init_rows * 8)
+                            if field.nullable {
+                                list.reserve(mut valid, init_rows)
+                            }
+                            raw_reserved = true
+                        }
+                        if field.nullable {
+                            list.append(mut valid, present)
+                        }
+                    }
+                    if !materialize_col && has_preds {
+                        if !field.nullable {
+                            for j in 0u64 .. h.values {
+                                let r = decoded + j
+                                if mask[r] != 0u8 {
+                                    let w: u64 = list.word_le(body, start + j * 8)
+                                    if !eval_terms_u64(w, kind, col_preds) {
+                                        mask[r] = 0u8
+                                        kept -= 1
                                     }
                                 }
                             }
                         } else {
-                            if !field.nullable {
-                                list.reserve(mut raw, h.values * 8)
-                                for id in ids {
-                                    list.put_word_le(mut raw, dict[int.widen(id)])
-                                }
-                            } else {
-                                list.reserve(mut raw, h.values * 8)
-                                let mut next = 0u64
-                                for p in present {
-                                    if p == 1 {
-                                        list.put_word_le(mut raw, dict[int.widen(ids[next])])
-                                        next += 1
-                                    } else {
-                                        list.put_word_le(mut raw, 0u64)
+                            let mut pos = start
+                            for j in 0u64 .. h.values {
+                                let r = decoded + j
+                                if present[j] == 1 {
+                                    let w: u64 = list.word_le(body, pos)
+                                    pos += 8
+                                    if mask[r] != 0u8 && !eval_terms_u64(w, kind, col_preds) {
+                                        mask[r] = 0u8
+                                        kept -= 1
                                     }
+                                } else if mask[r] != 0u8 && !null_ok {
+                                    mask[r] = 0u8
+                                    kept -= 1
                                 }
                             }
                         }
-                    },
-                    _ => return Error(Unsupported(string.from("value encoding"))),
+                    } else {
+                        if !field.nullable || set == h.values {
+                            list.append(mut raw, list.slice(body, start, start + set * 8))
+                        } else {
+                            let mut pos = start
+                            for p in present {
+                                if p == 1 {
+                                    let w: u64 = list.word_le(body, pos)
+                                    list.put_word_le(mut raw, w)
+                                    pos += 8
+                                } else {
+                                    list.put_word_le(mut raw, 0u64)
+                                }
+                            }
+                        }
+                        if has_preds {
+                            any_unapplied_page = true
+                        }
+                    }
                 }
                 decoded += h.values
                 page_idx += 1
             },
         }
     }
-    Ok((BufRaw64(take raw, take valid, kind), has_preds && !any_unapplied_page))
+    if has_dict {
+        Ok((BufDict64(take dict, take out_ids, kind), has_preds && !any_unapplied_page))
+    } else {
+        Ok((BufRaw64(take raw, take valid, kind), has_preds && !any_unapplied_page))
+    }
 }
 
 fn decode_chunk_bool(
@@ -2368,7 +3847,7 @@ fn decode_chunk_var(
     let mut dict_data: Bytes = list.new()
     let mut dict_offsets: List[u64] = list.with_capacity(64)
     list.push(mut dict_offsets, 0u64)
-    let mut dict_len = 0u64
+    let mut orig_dict_len = 0u64
     let mut dict_match: Bytes = list.new()
     let mut any_dict_match = true
     let mut ids: List[u32] = list.new()
@@ -2446,7 +3925,7 @@ fn decode_chunk_var(
                     mut dict_data,
                     mut dict_offsets,
                 )?
-                dict_len = h.values
+                orig_dict_len = h.values
                 if has_preds {
                     let (take dm, any) = build_dict_match_var(dict_data, dict_offsets, col_preds)
                     dict_match = take dm
@@ -2518,39 +3997,43 @@ fn decode_chunk_var(
                 if has_dict {
                     match h.encoding {
                         2 | 8 => {
-                            let dlen = dict_len
-                            if !field.nullable {
+                            if !field.nullable || set == h.values {
+                                let before = list.len(ids)
+                                let mut width = 0u64
                                 if set > 0 {
                                     if start >= bend {
                                         return Error(Truncated)
                                     }
-                                    let width: u64 = int.widen(body[start])
-                                    let before = list.len(ids)
+                                    width = int.widen(body[start])
                                     hybrid_decode_into(body, start + 1, bend, width, set, mut ids)?
-                                    let dlen32: u32 = int.narrow(dlen)
-                                    for k in before .. list.len(ids) {
-                                        if ids[k] >= dlen32 {
-                                            return Error(corrupt("dictionary index"))
-                                        }
-                                    }
-                                    if has_preds {
-                                        for j in 0u64 .. h.values {
-                                            let r = decoded + j
-                                            if mask[r] != 0u8
-                                                && dict_match[int.widen(ids[before + j])] == 0u8 {
-                                                mask[r] = 0u8
-                                                kept -= 1
-                                            }
-                                        }
-                                    }
+                                }
+                                validate_dict_ids_range(
+                                    ids,
+                                    before,
+                                    list.len(ids),
+                                    width,
+                                    orig_dict_len,
+                                )?
+                                if has_preds {
+                                    apply_dict_match_ids(
+                                        ids,
+                                        before,
+                                        h.values,
+                                        decoded,
+                                        dict_match,
+                                        use_mask,
+                                        mut mask,
+                                        mut kept,
+                                    )
                                 }
                             } else {
                                 list.clear(mut raw_ids)
+                                let mut width = 0u64
                                 if set > 0 {
                                     if start >= bend {
                                         return Error(Truncated)
                                     }
-                                    let width: u64 = int.widen(body[start])
+                                    width = int.widen(body[start])
                                     hybrid_decode_into(
                                         body,
                                         start + 1,
@@ -2560,15 +4043,18 @@ fn decode_chunk_var(
                                         mut raw_ids,
                                     )?
                                 }
-                                let dlen32: u32 = int.narrow(dlen)
+                                validate_dict_ids_range(
+                                    raw_ids,
+                                    0u64,
+                                    list.len(raw_ids),
+                                    width,
+                                    orig_dict_len,
+                                )?
                                 let mut next = 0u64
                                 for j in 0u64 .. h.values {
                                     let r = decoded + j
                                     if present[j] == 1 {
                                         let id = raw_ids[next]
-                                        if id >= dlen32 {
-                                            return Error(corrupt("dictionary index"))
-                                        }
                                         list.push(mut ids, id)
                                         if has_preds
                                             && mask[r] != 0u8
@@ -2591,37 +4077,100 @@ fn decode_chunk_var(
                             if set > (bend - start) / 4 {
                                 return Error(Truncated)
                             }
-                            let base_id = list.len(dict_offsets) - 1
-                            if base_id >= 0xffffffffu64 || set >= 0xffffffffu64 - base_id {
-                                return Error(corrupt("dictionary too large"))
-                            }
-                            parse_var_entries(
-                                body,
-                                start,
-                                bend,
-                                set,
-                                is_text,
-                                field.name,
-                                mut dict_data,
-                                mut dict_offsets,
-                            )?
-                            if !field.nullable {
-                                for k in 0u64 .. set {
-                                    list.push(mut ids, int.narrow(base_id + k))
-                                }
-                            } else {
-                                let mut next = 0u64
-                                for p in present {
-                                    if p == 1 {
-                                        list.push(mut ids, int.narrow(base_id + next))
-                                        next += 1
+                            if use_mask && !has_preds {
+                                let mut pat = start
+                                let mut run_start = start
+                                let mut run_end = start
+                                for j in 0u64 .. h.values {
+                                    let is_present = !field.nullable || present[j] == 1
+                                    if is_present {
+                                        if 4 > bend - pat {
+                                            return Error(Truncated)
+                                        }
+                                        let n32: u32 = list.word_le(body, pat)
+                                        let n: u64 = int.widen(n32)
+                                        let payload_at = pat + 4
+                                        if n > bend - payload_at {
+                                            return Error(Truncated)
+                                        }
+                                        let next_at = payload_at + n
+                                        if mask[decoded + j] != 0u8 {
+                                            if is_text
+                                                && !option
+                                                    .is_some(string
+                                                    .view_utf8(list.slice(
+                                                    body,
+                                                    payload_at,
+                                                    next_at,
+                                                ))) {
+                                                return Error(Corrupt(joined(
+                                                    "invalid UTF-8 in ",
+                                                    field.name,
+                                                )))
+                                            }
+                                            let id = list.len(dict_offsets) - 1
+                                            if id >= 0xffffffffu64 {
+                                                return Error(corrupt("dictionary too large"))
+                                            }
+                                            if run_end != pat {
+                                                if run_end > run_start {
+                                                    list.append(
+                                                        mut dict_data,
+                                                        list.slice(body, run_start, run_end),
+                                                    )
+                                                }
+                                                run_start = pat
+                                            }
+                                            run_end = next_at
+                                            list.push(
+                                                mut dict_offsets,
+                                                list.len(dict_data) + (run_end - run_start),
+                                            )
+                                            list.push(mut ids, int.narrow(id))
+                                        } else {
+                                            list.push(mut ids, NULL_ID)
+                                        }
+                                        pat = next_at
                                     } else {
                                         list.push(mut ids, NULL_ID)
                                     }
                                 }
-                            }
-                            if has_preds {
-                                any_unapplied_page = true
+                                if run_end > run_start {
+                                    list.append(mut dict_data, list.slice(body, run_start, run_end))
+                                }
+                            } else {
+                                let base_id = list.len(dict_offsets) - 1
+                                if base_id >= 0xffffffffu64 || set >= 0xffffffffu64 - base_id {
+                                    return Error(corrupt("dictionary too large"))
+                                }
+                                parse_var_entries(
+                                    body,
+                                    start,
+                                    bend,
+                                    set,
+                                    is_text,
+                                    field.name,
+                                    mut dict_data,
+                                    mut dict_offsets,
+                                )?
+                                if !field.nullable {
+                                    for k in 0u64 .. set {
+                                        list.push(mut ids, int.narrow(base_id + k))
+                                    }
+                                } else {
+                                    let mut next = 0u64
+                                    for p in present {
+                                        if p == 1 {
+                                            list.push(mut ids, int.narrow(base_id + next))
+                                            next += 1
+                                        } else {
+                                            list.push(mut ids, NULL_ID)
+                                        }
+                                    }
+                                }
+                                if has_preds {
+                                    any_unapplied_page = true
+                                }
                             }
                         },
                         _ => return Error(Unsupported(string.from("value encoding"))),
@@ -2648,6 +4197,9 @@ fn decode_chunk_var(
                     }
                     if use_mask {
                         let mut pat = start
+                        let mut run_start = start
+                        let mut run_end = start
+                        list.reserve(mut plain_offsets, h.values)
                         for j in 0u64 .. h.values {
                             let is_present = !field.nullable || present[j] == 1
                             if is_present {
@@ -2660,30 +4212,37 @@ fn decode_chunk_var(
                                 if n > bend - payload_at {
                                     return Error(Truncated)
                                 }
+                                let next_at = payload_at + n
                                 if mask[decoded + j] != 0u8 {
                                     if is_text
                                         && !option
                                             .is_some(string
-                                            .view_utf8(list.slice(
-                                            body,
-                                            payload_at,
-                                            payload_at + n,
-                                        ))) {
+                                            .view_utf8(list.slice(body, payload_at, next_at))) {
                                         return Error(Corrupt(joined(
                                             "invalid UTF-8 in ",
                                             field.name,
                                         )))
                                     }
-                                    list.append(
-                                        mut plain_data,
-                                        list.slice(body, pat, payload_at + n),
-                                    )
+                                    if run_end != pat {
+                                        if run_end > run_start {
+                                            list.append(
+                                                mut plain_data,
+                                                list.slice(body, run_start, run_end),
+                                            )
+                                        }
+                                        run_start = pat
+                                    }
+                                    run_end = next_at
                                 }
-                                list.push(mut plain_offsets, list.len(plain_data))
-                                pat = payload_at + n
-                            } else {
-                                list.push(mut plain_offsets, list.len(plain_data))
+                                pat = next_at
                             }
+                            list.push(
+                                mut plain_offsets,
+                                list.len(plain_data) + (run_end - run_start),
+                            )
+                        }
+                        if run_end > run_start {
+                            list.append(mut plain_data, list.slice(body, run_start, run_end))
                         }
                     } else if !field.nullable || set == h.values {
                         parse_var_entries(
@@ -2697,7 +4256,9 @@ fn decode_chunk_var(
                             mut plain_offsets,
                         )?
                     } else {
+                        let base_data = list.len(plain_data)
                         let mut pat = start
+                        list.reserve(mut plain_offsets, h.values)
                         for p in present {
                             if p == 1 {
                                 if 4 > bend - pat {
@@ -2709,18 +4270,19 @@ fn decode_chunk_var(
                                 if n > bend - payload_at {
                                     return Error(Truncated)
                                 }
+                                let next_at = payload_at + n
                                 if is_text
                                     && !option
                                         .is_some(string
-                                        .view_utf8(list.slice(body, payload_at, payload_at + n))) {
+                                        .view_utf8(list.slice(body, payload_at, next_at))) {
                                     return Error(Corrupt(joined("invalid UTF-8 in ", field.name)))
                                 }
-                                list.append(mut plain_data, list.slice(body, pat, payload_at + n))
-                                list.push(mut plain_offsets, list.len(plain_data))
-                                pat = payload_at + n
-                            } else {
-                                list.push(mut plain_offsets, list.len(plain_data))
+                                pat = next_at
                             }
+                            list.push(mut plain_offsets, base_data + (pat - start))
+                        }
+                        if pat > start {
+                            list.append(mut plain_data, list.slice(body, start, pat))
                         }
                     }
                     if has_preds {

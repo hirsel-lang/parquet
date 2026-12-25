@@ -63,44 +63,10 @@ fn naive_span_at(data_len: u64, spans: Spans, offset: u64, length: u64) -> Optio
 }
 
 fn t0a_fold_step(g: ColumnGroup, _ctx: u64) -> (u64, u64, i64, u64) {
-    let n = group_rows(g)
-    let all_pass = group_all_pass(g)
-    let mask = group_row_mask(g)
-    let id_raw = col_raw_bytes(g, 0)
-    let v_raw = col_raw_bytes(g, 1)
-    let v_val = col_valid(g, 1)
-    let v_has = list.len(v_val) > 0
-    let s_is_dict = match col_layout(g, 2) {
-        DictVarLayout => true,
-        _ => false,
-    }
-    let s_ids = col_dict_ids(g, 2)
-    let s_val = col_valid(g, 2)
-    let s_has = list.len(s_val) > 0
-    let mut rows = 0u64
-    let mut id_sum = 0u64
-    let mut v_sum = 0i64
-    let mut s_bytes = 0u64
-    for r in 0u64 .. n {
-        if all_pass || mask[r] != 0u8 {
-            rows += 1
-            let id_w: u64 = list.word_le(id_raw, r * 8)
-            id_sum += id_w
-            if !v_has || v_val[r] != 0u8 {
-                let w32: u32 = list.word_le(v_raw, r * 4)
-                let sv: i32 = int.truncate(w32)
-                v_sum += int.widen(sv)
-            }
-            if s_is_dict {
-                let did = s_ids[r]
-                if did != 0xffffffffu32 {
-                    s_bytes += col_var_len(g, 2, int.widen(did))
-                }
-            } else if !s_has || s_val[r] != 0u8 {
-                s_bytes += col_var_len(g, 2, r)
-            }
-        }
-    }
+    let rows = group_surviving_rows(g)
+    let id_sum = col_agg_u64(g, 0).sum
+    let v_sum = col_agg_i64(g, 1).sum
+    let s_bytes = col_agg_var(g, 2).total_bytes
     (rows, id_sum, v_sum, s_bytes)
 }
 
@@ -840,12 +806,41 @@ fn column_group_to_canonical_bytes(g: ColumnGroup, _ctx: u64) -> Bytes {
                         _ => encode_cell_canonical(mut out, Signed(signed32(w))),
                     }
                 },
+                Dict32Layout => {
+                    let id = col_dict_ids(g, c)[r]
+                    if id == 0xffffffffu32 {
+                        encode_cell_canonical(mut out, Missing)
+                    } else {
+                        let w = col_dict_u32(g, c)[int.widen(id)]
+                        match kind {
+                            Float => encode_cell_canonical(
+                                mut out,
+                                Real(float.widen(float.from_bits32(w))),
+                            ),
+                            Uint(_) => encode_cell_canonical(mut out, Unsigned(int.widen(w))),
+                            _ => encode_cell_canonical(mut out, Signed(signed32(w))),
+                        }
+                    }
+                },
                 Fixed64Layout => {
                     let w: u64 = list.word_le(col_raw_bytes(g, c), r * 8)
                     match kind {
                         Double => encode_cell_canonical(mut out, Real(float.from_bits64(w))),
                         Uint(_) => encode_cell_canonical(mut out, Unsigned(w)),
                         _ => encode_cell_canonical(mut out, Signed(int.truncate(w))),
+                    }
+                },
+                Dict64Layout => {
+                    let id = col_dict_ids(g, c)[r]
+                    if id == 0xffffffffu32 {
+                        encode_cell_canonical(mut out, Missing)
+                    } else {
+                        let w = col_dict_u64(g, c)[int.widen(id)]
+                        match kind {
+                            Double => encode_cell_canonical(mut out, Real(float.from_bits64(w))),
+                            Uint(_) => encode_cell_canonical(mut out, Unsigned(w)),
+                            _ => encode_cell_canonical(mut out, Signed(int.truncate(w))),
+                        }
                     }
                 },
                 VarLayout => {

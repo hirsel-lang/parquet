@@ -1024,11 +1024,37 @@ fn colbuf_cell(col: ColBuf, r: u64) -> Cell {
                 _ => Missing,
             }
         },
+        BufDict32(dict, ids, kind) => {
+            let id = ids[r]
+            if id == NULL_ID {
+                return Missing
+            }
+            let w = dict[int.widen(id)]
+            match kind {
+                Int(_) => Signed(signed32(w)),
+                Uint(_) => Unsigned(int.widen(w)),
+                Float => Real(float.widen(float.from_bits32(w))),
+                _ => Missing,
+            }
+        },
         BufRaw64(raw, valid, kind) => {
             if list.len(valid) != 0 && valid[r] == 0 {
                 return Missing
             }
             let w: u64 = list.word_le(raw, r * 8)
+            match kind {
+                Int(_) | Micros => Signed(int.truncate(w)),
+                Uint(_) => Unsigned(w),
+                Double => Real(float.from_bits64(w)),
+                _ => Missing,
+            }
+        },
+        BufDict64(dict, ids, kind) => {
+            let id = ids[r]
+            if id == NULL_ID {
+                return Missing
+            }
+            let w = dict[int.widen(id)]
             match kind {
                 Int(_) | Micros => Signed(int.truncate(w)),
                 Uint(_) => Unsigned(w),
@@ -1154,6 +1180,34 @@ fn compile_group_plan(
                         fixed_base += 4
                     } else {
                         list.push(mut opcodes, 2u8)
+                        offset += 4
+                        fixed_base += 4
+                    }
+                },
+                BufDict64(_, _, _) if !nullable => {
+                    if fop.op == 12 {
+                        list.push(mut opcodes, 14u8)
+                    } else {
+                        list.push(mut opcodes, 13u8)
+                    }
+                    offset += 8
+                    fixed_base += 8
+                },
+                BufDict32(_, _, _) if !nullable => {
+                    if fop.op == 3 || fop.op == 7 {
+                        list.push(mut opcodes, 17u8)
+                        offset += 1
+                        fixed_base += 1
+                    } else if fop.op == 4 || fop.op == 8 {
+                        list.push(mut opcodes, 18u8)
+                        offset += 2
+                        fixed_base += 2
+                    } else if fop.op == 11 {
+                        list.push(mut opcodes, 16u8)
+                        offset += 4
+                        fixed_base += 4
+                    } else {
+                        list.push(mut opcodes, 15u8)
                         offset += 4
                         fixed_base += 4
                     }
@@ -1479,6 +1533,62 @@ fn assemble_var_block(
                     sp += 1
                 }
             },
+            13 => if let BufDict64(dict, ids, _) = col {
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    let w = dict[int.widen(ids[base + k])]
+                    list.set_word_le(mut buf, c, w)
+                    cursors[k] = c + 8
+                }
+            },
+            14 => if let BufDict64(dict, ids, _) = col {
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    let mut w = dict[int.widen(ids[base + k])]
+                    if (w & 0x7ff0000000000000u64) == 0x7ff0000000000000u64
+                        && (w & 0x000fffffffffffffu64) != 0u64 {
+                        w = 0x7ff8000000000000u64
+                    }
+                    list.set_word_le(mut buf, c, w)
+                    cursors[k] = c + 8
+                }
+            },
+            15 => if let BufDict32(dict, ids, _) = col {
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    let w = dict[int.widen(ids[base + k])]
+                    list.set_word_le(mut buf, c, w)
+                    cursors[k] = c + 4
+                }
+            },
+            16 => if let BufDict32(dict, ids, _) = col {
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    let mut w = dict[int.widen(ids[base + k])]
+                    if (w & 0x7f800000u32) == 0x7f800000u32 && (w & 0x007fffffu32) != 0u32 {
+                        w = 0x7fc00000u32
+                    }
+                    list.set_word_le(mut buf, c, w)
+                    cursors[k] = c + 4
+                }
+            },
+            17 => if let BufDict32(dict, ids, _) = col {
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    let w = dict[int.widen(ids[base + k])]
+                    buf[c] = int.narrow(w & 0xffu32)
+                    cursors[k] = c + 1
+                }
+            },
+            18 => if let BufDict32(dict, ids, _) = col {
+                for k in 0u64 .. cnt {
+                    let c = cursors[k]
+                    let w = dict[int.widen(ids[base + k])]
+                    buf[c] = int.narrow(w & 0xffu32)
+                    buf[c + 1] = int.narrow((w >> 8) & 0xffu32)
+                    cursors[k] = c + 2
+                }
+            },
             _ => (),
         }
     }
@@ -1588,6 +1698,62 @@ fn assemble_fixed_block(
                     dst += stride
                 }
             },
+            13 => if let BufDict64(dict, ids, _) = col {
+                let mut dst = off
+                for k in 0u64 .. cnt {
+                    let w = dict[int.widen(ids[base + k])]
+                    list.set_word_le(mut buf, dst, w)
+                    dst += stride
+                }
+            },
+            14 => if let BufDict64(dict, ids, _) = col {
+                let mut dst = off
+                for k in 0u64 .. cnt {
+                    let mut w = dict[int.widen(ids[base + k])]
+                    if (w & 0x7ff0000000000000u64) == 0x7ff0000000000000u64
+                        && (w & 0x000fffffffffffffu64) != 0u64 {
+                        w = 0x7ff8000000000000u64
+                    }
+                    list.set_word_le(mut buf, dst, w)
+                    dst += stride
+                }
+            },
+            15 => if let BufDict32(dict, ids, _) = col {
+                let mut dst = off
+                for k in 0u64 .. cnt {
+                    let w = dict[int.widen(ids[base + k])]
+                    list.set_word_le(mut buf, dst, w)
+                    dst += stride
+                }
+            },
+            16 => if let BufDict32(dict, ids, _) = col {
+                let mut dst = off
+                for k in 0u64 .. cnt {
+                    let mut w = dict[int.widen(ids[base + k])]
+                    if (w & 0x7f800000u32) == 0x7f800000u32 && (w & 0x007fffffu32) != 0u32 {
+                        w = 0x7fc00000u32
+                    }
+                    list.set_word_le(mut buf, dst, w)
+                    dst += stride
+                }
+            },
+            17 => if let BufDict32(dict, ids, _) = col {
+                let mut dst = off
+                for k in 0u64 .. cnt {
+                    let w = dict[int.widen(ids[base + k])]
+                    buf[dst] = int.narrow(w & 0xffu32)
+                    dst += stride
+                }
+            },
+            18 => if let BufDict32(dict, ids, _) = col {
+                let mut dst = off
+                for k in 0u64 .. cnt {
+                    let w = dict[int.widen(ids[base + k])]
+                    buf[dst] = int.narrow(w & 0xffu32)
+                    buf[dst + 1] = int.narrow((w >> 8) & 0xffu32)
+                    dst += stride
+                }
+            },
             _ => (),
         }
     }
@@ -1620,6 +1786,26 @@ fn assemble_op_general(
                 }
                 list.put_word_le(mut out, w)
             },
+            BufDict64(dict, ids, _) => {
+                let id = ids[r]
+                if id == NULL_ID {
+                    if fop.opt {
+                        list.put_word_le(mut out, 0u32)
+                        return Ok(())
+                    }
+                    return Error(null_at(fop.path))
+                }
+                if fop.opt {
+                    list.put_word_le(mut out, 1u32)
+                }
+                let mut w = dict[int.widen(id)]
+                if fop.op == 12
+                    && (w & 0x7ff0000000000000u64) == 0x7ff0000000000000u64
+                    && (w & 0x000fffffffffffffu64) != 0u64 {
+                    w = 0x7ff8000000000000u64
+                }
+                list.put_word_le(mut out, w)
+            },
             BufRaw32(raw, valid, _) => {
                 if list.len(valid) != 0 && valid[r] == 0 {
                     if fop.opt {
@@ -1639,6 +1825,33 @@ fn assemble_op_general(
                     list.push(mut out, raw[p + 1])
                 } else {
                     let mut w: u32 = list.word_le(raw, p)
+                    if fop.op == 11
+                        && (w & 0x7f800000u32) == 0x7f800000u32
+                        && (w & 0x007fffffu32) != 0u32 {
+                        w = 0x7fc00000u32
+                    }
+                    list.put_word_le(mut out, w)
+                }
+            },
+            BufDict32(dict, ids, _) => {
+                let id = ids[r]
+                if id == NULL_ID {
+                    if fop.opt {
+                        list.put_word_le(mut out, 0u32)
+                        return Ok(())
+                    }
+                    return Error(null_at(fop.path))
+                }
+                if fop.opt {
+                    list.put_word_le(mut out, 1u32)
+                }
+                let mut w = dict[int.widen(id)]
+                if fop.op == 3 || fop.op == 7 {
+                    list.push(mut out, int.narrow(w & 0xffu32))
+                } else if fop.op == 4 || fop.op == 8 {
+                    list.push(mut out, int.narrow(w & 0xffu32))
+                    list.push(mut out, int.narrow((w >> 8) & 0xffu32))
+                } else {
                     if fop.op == 11
                         && (w & 0x7f800000u32) == 0x7f800000u32
                         && (w & 0x007fffffu32) != 0u32 {
@@ -1783,6 +1996,35 @@ fn assemble_row_plan(
                 list.push(mut out, raw[r])
             },
             11 => list.append(mut out, ops[j].default_bytes),
+            13 => if let BufDict64(dict, ids, _) = cols[plan.col_slots[j]] {
+                list.put_word_le(mut out, dict[int.widen(ids[r])])
+            },
+            14 => if let BufDict64(dict, ids, _) = cols[plan.col_slots[j]] {
+                let mut w = dict[int.widen(ids[r])]
+                if (w & 0x7ff0000000000000u64) == 0x7ff0000000000000u64
+                    && (w & 0x000fffffffffffffu64) != 0u64 {
+                    w = 0x7ff8000000000000u64
+                }
+                list.put_word_le(mut out, w)
+            },
+            15 => if let BufDict32(dict, ids, _) = cols[plan.col_slots[j]] {
+                list.put_word_le(mut out, dict[int.widen(ids[r])])
+            },
+            16 => if let BufDict32(dict, ids, _) = cols[plan.col_slots[j]] {
+                let mut w = dict[int.widen(ids[r])]
+                if (w & 0x7f800000u32) == 0x7f800000u32 && (w & 0x007fffffu32) != 0u32 {
+                    w = 0x7fc00000u32
+                }
+                list.put_word_le(mut out, w)
+            },
+            17 => if let BufDict32(dict, ids, _) = cols[plan.col_slots[j]] {
+                list.push(mut out, int.narrow(dict[int.widen(ids[r])] & 0xffu32))
+            },
+            18 => if let BufDict32(dict, ids, _) = cols[plan.col_slots[j]] {
+                let w = dict[int.widen(ids[r])]
+                list.push(mut out, int.narrow(w & 0xffu32))
+                list.push(mut out, int.narrow((w >> 8) & 0xffu32))
+            },
             _ => assemble_op_general(ops[j], cols[plan.col_slots[j]], r, mut out)?,
         }
     }

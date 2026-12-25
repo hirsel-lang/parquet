@@ -1,0 +1,2163 @@
+// Class-level randomized and differential oracle laws for Knockout #5:
+//  1. Vectorized / SWAR / SIMD bit-unpacking (widths 0..=32) & SIMD
+//     `hybrid_decode_u8` vs an independent bit-by-bit reference oracle.
+//  2. Bulk zero-copy `parse_var_entries` and masked variable-length decode vs
+//     a per-value reference oracle, including adversarial UTF-8 rejection.
+//  3. Unmaterialized `BufDict32` / `BufDict64` / `BufDictVar` fused filter,
+//     gather, fold, aggregate, and typed fast-assembly vs dense cell-by-cell
+//     `read_group` oracle across i32/u32/i64/u64/f32/f64/Text/Blob, nulls,
+//     NaN, -0.0, mixed dict+PLAIN fallback pages, and multi-conjunct filters.
+//  4. Direct `ColBuf -> Writer` transcoding (`transcode`, `push_decoded_group`,
+//     `plan_columns`) across all physical/logical kinds, nullable/required,
+//     filtered/unfiltered, verifying bit-exact decoded cells and exact footer
+//     statistics (`min`, `max`, `nulls`, `nans`) vs standard `write_columns`.
+//  5. Morsel-driven `ParquetPool` and `FoldPool` concurrency determinism
+//     across `workers in [1, 2, 4, 8, 16]` for multi-RG and few-RG-wide-column
+//     (>= 256 KiB intra-RG sharded) reads, writes, and transcodes, plus pool
+//     reuse across multiple queries and fault recovery.
+
+fn k5_rng(s0: u64) -> u64 {
+    let mut s = s0
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+fn k5_width_mask(w: u64) -> u64 {
+    if w == 0 {
+        0u64
+    } else if w >= 32 {
+        0xffffffffu64
+    } else {
+        (1u64 << w) - 1
+    }
+}
+
+fn k5_put_u32_le(mut b: Bytes, v: u32) {
+    list.put_word_le(mut b, v)
+}
+
+fn k5_put_varint(mut b: Bytes, v0: u64) {
+    let mut v = v0
+    loop {
+        let mut byte: u8 = int.truncate(v & 0x7fu64)
+        v >>= 7
+        if v != 0 {
+            byte |= 0x80u8
+        }
+        list.push(mut b, byte)
+        if v == 0 {
+            break
+        }
+    }
+}
+
+fn k5_pack_bits_ref(vals: List[u32], width: u64) -> Bytes {
+    let n = list.len(vals)
+    let groups = (n + 7) / 8
+    let total_bytes = groups * width
+    let mut out: Bytes = list.with_capacity(total_bytes)
+    list.fill(mut out, total_bytes, 0u8)
+    for i in 0u64 .. n {
+        let v: u64 = int.widen(vals[i])
+        for bit in 0u64 .. width {
+            if ((v >> bit) & 1u64) != 0 {
+                let pos = i * width + bit
+                out[pos / 8] |= 1u8 << int.narrow(pos % 8)
+            }
+        }
+    }
+    take out
+}
+
+fn k5_ref_unpack_bits(b: Bytes, at: u64, width: u64, count: u64) -> List[u32] {
+    let mut out: List[u32] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        let mut v = 0u64
+        for bit in 0u64 .. width {
+            let pos = i * width + bit
+            let byte: u64 = int.widen(b[at + pos / 8])
+            v |= ((byte >> (pos % 8)) & 1u64) << bit
+        }
+        list.push(mut out, int.narrow(v))
+    }
+    take out
+}
+
+fn k5_ref_hybrid_decode(
+    b: Bytes,
+    start: u64,
+    end: u64,
+    width: u64,
+    count: u64,
+) -> Option[List[u32]] {
+    let mut out: List[u32] = list.with_capacity(count)
+    let mut at = start
+    let nbytes = (width + 7) / 8
+    while list.len(out) < count {
+        let mut hdr = 0u64
+        let mut sh = 0u64
+        loop {
+            if at >= end || sh > 63 {
+                return None
+            }
+            let x = b[at]
+            at += 1
+            hdr |= (int.widen(x & 0x7fu8) : u64) << sh
+            if x < 128 {
+                break
+            }
+            sh += 7
+        }
+        if (hdr & 1u64) == 0 {
+            let n = hdr >> 1
+            if n == 0 || end - at < nbytes {
+                return None
+            }
+            let mut v = 0u64
+            for i in 0u64 .. nbytes {
+                v |= (int.widen(b[at + i]) : u64) << (i * 8)
+            }
+            at += nbytes
+            let take_n = order.min(n, count - list.len(out))
+            for _ in 0u64 .. take_n {
+                list.push(mut out, int.narrow(v))
+            }
+        } else {
+            let groups = hdr >> 1
+            if groups == 0 || width > 0 && groups > (end - at) / width {
+                return None
+            }
+            let take_n = order.min(groups * 8, count - list.len(out))
+            let unpacked = k5_ref_unpack_bits(b, at, width, take_n)
+            for v in unpacked {
+                list.push(mut out, v)
+            }
+            at += groups * width
+        }
+    }
+    Some(take out)
+}
+
+// =========================================================================
+// Law 1: Bit-unpacking & hybrid_decode_u8 oracle across ALL widths 0..=32
+// =========================================================================
+
+@test
+fn knockout5_bitunpack_and_hybrid_u8_oracle_all_widths_0_to_32() -> Result[(), String] {
+    let mut rng = 0x51a7c9e3d2b4f601u64
+    let lengths: List[u64] = [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129, 257]
+
+    // 1. Direct unpack_bitpacked_run across widths 1..=32 and SIMD/scalar tail boundaries.
+    for w in 1u64 .. 33u64 {
+        let mask = k5_width_mask(w)
+        for n in lengths {
+            let mut vals: List[u32] = list.with_capacity(n)
+            for i in 0u64 .. n {
+                let v: u64 = if i == 0 {
+                    0u64
+                } else if i == 1 {
+                    mask
+                } else if i == 2 {
+                    mask & 0x55555555u64
+                } else if i == 3 {
+                    mask & 0xaaaaaaaau64
+                } else {
+                    rng = k5_rng(rng)
+                    rng & mask
+                }
+                list.push(mut vals, int.narrow(v))
+            }
+            let packed = k5_pack_bits_ref(vals, w)
+            // Prefix/suffix sentinel bytes to catch out-of-bounds word loads.
+            let mut framed: Bytes = list.with_capacity(list.len(packed) + 16)
+            for _ in 0u64 .. 5 {
+                list.push(mut framed, 0xa5u8)
+            }
+            list.append(mut framed, packed)
+            for _ in 0u64 .. 11 {
+                list.push(mut framed, 0x5au8)
+            }
+            let mut got: List[u32] = list.new()
+            unpack_bitpacked_run(framed, 5u64, w, mask, n, mut got)
+            let want = k5_ref_unpack_bits(framed, 5u64, w, n)
+            if got != want {
+                return Error("unpack_bitpacked_run mismatch at width=\(w) len=\(n)")
+            }
+        }
+    }
+
+    // 2. Mixed RLE + bit-packed streams via hybrid_decode across ALL widths 0..=32.
+    for w in 0u64 .. 33u64 {
+        let mask = k5_width_mask(w)
+        let nbytes = (w + 7) / 8
+        for trial in 0u64 .. 4 {
+            let mut stream: Bytes = list.new()
+            let mut total = 0u64
+            let nruns = 6u64 + trial * 3
+            for r in 0u64 .. nruns {
+                rng = k5_rng(rng)
+                if (rng & 1u64) == 0 {
+                    let run_len = 1u64 + ((rng >> 3) % 40)
+                    let val = if (r % 3) == 0 {
+                        mask
+                    } else if (r % 3) == 1 {
+                        0u64
+                    } else {
+                        (rng >> 11) & mask
+                    }
+                    k5_put_varint(mut stream, run_len * 2)
+                    for b in 0u64 .. nbytes {
+                        list.push(mut stream, int.truncate(val >> (b * 8)))
+                    }
+                    total += run_len
+                } else {
+                    let groups = 1u64 + ((rng >> 4) % 7)
+                    let cnt = groups * 8
+                    let mut pvals: List[u32] = list.with_capacity(cnt)
+                    for _ in 0u64 .. cnt {
+                        rng = k5_rng(rng)
+                        list.push(mut pvals, int.narrow(rng & mask))
+                    }
+                    k5_put_varint(mut stream, groups * 2 + 1)
+                    list.append(mut stream, k5_pack_bits_ref(pvals, w))
+                    total += cnt
+                }
+            }
+            // Test both exact count and trimmed counts across group boundaries.
+            let trim = if total > 5 {
+                total - (trial % 5)
+            } else {
+                total
+            }
+            let Some(want) = k5_ref_hybrid_decode(stream, 0u64, list.len(stream), w, trim) else {
+                return Error("reference hybrid decode failed width=\(w)")
+            }
+            let got = hybrid_decode(stream, 0u64, list.len(stream), w, trim)
+                ?=> |_| "hybrid_decode failed width=\(w)"
+            if got != want {
+                return Error("hybrid_decode mismatch at width=\(w) trial=\(trial)")
+            }
+        }
+    }
+
+    // 3. SIMD hybrid_decode_u8 (width=1) across RLE + bitpacked + SIMD boundaries.
+    for trial in 0u64 .. 16 {
+        let mut stream: Bytes = list.new()
+        let mut total = 0u64
+        for r in 0u64 .. (8u64 + trial) {
+            rng = k5_rng(rng)
+            if (r % 2) == 0 {
+                let run_len = 1u64 + ((rng >> 2) % 67)
+                let v: u8 = int.narrow((rng >> 10) & 1u64)
+                k5_put_varint(mut stream, run_len * 2)
+                list.push(mut stream, v)
+                total += run_len
+            } else {
+                let groups = 1u64 + ((rng >> 5) % 19)
+                let cnt = groups * 8
+                let mut pvals: List[u32] = list.with_capacity(cnt)
+                for _ in 0u64 .. cnt {
+                    rng = k5_rng(rng)
+                    list.push(mut pvals, int.narrow(rng & 1u64))
+                }
+                k5_put_varint(mut stream, groups * 2 + 1)
+                list.append(mut stream, k5_pack_bits_ref(pvals, 1u64))
+                total += cnt
+            }
+        }
+        let target = if total > 13 {
+            total - (trial % 13)
+        } else {
+            total
+        }
+        let Some(
+            ref_u32,
+        ) = k5_ref_hybrid_decode(stream, 0u64, list.len(stream), 1u64, target) else {
+            return Error("ref u8 decode failed")
+        }
+        let mut want_u8: Bytes = list.with_capacity(target)
+        let mut want_set = 0u64
+        for v in ref_u32 {
+            let b: u8 = int.narrow(v)
+            list.push(mut want_u8, b)
+            if b != 0 {
+                want_set += 1
+            }
+        }
+        let mut got_u8: Bytes = list.new()
+        let got_set = hybrid_decode_u8(stream, 0u64, list.len(stream), target, mut got_u8)
+            ?=> |_| "hybrid_decode_u8 failed"
+        if got_u8 != want_u8 || got_set != want_set {
+            return Error("hybrid_decode_u8 mismatch on trial=\(trial)")
+        }
+    }
+
+    // 4. Invalid RLE symbol (> 1) and truncated stream rejection on hybrid_decode_u8.
+    let mut bad_sym: Bytes = list.new()
+    k5_put_varint(mut bad_sym, 16u64 * 2)
+    list.push(mut bad_sym, 2u8)
+    let mut sink: Bytes = list.new()
+    if let Ok(_) = hybrid_decode_u8(bad_sym, 0u64, list.len(bad_sym), 16u64, mut sink) {
+        return Error("hybrid_decode_u8 accepted level > 1")
+    }
+    let mut trunc: Bytes = list.new()
+    k5_put_varint(mut trunc, 4u64 * 2 + 1)
+    list.push(mut trunc, 0xffu8)
+    list.clear(mut sink)
+    if let Ok(_) = hybrid_decode_u8(trunc, 0u64, list.len(trunc), 32u64, mut sink) {
+        return Error("hybrid_decode_u8 accepted truncated bit-packed run")
+    }
+    Ok(())
+}
+
+// =========================================================================
+// Law 2: Bulk parse_var_entries & masked varlen decode + UTF-8 rejection
+// =========================================================================
+
+fn k5_ref_parse_var(
+    body: Bytes,
+    start: u64,
+    end: u64,
+    count: u64,
+    is_text: bool,
+) -> Result[(Bytes, List[u64]), String] {
+    let mut at = start
+    let mut data: Bytes = list.new()
+    let mut offs: List[u64] = list.with_capacity(count + 1)
+    list.push(mut offs, 0u64)
+    for _ in 0u64 .. count {
+        if end - at < 4 {
+            return Error("truncated length")
+        }
+        let ln: u64 = int.widen((list.word_le(body, at) : u32))
+        at += 4
+        if end - at < ln {
+            return Error("truncated payload")
+        }
+        let slice = clone(list.slice(body, at, at + ln))
+        if is_text {
+            match string.from_utf8(clone(slice)) {
+                Ok(_) => (),
+                Error(_) => return Error("bad utf8"),
+            }
+        }
+        list.append(mut data, slice)
+        list.push(mut offs, list.len(data))
+        at += ln
+    }
+    Ok((take data, take offs))
+}
+
+@test
+fn knockout5_bulk_var_and_masked_decode_oracle_with_utf8_rejection() -> Result[(), String] {
+    let mut rng = 0x77c1a9f03e25b84du64
+    let utf8_samples: List[
+        Bytes,
+    ] = [
+        b"",
+        b"a",
+        b"hello world",
+        b"\xc3\xa9\xc3\xbc\xc3\xb1",
+        b"\xe2\x82\xac\xe2\x9c\x93\xe2\x98\x83",
+        b"\xf0\x9f\x9a\x80\xf0\x9f\x8c\x8d",
+    ]
+    // 1. Randomized PLAIN byte-array buffers verified bit-for-bit against per-value oracle.
+    for is_text in [true, false] {
+        for count in [0u64, 1u64, 7u64, 32u64, 129u64, 512u64] {
+            let mut body: Bytes = list.new()
+            for i in 0u64 .. count {
+                rng = k5_rng(rng)
+                let mut entry: Bytes = list.new()
+                if is_text {
+                    if i == 17 {
+                        // Long > 2 KiB ASCII+UTF8 string
+                        for j in 0u64 .. 300 {
+                            list.append(mut entry, utf8_samples[j % list.len(utf8_samples)])
+                        }
+                    } else {
+                        let reps = (rng >> 3) % 5
+                        for _ in 0u64 .. reps {
+                            rng = k5_rng(rng)
+                            list.append(mut entry, utf8_samples[rng % list.len(utf8_samples)])
+                        }
+                    }
+                } else {
+                    let ln = (rng >> 4) % 48
+                    for _ in 0u64 .. ln {
+                        rng = k5_rng(rng)
+                        list.push(mut entry, int.truncate(rng))
+                    }
+                }
+                k5_put_u32_le(mut body, int.narrow(list.len(entry)))
+                list.append(mut body, entry)
+            }
+            let (
+                want_data,
+                want_offs,
+            ) = k5_ref_parse_var(body, 0u64, list.len(body), count, is_text)?
+            let mut got_data: Bytes = list.new()
+            let mut got_offs: List[u64] = list.new()
+            list.push(mut got_offs, 0u64)
+            parse_var_entries(
+                body,
+                0u64,
+                list.len(body),
+                count,
+                is_text,
+                string.from("col"),
+                mut got_data,
+                mut got_offs,
+            )
+                ?=> |_| "parse_var_entries failed"
+            if list.len(got_offs) != count + 1 {
+                return Error(
+                    "parse_var_entries offsets len mismatch is_text=\(is_text) count=\(count)",
+                )
+            }
+            for i in 0u64 .. count {
+                let g_start = got_offs[i]
+                let g_end = got_offs[i + 1]
+                let w_start = want_offs[i]
+                let w_end = want_offs[i + 1]
+                let w_len = w_end - w_start
+                if g_end < g_start + 4 {
+                    return Error("parse_var_entries short slot at i=\(i)")
+                }
+                let prefix_len: u64 = int.widen((list.word_le(got_data, g_start) : u32))
+                if prefix_len != w_len || (g_end - (g_start + 4)) != w_len {
+                    return Error("parse_var_entries length mismatch at i=\(i)")
+                }
+                if list.slice(got_data, g_start + 4, g_end)
+                    != list.slice(want_data, w_start, w_end) {
+                    return Error("parse_var_entries payload mismatch is_text=\(is_text) i=\(i)")
+                }
+            }
+        }
+    }
+
+    // 2. Adversarial invalid UTF-8 inputs: Text MUST reject, Blob MUST accept.
+    let bad_utf8s: List[
+        Bytes,
+    ] = [b"\x80", b"\xff\xfe", b"\xc0\xaf", b"\xed\xa0\x80", b"\xe2\x82", b"ok-prefix\xf0\x9f\x9a"]
+    for bad in bad_utf8s {
+        let mut body: Bytes = list.new()
+        k5_put_u32_le(mut body, 5u32)
+        list.append(mut body, b"valid")
+        k5_put_u32_le(mut body, int.narrow(list.len(bad)))
+        list.append(mut body, bad)
+        k5_put_u32_le(mut body, 3u32)
+        list.append(mut body, b"end")
+        let mut gd: Bytes = list.new()
+        let mut go: List[u64] = [0u64]
+        if let Ok(
+            _,
+        ) = parse_var_entries(
+            body,
+            0u64,
+            list.len(body),
+            3u64,
+            true,
+            string.from("t"),
+            mut gd,
+            mut go,
+        ) {
+            return Error("parse_var_entries accepted invalid UTF-8 for Text")
+        }
+        let mut bd: Bytes = list.new()
+        let mut bo: List[u64] = [0u64]
+        parse_var_entries(body, 0u64, list.len(body), 3u64, false, string.from("b"), mut bd, mut bo)
+            ?=> |_| "parse_var_entries rejected valid Blob bytes"
+    }
+
+    // 3. Nullable & required masked PLAIN varlen decode (sparse & dense masks) vs unmasked oracle.
+    let rows = 1200u64
+    let cols_schema: List[
+        Column,
+    ] = [
+        Column(name: string.from("k"), kind: Int(64), nullable: false),
+        Column(name: string.from("txt_req"), kind: Text, nullable: false),
+        Column(name: string.from("txt_opt"), kind: Text, nullable: true),
+        Column(name: string.from("bin_opt"), kind: Blob, nullable: true),
+    ]
+    let mut ks: List[i64] = list.with_capacity(rows)
+    let mut tr_buf = string.new()
+    let mut tr_off: List[u64] = [0u64]
+    let mut to_buf = string.new()
+    let mut to_off: List[u64] = [0u64]
+    let mut to_val: Bytes = list.with_capacity(rows)
+    let mut bo_buf: Bytes = list.new()
+    let mut bo_off: List[u64] = [0u64]
+    let mut bo_val: Bytes = list.with_capacity(rows)
+    for r in 0u64 .. rows {
+        list.push(mut ks, int.narrow(r))
+        // Unique high-cardinality strings so writer uses PLAIN encoding (not dict!).
+        let s = "row-\(r)-unique-payload-\(r * 131)"
+        string.push(mut tr_buf, s)
+        list.push(mut tr_off, list.len(string.as_bytes(tr_buf)))
+        if (r % 5) == 0 {
+            list.push(mut to_val, 0u8)
+            list.push(mut to_off, list.len(string.as_bytes(to_buf)))
+            list.push(mut bo_val, 0u8)
+            list.push(mut bo_off, list.len(bo_buf))
+        } else {
+            list.push(mut to_val, 1u8)
+            string.push(mut to_buf, "opt-\(r)-\(r * 17)")
+            list.push(mut to_off, list.len(string.as_bytes(to_buf)))
+            list.push(mut bo_val, 1u8)
+            list.push(mut bo_buf, int.truncate(r))
+            list.push(mut bo_buf, int.truncate(r >> 8))
+            list.push(mut bo_buf, 0xffu8)
+            list.push(mut bo_off, list.len(bo_buf))
+        }
+    }
+    let inputs: List[
+        ColumnInput,
+    ] = [
+        Int64Col(take ks, list.new()),
+        TextCol(take tr_buf, take tr_off, list.new()),
+        TextCol(take to_buf, take to_off, take to_val),
+        BlobCol(take bo_buf, take bo_off, take bo_val),
+    ]
+    let file_bytes = write_columns(cols_schema, Uncompressed, 400u64, list.new(), inputs)
+        ?=> |_| "write_columns varlen failed"
+    let f = open(file_bytes, limits()) ?=> |_| "open varlen failed"
+    // Full unmasked oracle
+    let p_all = plan(f, everything()) ?=> |_| "plan all failed"
+    let mut all_rows: List[List[Cell]] = list.new()
+    for n in 0u64 .. list.len(p_all.groups) {
+        let b = read_group(f, p_all, n, file_bytes, [], limits()) ?=> |_| "read_group all failed"
+        for r in 0u64 .. b.rows {
+            let mut row: List[Cell] = list.new()
+            for c in 0u64 .. list.len(b.columns) {
+                list.push(mut row, clone(b.columns[c][r]))
+            }
+            list.push(mut all_rows, take row)
+        }
+    }
+    // Sparse filter (k >= 1180) and dense filter (k >= 50)
+    let preds: List[
+        (i64, Pred),
+    ] = [
+        (1180i64, Ge(string.from("k"), Signed(1180i64))),
+        (50i64, Ge(string.from("k"), Signed(50i64))),
+    ]
+    for (thresh, pred) in preds {
+        let p = plan(f, Query(columns: None, groups: None, filter: Some(clone(pred))))
+            ?=> |_| "plan pred failed"
+        let mut got_rows: List[List[Cell]] = list.new()
+        for n in 0u64 .. list.len(p.groups) {
+            let b = read_group(f, p, n, file_bytes, [], limits()) ?=> |_| "read_group pred failed"
+            for r in 0u64 .. b.rows {
+                let mut row: List[Cell] = list.new()
+                for c in 0u64 .. list.len(b.columns) {
+                    list.push(mut row, clone(b.columns[c][r]))
+                }
+                list.push(mut got_rows, take row)
+            }
+        }
+        let mut want_rows: List[List[Cell]] = list.new()
+        for row in all_rows {
+            if let Signed(v) = row[0] {
+                if v >= thresh {
+                    list.push(mut want_rows, clone(row))
+                }
+            }
+        }
+        if list.len(got_rows) != list.len(want_rows) {
+            return Error("masked varlen decode row count mismatch at thresh=\(thresh)")
+        }
+        for ri in 0u64 .. list.len(got_rows) {
+            if list.len(got_rows[ri]) != list.len(want_rows[ri]) {
+                return Error("masked varlen decode col count mismatch at thresh=\(thresh)")
+            }
+            for ci in 0u64 .. list.len(got_rows[ri]) {
+                if !k5_cell_bit_eq(got_rows[ri][ci], want_rows[ri][ci]) {
+                    return Error(
+                        "masked varlen decode mismatch at thresh=\(thresh) r=\(ri) c=\(ci)",
+                    )
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// =========================================================================
+// Law 3: BufDict32 / BufDict64 fused filter, gather, fold, agg & fast-asm
+// =========================================================================
+
+type K5DictRec: codec {
+    i32c: Option[i32],
+    u32c: u32,
+    i64c: Option[i64],
+    u64c: u64,
+    f32c: Option[f32],
+    f64c: Option[f64],
+    txt: Option[String],
+}
+
+type K5AggSum: cross {
+    rows: u64,
+    i32_cnt: u64,
+    i32_sum: i64,
+    u32_cnt: u64,
+    u32_sum: u64,
+    i64_cnt: u64,
+    i64_sum: i64,
+    u64_cnt: u64,
+    u64_sum: u64,
+    f32_cnt: u64,
+    f32_nans: u64,
+    f64_cnt: u64,
+    f64_nans: u64,
+    f64_sum_bits: u64,
+    txt_cnt: u64,
+    txt_bytes: u64,
+    gather_u32_sum: u64,
+    gather_u64_sum: u64,
+    fold_u32_sum: u64,
+    fold_u64_sum: u64,
+    fold_var_bytes: u64,
+}
+
+fn k5_fold_dict_group(g: ColumnGroup, _ctx: u64) -> K5AggSum {
+    let rows = group_surviving_rows(g)
+    let ai32 = col_agg_i64(g, 0u64)
+    let au32 = col_agg_u64(g, 1u64)
+    let ai64 = col_agg_i64(g, 2u64)
+    let au64 = col_agg_u64(g, 3u64)
+    let af32 = col_agg_f64(g, 4u64)
+    let af64 = col_agg_f64(g, 5u64)
+    let atxt = col_agg_var(g, 6u64)
+
+    // Exercise col_gather_u32 / col_gather_u64 directly
+    let mut g32_vals: List[u32] = list.new()
+    let mut g32_valid: Bytes = list.new()
+    col_gather_u32(g, 1u64, mut g32_vals, mut g32_valid)
+    let mut gather_u32_sum = 0u64
+    let g32_hv = list.len(g32_valid) > 0
+    for i in 0u64 .. list.len(g32_vals) {
+        if !g32_hv || g32_valid[i] != 0 {
+            gather_u32_sum = gather_u32_sum + (int.widen(g32_vals[i]) : u64)
+        }
+    }
+    let mut g64_vals: List[u64] = list.new()
+    let mut g64_valid: Bytes = list.new()
+    col_gather_u64(g, 3u64, mut g64_vals, mut g64_valid)
+    let mut gather_u64_sum = 0u64
+    let g64_hv = list.len(g64_valid) > 0
+    for i in 0u64 .. list.len(g64_vals) {
+        if !g64_hv || g64_valid[i] != 0 {
+            gather_u64_sum = gather_u64_sum + g64_vals[i]
+        }
+    }
+
+    // Exercise col_fold_u32 / col_fold_u64 / col_fold_var + col_dict_counts
+    let fold_u32_sum = col_fold_u32(
+        g,
+        1u64,
+        0u64,
+        scoped fn(acc: u64, v: u32) -> u64 {
+            acc + (int.widen(v) : u64)
+        },
+    )
+    let fold_u64_sum = col_fold_u64(
+        g,
+        3u64,
+        0u64,
+        scoped fn(acc: u64, v: u64) -> u64 {
+            acc + v
+        },
+    )
+    let fold_var_bytes = col_fold_var(
+        g,
+        6u64,
+        0u64,
+        scoped fn(acc: u64, b: Bytes) -> u64 {
+            acc + list.len(b)
+        },
+    )
+    // Verify col_dict_counts when column is dict-encoded
+    let mut dc: List[u64] = list.new()
+    if col_dict_counts(g, 1u64, mut dc) {
+        let dict32 = col_dict_u32(g, 1u64)
+        let mut check_sum = 0u64
+        for j in 0u64 .. list.len(dc) {
+            check_sum = check_sum + dc[j] * (int.widen(dict32[j]) : u64)
+        }
+        if check_sum != fold_u32_sum {
+            fail("col_dict_counts u32 sum mismatch")
+        }
+    }
+    let mut dc64: List[u64] = list.new()
+    if col_dict_counts(g, 3u64, mut dc64) {
+        let dict64 = col_dict_u64(g, 3u64)
+        let mut check_sum = 0u64
+        for j in 0u64 .. list.len(dc64) {
+            check_sum = check_sum + dc64[j] * dict64[j]
+        }
+        if check_sum != fold_u64_sum {
+            fail("col_dict_counts u64 sum mismatch")
+        }
+    }
+
+    K5AggSum(
+        rows,
+        i32_cnt: ai32.count,
+        i32_sum: ai32.sum,
+        u32_cnt: au32.count,
+        u32_sum: au32.sum,
+        i64_cnt: ai64.count,
+        i64_sum: ai64.sum,
+        u64_cnt: au64.count,
+        u64_sum: au64.sum,
+        f32_cnt: af32.count,
+        f32_nans: af32.nans,
+        f64_cnt: af64.count,
+        f64_nans: af64.nans,
+        f64_sum_bits: float.to_bits64(af64.sum),
+        txt_cnt: atxt.count,
+        txt_bytes: atxt.total_bytes,
+        gather_u32_sum,
+        gather_u64_sum,
+        fold_u32_sum,
+        fold_u64_sum,
+        fold_var_bytes,
+    )
+}
+
+@test
+fn knockout5_bufdict32_and_bufdict64_fused_filter_gather_agg_oracle() -> Result[(), String] {
+    let f32_nan = float.from_bits32(0x7fc00001u32)
+    let f32_neg0 = float.from_bits32(0x80000000u32)
+    let f64_nan = float.from_bits64(0x7ff8000000000001u64)
+    let f64_neg0 = float.from_bits64(0x8000000000000000u64)
+
+    // Group 0: low-cardinality dict across all 7 columns (BufDict32/BufDict64/BufDictVar)
+    // Group 1: mixed high-cardinality (forces PLAIN / dict fallback pages alongside dict!)
+    // Group 2: all-null nullable columns + edge values
+    let i32_dict: List[i32] = [-2147483648i32, -100i32, 0i32, 42i32, 2147483647i32]
+    let u32_dict: List[u32] = [0u32, 7u32, 1000u32, 0x7fffffffu32, 0xffffffffu32]
+    let i64_dict: List[i64] = [-9000000000000i64, -1i64, 0i64, 1234567890123i64, 9000000000000i64]
+    let u64_dict: List[u64] = [0u64, 1u64, 42u64, 1000000000000u64, 0x00ffffffffffffffu64]
+    let f32_dict: List[f32] = [f32_neg0, 0.0f32, 1.5f32, -3.25f32, f32_nan]
+    let f64_dict: List[f64] = [f64_neg0, 0.0f64, 2.5f64, -12.75f64, f64_nan]
+    let txt_dict: List[
+        String,
+    ] = [
+        string.from(""),
+        string.from("alpha"),
+        string.from("beta"),
+        string.from("gamma"),
+        string.from("delta"),
+    ]
+
+    for comp in [Uncompressed, Zstd(3)] {
+        let mut tbl: Table[K5DictRec] = table(comp, 300u64) ?=> |_| "table init failed"
+        // Group 0: 300 rows pure dict
+        for r in 0u64 .. 300 {
+            let i32c = if (r % 6) == 0 {
+                None
+            } else {
+                Some(i32_dict[r % 5])
+            }
+            let i64c = if (r % 7) == 0 {
+                None
+            } else {
+                Some(i64_dict[(r * 3) % 5])
+            }
+            let f32c = if (r % 8) == 0 {
+                None
+            } else {
+                Some(f32_dict[(r * 2) % 5])
+            }
+            let f64c = if (r % 9) == 0 {
+                None
+            } else {
+                Some(f64_dict[(r * 4) % 5])
+            }
+            let txt = if (r % 10) == 0 {
+                None
+            } else {
+                Some(clone(txt_dict[r % 5]))
+            }
+            append(
+                mut tbl,
+                K5DictRec(
+                    i32c,
+                    u32c: u32_dict[(r * 2) % 5],
+                    i64c,
+                    u64c: u64_dict[(r * 3) % 5],
+                    f32c,
+                    f64c,
+                    txt: take txt,
+                ),
+            )
+                ?=> |_| "append g0"
+        }
+        // Group 1: 300 rows unique values (triggers PLAIN fallback!)
+        for r in 0u64 .. 300 {
+            let f64_v = if (r % 11) == 0 {
+                f64_nan
+            } else if (r % 13) == 0 {
+                f64_neg0
+            } else {
+                float.from_int((int.narrow(r) : i64) - 150i64) * 0.5f64
+            }
+            append(
+                mut tbl,
+                K5DictRec(
+                    i32c: Some((int.narrow(r) : i32) - 100i32),
+                    u32c: int.narrow(r * 7 + 3),
+                    i64c: Some((int.narrow(r) : i64) * 1000i64 - 50000i64),
+                    u64c: r * 997 + 11,
+                    f32c: Some(float.from_int((int.narrow(r) : i32)) * 0.25f32),
+                    f64c: Some(f64_v),
+                    txt: Some("u-\(r)-\(r * 31)"),
+                ),
+            )
+                ?=> |_| "append g1"
+        }
+        // Group 2: 120 rows all-null optionals + low-card required
+        for r in 0u64 .. 120 {
+            append(
+                mut tbl,
+                K5DictRec(
+                    i32c: None,
+                    u32c: u32_dict[r % 2],
+                    i64c: None,
+                    u64c: u64_dict[r % 2],
+                    f32c: None,
+                    f64c: None,
+                    txt: None,
+                ),
+            )
+                ?=> |_| "append g2"
+        }
+        let data = table_finish(take tbl)
+        let f = open(data, limits()) ?=> |_| "open dict file failed"
+
+        let preds: List[
+            Option[Pred],
+        ] = [
+            None,
+            Some(Eq(string.from("f64c"), Real(0.0f64))),
+            Some(And([
+                Ge(string.from("i32c"), Signed(-100i64)),
+                Le(string.from("u32c"), Unsigned(1000u64)),
+                Gt(string.from("f64c"), Real(-50.0f64)),
+                NotNull(string.from("txt")),
+            ])),
+            Some(And([IsNull(string.from("i32c")), Eq(string.from("u64c"), Unsigned(1u64))])),
+            Some(Or([
+                Eq(string.from("txt"), Chars(string.from("alpha"))),
+                Gt(string.from("u64c"), Unsigned(250000u64)),
+            ])),
+            Some(Eq(string.from("i32c"), Signed(999999999i64))),
+        ]
+
+        for opt_pred in preds {
+            let q = Query(columns: None, groups: None, filter: clone(opt_pred))
+            let p = plan(f, q) ?=> |_| "plan dict query failed"
+            let parts = fold_column_groups(f, p, data, [], limits(), 0u64, k5_fold_dict_group)
+                ?=> |_| "fold_column_groups failed"
+            // Compare EVERY planned group directly against dense cell-by-cell read_group oracle
+            for n in 0u64 .. list.len(p.groups) {
+                let b = read_group(f, p, n, data, [], limits()) ?=> |_| "read_group failed"
+                let got = parts[n]
+                let mut i32_cnt = 0u64
+                let mut i32_sum = 0i64
+                let mut u32_cnt = 0u64
+                let mut u32_sum = 0u64
+                let mut i64_cnt = 0u64
+                let mut i64_sum = 0i64
+                let mut u64_cnt = 0u64
+                let mut u64_sum = 0u64
+                let mut f32_cnt = 0u64
+                let mut f32_nans = 0u64
+                let mut f64_cnt = 0u64
+                let mut f64_nans = 0u64
+                let mut f64_sum = 0.0f64
+                let mut txt_cnt = 0u64
+                let mut txt_bytes = 0u64
+                for r in 0u64 .. b.rows {
+                    if let Signed(v) = b.columns[0][r] {
+                        i32_cnt += 1
+                        i32_sum += v
+                    }
+                    if let Unsigned(v) = b.columns[1][r] {
+                        u32_cnt += 1
+                        u32_sum += v
+                    }
+                    if let Signed(v) = b.columns[2][r] {
+                        i64_cnt += 1
+                        i64_sum += v
+                    }
+                    if let Unsigned(v) = b.columns[3][r] {
+                        u64_cnt += 1
+                        u64_sum += v
+                    }
+                    if let Real(v) = b.columns[4][r] {
+                        f32_cnt += 1
+                        if !float.eq(v, v) {
+                            f32_nans += 1
+                        }
+                    }
+                    if let Real(v) = b.columns[5][r] {
+                        f64_cnt += 1
+                        if !float.eq(v, v) {
+                            f64_nans += 1
+                        } else {
+                            f64_sum += v
+                        }
+                    }
+                    if let Chars(s) = b.columns[6][r] {
+                        txt_cnt += 1
+                        txt_bytes += list.len(string.as_bytes(s))
+                    }
+                }
+                if got.rows != b.rows
+                    || got.i32_cnt != i32_cnt
+                    || got.i32_sum != i32_sum
+                    || got.u32_cnt != u32_cnt
+                    || got.u32_sum != u32_sum
+                    || got.i64_cnt != i64_cnt
+                    || got.i64_sum != i64_sum
+                    || got.u64_cnt != u64_cnt
+                    || got.u64_sum != u64_sum
+                    || got.f32_cnt != f32_cnt
+                    || got.f32_nans != f32_nans
+                    || got.f64_cnt != f64_cnt
+                    || got.f64_nans != f64_nans
+                    || got.txt_cnt != txt_cnt
+                    || got.txt_bytes != txt_bytes
+                    || got.gather_u32_sum != u32_sum
+                    || got.gather_u64_sum != u64_sum
+                    || got.fold_u32_sum != u32_sum
+                    || got.fold_u64_sum != u64_sum
+                    || got.fold_var_bytes != txt_bytes {
+                    return Error("BufDict fused agg/gather/fold mismatch on group \(n)")
+                }
+            }
+            // Also verify typed fast-assembly read_rows matches read_group row count & values
+            let rdr: Reader[K5DictRec] = reader(f, Exact) ?=> |_| "typed reader failed"
+            let mut typed_rows = 0u64
+            for n in 0u64 .. list.len(p.groups) {
+                let recs = read_rows(rdr, f, p, n, data, [], limits())
+                    ?=> |_| "typed read_rows failed"
+                typed_rows += list.len(recs)
+            }
+            let mut expected_rows = 0u64
+            for part in parts {
+                expected_rows += part.rows
+            }
+            if typed_rows != expected_rows {
+                return Error("typed fast-assembly row count mismatch")
+            }
+        }
+    }
+
+    // Large-dictionary (>1024 entries) + selective mask (kept * 8 < rows):
+    // exercises zero-copy lazy_dict in decode_chunk_raw32 & decode_chunk_raw64
+    // (both required and nullable, Uncompressed and Zstd(3)).
+    let lrows = 3000u64
+    let lcols: List[
+        Column,
+    ] = [
+        Column(name: string.from("k"), kind: Int(64), nullable: false),
+        Column(name: string.from("d32_req"), kind: Int(32), nullable: false),
+        Column(name: string.from("d32_opt"), kind: Uint(32), nullable: true),
+        Column(name: string.from("d64_req"), kind: Int(64), nullable: false),
+        Column(name: string.from("d64_opt"), kind: Uint(64), nullable: true),
+    ]
+    let mut lk: List[i64] = list.with_capacity(lrows)
+    let mut ld32_req: List[i32] = list.with_capacity(lrows)
+    let mut ld32_opt: List[u32] = list.with_capacity(lrows)
+    let mut ld32_val: Bytes = list.with_capacity(lrows)
+    let mut ld64_req: List[i64] = list.with_capacity(lrows)
+    let mut ld64_opt: List[u64] = list.with_capacity(lrows)
+    let mut ld64_val: Bytes = list.with_capacity(lrows)
+    for r in 0u64 .. lrows {
+        list.push(mut lk, int.narrow(r))
+        // 1500 unique values repeated twice -> dictionary encoded with >1024 entries!
+        let u = r % 1500u64
+        list.push(mut ld32_req, int.truncate(u * 7u64) - 5000i32)
+        if (r % 5) == 0 {
+            list.push(mut ld32_opt, 0u32)
+            list.push(mut ld32_val, 0u8)
+        } else {
+            list.push(mut ld32_opt, int.narrow(u * 13u64 + 1u64))
+            list.push(mut ld32_val, 1u8)
+        }
+        list.push(mut ld64_req, int.truncate(u * 100003u64) - 50000000i64)
+        if (r % 7) == 0 {
+            list.push(mut ld64_opt, 0u64)
+            list.push(mut ld64_val, 0u8)
+        } else {
+            list.push(mut ld64_opt, u * 1000003u64 + 9u64)
+            list.push(mut ld64_val, 1u8)
+        }
+    }
+    let linputs: List[
+        ColumnInput,
+    ] = [
+        Int64Col(take lk, list.new()),
+        Int32Col(take ld32_req, list.new()),
+        Uint32Col(take ld32_opt, take ld32_val),
+        Int64Col(take ld64_req, list.new()),
+        Uint64Col(take ld64_opt, take ld64_val),
+    ]
+    for comp in [Uncompressed, Zstd(3)] {
+        let lbytes = write_columns(lcols, comp, lrows, list.new(), linputs)
+            ?=> |_| "write_columns lazy_dict failed"
+        let lf = open(lbytes, limits()) ?=> |_| "open lazy_dict failed"
+        // Select ~2% of rows (k >= 2940 -> 60 rows, kept * 8 = 480 < 3000)
+        let lp = plan(
+            lf,
+            Query(columns: None, groups: None, filter: Some(Ge(string.from("k"), Signed(2940i64)))),
+        )
+            ?=> |_| "plan lazy_dict failed"
+        let lb = read_group(lf, lp, 0u64, lbytes, [], limits())
+            ?=> |_| "read_group lazy_dict failed"
+        if lb.rows != 60u64 {
+            return Error("lazy_dict filtered row count mismatch: got \(lb.rows)")
+        }
+        for i in 0u64 .. 60u64 {
+            let r = 2940u64 + i
+            let u = r % 1500u64
+            let w_d32_req: i64 = int.widen(int.truncate(u * 7u64) - 5000i32)
+            let w_d32_opt: Cell = if (r % 5) == 0 {
+                Missing
+            } else {
+                Unsigned(u * 13u64 + 1u64)
+            }
+            let w_d64_req: i64 = int.truncate(u * 100003u64) - 50000000i64
+            let w_d64_opt: Cell = if (r % 7) == 0 {
+                Missing
+            } else {
+                Unsigned(u * 1000003u64 + 9u64)
+            }
+            if !k5_cell_bit_eq(lb.columns[0][i], Signed(int.narrow(r)))
+                || !k5_cell_bit_eq(lb.columns[1][i], Signed(w_d32_req))
+                || !k5_cell_bit_eq(lb.columns[2][i], w_d32_opt)
+                || !k5_cell_bit_eq(lb.columns[3][i], Signed(w_d64_req))
+                || !k5_cell_bit_eq(lb.columns[4][i], w_d64_opt) {
+                return Error("lazy_dict decoded cell mismatch at row \(r)")
+            }
+        }
+    }
+    Ok(())
+}
+
+// =========================================================================
+// Law 4: Direct ColBuf -> Writer transcode oracle & exact footer statistics
+// =========================================================================
+
+fn k5_cell_bit_eq(a: Cell, b: Cell) -> bool {
+    match (a, b) {
+        (Missing, Missing) => true,
+        (Flag(x), Flag(y)) => x == y,
+        (Signed(x), Signed(y)) => x == y,
+        (Unsigned(x), Unsigned(y)) => x == y,
+        (Real(x), Real(y)) => float.to_bits64(x) == float.to_bits64(y),
+        (Chars(x), Chars(y)) => x == y,
+        (Octets(x), Octets(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn k5_opt_cell_bit_eq(a: Option[Cell], b: Option[Cell]) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => k5_cell_bit_eq(x, y),
+        _ => false,
+    }
+}
+
+fn k5_decode_all_batches(data: Bytes) -> Result[(File, List[Batch]), String] {
+    let f = open(data, limits()) ?=> |_| "open failed"
+    let p = plan(f, everything()) ?=> |_| "plan failed"
+    let mut batches: List[Batch] = list.with_capacity(list.len(p.groups))
+    for n in 0u64 .. list.len(p.groups) {
+        let b = read_group(f, p, n, data, [], limits()) ?=> |_| "read_group failed"
+        list.push(mut batches, take b)
+    }
+    Ok((take f, take batches))
+}
+
+fn k5_write_batches_via_writer(
+    cols: List[Column],
+    comp: Compression,
+    batches: List[Batch],
+) -> Result[Bytes, String] {
+    let mut w = writer(clone(cols), comp, 0x7fffffff) ?=> |_| "writer init failed"
+    let nc = list.len(cols)
+    for b in batches {
+        if b.rows == 0 {
+            continue
+        }
+        for r in 0u64 .. b.rows {
+            for c in 0u64 .. nc {
+                let k = cols[c].kind
+                let cell = b.columns[c][r]
+                match cell {
+                    Missing => push_null(mut w),
+                    Flag(v) => push_bool(mut w, v),
+                    Signed(v) => push_i64(mut w, v),
+                    Unsigned(v) => push_u64(mut w, v),
+                    Real(v) => match k {
+                        Float => push_f32(mut w, float.narrow(v)),
+                        _ => push_f64(mut w, v),
+                    },
+                    Chars(s) => push_text(mut w, s),
+                    Octets(bs) => push_bytes(mut w, bs),
+                }
+            }
+        }
+        flush_group(mut w)
+    }
+    Ok(finish(take w))
+}
+
+@test
+fn knockout5_direct_colbuf_transcode_oracle_and_exact_stats() -> Result[(), String] {
+    let cols: List[
+        Column,
+    ] = [
+        Column(name: string.from("c_bool"), kind: Bool, nullable: true),
+        Column(name: string.from("c_i8"), kind: Int(8), nullable: false),
+        Column(name: string.from("c_i16"), kind: Int(16), nullable: true),
+        Column(name: string.from("c_i32_dict"), kind: Int(32), nullable: true),
+        Column(name: string.from("c_i32_plain"), kind: Int(32), nullable: false),
+        Column(name: string.from("c_i64_dict"), kind: Int(64), nullable: true),
+        Column(name: string.from("c_u8"), kind: Uint(8), nullable: false),
+        Column(name: string.from("c_u16"), kind: Uint(16), nullable: true),
+        Column(name: string.from("c_u32"), kind: Uint(32), nullable: false),
+        Column(name: string.from("c_u64_plain"), kind: Uint(64), nullable: true),
+        Column(name: string.from("c_f32"), kind: Float, nullable: true),
+        Column(name: string.from("c_f64"), kind: Double, nullable: true),
+        Column(name: string.from("c_txt_dict"), kind: Text, nullable: true),
+        Column(name: string.from("c_txt_plain"), kind: Text, nullable: false),
+        Column(name: string.from("c_blob"), kind: Blob, nullable: true),
+        Column(name: string.from("c_ts"), kind: Micros, nullable: false),
+    ]
+    let f32_nan = float.from_bits32(0x7fc00000u32)
+    let f32_neg0 = float.from_bits32(0x80000000u32)
+    let f64_nan = float.from_bits64(0x7ff8000000000000u64)
+    let f64_neg0 = float.from_bits64(0x8000000000000000u64)
+
+    let mut w = writer(clone(cols), Zstd(3), 180u64) ?=> |_| "src writer failed"
+    let dict_strs: List[
+        String,
+    ] = [string.from("red"), string.from("green"), string.from("blue"), string.from("gold")]
+    for r in 0u64 .. 540 {
+        // c_bool
+        if (r % 5) == 0 {
+            push_null(mut w)
+        } else {
+            push_bool(mut w, (r % 2) == 1)
+        }
+        // c_i8
+        push_i64(mut w, (int.narrow(r % 200) : i64) - 100i64)
+        // c_i16
+        if (r % 7) == 0 {
+            push_null(mut w)
+        } else {
+            push_i64(mut w, (int.narrow(r % 1000) : i64) - 500i64)
+        }
+        // c_i32_dict (low card)
+        if (r % 6) == 0 {
+            push_null(mut w)
+        } else {
+            push_i64(mut w, (int.narrow(r % 4) : i64) * 100i64 - 150i64)
+        }
+        // c_i32_plain (unique)
+        push_i64(mut w, (int.narrow(r) : i64) * 17i64 - 4000i64)
+        // c_i64_dict
+        if (r % 9) == 0 {
+            push_null(mut w)
+        } else {
+            push_i64(mut w, (int.narrow(r % 5) : i64) * 1000000000i64 - 2000000000i64)
+        }
+        // c_u8
+        push_u64(mut w, (r * 3) & 0xffu64)
+        // c_u16
+        if (r % 8) == 0 {
+            push_null(mut w)
+        } else {
+            push_u64(mut w, (r * 251) % 65535)
+        }
+        // c_u32
+        push_u64(mut w, r * 13 + 5)
+        // c_u64_plain
+        if (r % 11) == 0 {
+            push_null(mut w)
+        } else {
+            push_u64(mut w, r * 1000003 + 7)
+        }
+        // c_f32 (with NaN & -0.0)
+        if (r % 10) == 0 {
+            push_null(mut w)
+        } else if (r % 13) == 0 {
+            push_f32(mut w, f32_nan)
+        } else if (r % 14) == 0 {
+            push_f32(mut w, f32_neg0)
+        } else {
+            push_f32(mut w, float.from_int((int.narrow(r % 20) : i64) - 10i64) * 0.5f32)
+        }
+        // c_f64 (with NaN & -0.0)
+        if (r % 12) == 0 {
+            push_null(mut w)
+        } else if (r % 15) == 0 {
+            push_f64(mut w, f64_nan)
+        } else if (r % 16) == 0 {
+            push_f64(mut w, f64_neg0)
+        } else {
+            push_f64(mut w, float.from_int((int.narrow(r % 30) : i64) - 15i64) * 0.25f64)
+        }
+        // c_txt_dict
+        if (r % 4) == 0 {
+            push_null(mut w)
+        } else {
+            push_text(mut w, dict_strs[r % 4])
+        }
+        // c_txt_plain
+        push_text(mut w, "plain-\(r)-\(r * 7)")
+        // c_blob
+        if (r % 6) == 0 {
+            push_null(mut w)
+        } else {
+            let mut bb: Bytes = list.new()
+            list.push(mut bb, int.truncate(r))
+            list.push(mut bb, 0xaau8)
+            list.push(mut bb, int.truncate(r >> 4))
+            push_bytes(mut w, bb)
+        }
+        // c_ts
+        push_i64(mut w, 1700000000000000i64 + (int.narrow(r) : i64) * 1000i64)
+    }
+    let src_bytes = finish(take w)
+    let src_f = open(src_bytes, limits()) ?=> |_| "open src failed"
+
+    // Test cases: (1) unfiltered all-columns Zstd->Uncompressed, (2) projected reordered
+    // Uncompressed->Zstd, (3) selective filter dropping rows across groups (including 0-match group).
+    let queries: List[
+        (Query, Compression),
+    ] = [
+        (everything(), Uncompressed),
+        (
+            Query(
+                columns: Some([
+                    string.from("c_txt_dict"),
+                    string.from("c_f64"),
+                    string.from("c_i32_dict"),
+                    string.from("c_txt_plain"),
+                    string.from("c_bool"),
+                ]),
+                groups: None,
+                filter: None,
+            ),
+            Zstd(3),
+        ),
+        (
+            Query(
+                columns: None,
+                groups: None,
+                filter: Some(And([
+                    Ge(string.from("c_i32_plain"), Signed(-500i64)),
+                    Le(string.from("c_i32_plain"), Signed(3500i64)),
+                ])),
+            ),
+            Zstd(1),
+        ),
+    ]
+
+    for (q, dst_comp) in queries {
+        let p = plan(src_f, clone(q)) ?=> |_| "plan transcode failed"
+        let dst_cols = plan_columns(src_f, p) ?=> |_| "plan_columns failed"
+        let got_bytes = transcode(src_f, p, src_bytes, dst_comp, list.new(), limits())
+            ?=> |_| "transcode failed"
+
+        // Build reference output using standard row Writer over read_group cells.
+        let mut src_batches: List[Batch] = list.new()
+        for n in 0u64 .. list.len(p.groups) {
+            let b = read_group(src_f, p, n, src_bytes, [], limits()) ?=> |_| "read_group ref failed"
+            list.push(mut src_batches, take b)
+        }
+        let ref_bytes = k5_write_batches_via_writer(dst_cols, dst_comp, src_batches)?
+
+        let (got_f, got_batches) = k5_decode_all_batches(got_bytes)?
+        let (ref_f, ref_batches) = k5_decode_all_batches(ref_bytes)?
+
+        if list.len(got_batches) != list.len(ref_batches) {
+            return Error("transcode group count mismatch")
+        }
+        for gi in 0u64 .. list.len(got_batches) {
+            let gb = got_batches[gi]
+            let rb = ref_batches[gi]
+            if gb.rows != rb.rows || list.len(gb.columns) != list.len(rb.columns) {
+                return Error("transcode batch shape mismatch at group \(gi)")
+            }
+            for c in 0u64 .. list.len(gb.columns) {
+                for r in 0u64 .. gb.rows {
+                    if !k5_cell_bit_eq(gb.columns[c][r], rb.columns[c][r]) {
+                        return Error("transcode cell bit mismatch at g=\(gi) c=\(c) r=\(r)")
+                    }
+                }
+                // Verify exact footer Chunk statistics (values, nulls, nans, min, max)!
+                let gs = got_f.groups[gi].chunks[c]
+                let rs = ref_f.groups[gi].chunks[c]
+                if gs.values != rs.values
+                    || gs.stats.nulls != rs.stats.nulls
+                    || gs.stats.nans != rs.stats.nans
+                    || !k5_opt_cell_bit_eq(gs.stats.min, rs.stats.min)
+                    || !k5_opt_cell_bit_eq(gs.stats.max, rs.stats.max) {
+                    return Error("transcode stats mismatch at g=\(gi) c=\(c)")
+                }
+            }
+        }
+    }
+
+    // Verify prefix-dictionary preservation on a BufDictVar column exceeding
+    // PAGE_BYTES (dict pages followed by PLAIN fallback pages) + masked
+    // PLAIN-fallback decode parity.
+    {
+        let fb_rows = 12000u64
+        let fb_schema: List[
+            Column,
+        ] = [
+            Column(name: string.from("k"), kind: Int(64), nullable: false),
+            Column(name: string.from("txt_fb"), kind: Text, nullable: true),
+        ]
+        let mut ks: List[i64] = list.with_capacity(fb_rows)
+        let mut sbuf = string.new()
+        let mut soffs: List[u64] = list.with_capacity(fb_rows + 1)
+        list.push(mut soffs, 0u64)
+        let mut sval: Bytes = list.with_capacity(fb_rows)
+        let pad =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        for r in 0u64 .. fb_rows {
+            list.push(mut ks, int.narrow(r))
+            if (r % 17) == 0 {
+                list.push(mut sval, 0u8)
+                list.push(mut soffs, list.len(string.as_bytes(sbuf)))
+            } else {
+                list.push(mut sval, 1u8)
+                if r < 4000 {
+                    // Low-cardinality prefix: 200 distinct ~128-byte strings (~26 KB dict)
+                    // repeated ~20x across rows 0..4000 -> ~500 KB PLAIN -> huge dict savings!
+                    string.push(mut sbuf, "pfx-\(r % 200)-\(pad)")
+                } else {
+                    // High-cardinality tail: ~8000 unique ~135-byte strings (> 1 MiB) -> forces
+                    // PLAIN fallback after the dictionary fills PAGE_BYTES!
+                    string.push(mut sbuf, "tail-\(r)-\(r * 73)-\(pad)")
+                }
+                list.push(mut soffs, list.len(string.as_bytes(sbuf)))
+            }
+        }
+        let fb_inputs: List[
+            ColumnInput,
+        ] = [Int64Col(take ks, list.new()), TextCol(take sbuf, take soffs, take sval)]
+        let fb_src = write_columns(clone(fb_schema), Uncompressed, fb_rows, list.new(), fb_inputs)
+            ?=> |_| "write_columns dict+plain fallback failed"
+        let fb_f = open(fb_src, limits()) ?=> |_| "open dict+plain fallback failed"
+        let fb_p = plan(fb_f, everything()) ?=> |_| "plan dict+plain fallback failed"
+        let fb_tc = transcode(fb_f, fb_p, fb_src, Uncompressed, list.new(), limits())
+            ?=> |_| "transcode dict+plain fallback failed"
+        // Transcoded output must preserve the dictionary prefix rather than bloating
+        // the entire prefix back to uncompressed PLAIN (~450 KB savings).
+        if list.len(fb_tc) > list.len(fb_src) + 16384 {
+            return Error(
+                "transcode lost prefix dictionary on dict+plain fallback: src=\(list.len(fb_src)) tc=\(list.len(fb_tc))",
+            )
+        }
+        let (tc_f, tc_batches) = k5_decode_all_batches(fb_tc)?
+        let (_, src_batches) = k5_decode_all_batches(fb_src)?
+        if list.len(tc_batches) != 1 || tc_batches[0].rows != fb_rows {
+            return Error("dict+plain fallback transcode row count mismatch")
+        }
+        for c in 0u64 .. 2 {
+            for r in 0u64 .. fb_rows {
+                if !k5_cell_bit_eq(tc_batches[0].columns[c][r], src_batches[0].columns[c][r]) {
+                    return Error("dict+plain fallback transcode mismatch at c=\(c) r=\(r)")
+                }
+            }
+            let gs = tc_f.groups[0].chunks[c]
+            let rs = fb_f.groups[0].chunks[c]
+            if gs.values != rs.values
+                || gs.stats.nulls != rs.stats.nulls
+                || !k5_opt_cell_bit_eq(gs.stats.min, rs.stats.min)
+                || !k5_opt_cell_bit_eq(gs.stats.max, rs.stats.max) {
+                return Error("dict+plain fallback transcode stats mismatch at c=\(c)")
+            }
+        }
+        // Filtered sparse read over dict+PLAIN fallback column (exercises masked PLAIN skip!)
+        let fp = plan(
+            fb_f,
+            Query(
+                columns: None,
+                groups: None,
+                filter: Some(And([
+                    Ge(string.from("k"), Signed(3900i64)),
+                    Le(string.from("k"), Signed(4200i64)),
+                ])),
+            ),
+        )
+            ?=> |_| "plan dict+plain fallback filter failed"
+        let fb_filt = read_group(fb_f, fp, 0u64, fb_src, [], limits())
+            ?=> |_| "read_group dict+plain fallback filter failed"
+        if fb_filt.rows != 301 {
+            return Error("dict+plain fallback filtered row count mismatch: \(fb_filt.rows)")
+        }
+        for r in 0u64 .. fb_filt.rows {
+            let src_r = 3900 + r
+            for c in 0u64 .. 2 {
+                if !k5_cell_bit_eq(fb_filt.columns[c][r], src_batches[0].columns[c][src_r]) {
+                    return Error("dict+plain fallback filtered mismatch at c=\(c) r=\(r)")
+                }
+            }
+        }
+    }
+
+    // Verify push_decoded_group rejects UnexpectedNull when narrowing nullable -> non-nullable!
+    let narrow_cols: List[
+        Column,
+    ] = [Column(name: string.from("c_bool"), kind: Bool, nullable: false)]
+    let p_one = plan(
+        src_f,
+        Query(columns: Some([string.from("c_bool")]), groups: Some([0u64]), filter: None),
+    )
+        ?=> |_| "plan narrow failed"
+    let got_narrow = fold_column_groups(
+        src_f,
+        p_one,
+        src_bytes,
+        [],
+        limits(),
+        0u64,
+        fn(g: ColumnGroup, _c: u64) -> Result[(), Fault] {
+            let mut nw = writer(
+                [Column(name: string.from("c_bool"), kind: Bool, nullable: false)],
+                Uncompressed,
+                1000u64,
+            )
+                ?=> |e| Rejected(e)
+            push_decoded_group(mut nw, g)
+        },
+    )
+        ?=> |_| "fold narrow failed"
+    match got_narrow[0] {
+        Error(UnexpectedNull(_)) => (),
+        _ => return Error("push_decoded_group did not reject UnexpectedNull"),
+    }
+    let _ = narrow_cols
+    Ok(())
+}
+
+// =========================================================================
+// Law 5: Morsel-sharded ParquetPool / FoldPool concurrency determinism
+// =========================================================================
+
+type K5MorselAcc: cross {
+    rows: u64,
+    i64_sum: i64,
+    u64_sum: u64,
+    f64_sum_bits: u64,
+    txt_bytes: u64,
+    col_hits: u64,
+}
+
+fn k5_fold_morsel_step(g: ColumnGroup, _ctx: u64) -> K5MorselAcc {
+    let rows = if group_is_first_morsel(g) {
+        group_surviving_rows(g)
+    } else {
+        0u64
+    }
+    let mut i64_sum = 0i64
+    let mut u64_sum = 0u64
+    let mut f64_sum = 0.0f64
+    let mut txt_bytes = 0u64
+    let nc = group_column_count(g)
+    let slots = group_col_indices(g)
+    let fields = group_fields(g)
+    for k in 0u64 .. nc {
+        let _ = slots[k]
+        match fields[k].kind {
+            Some(Int(_)) | Some(Micros) => {
+                let a = col_agg_i64(g, k)
+                i64_sum += a.sum
+            },
+            Some(Uint(_)) => {
+                let a = col_agg_u64(g, k)
+                u64_sum += a.sum
+            },
+            Some(Float) | Some(Double) => {
+                let a = col_agg_f64(g, k)
+                f64_sum += a.sum
+            },
+            Some(Text) | Some(Blob) => {
+                let a = col_agg_var(g, k)
+                txt_bytes += a.total_bytes
+            },
+            _ => (),
+        }
+    }
+    K5MorselAcc(
+        rows,
+        i64_sum,
+        u64_sum,
+        f64_sum_bits: float.to_bits64(f64_sum),
+        txt_bytes,
+        col_hits: nc,
+    )
+}
+
+fn k5_reduce_morsels(parts: List[K5MorselAcc]) -> (u64, i64, u64, u64, u64) {
+    let mut rows = 0u64
+    let mut i64_sum = 0i64
+    let mut u64_sum = 0u64
+    let mut f64_sum = 0.0f64
+    let mut txt_bytes = 0u64
+    for p in parts {
+        rows += p.rows
+        i64_sum += p.i64_sum
+        u64_sum += p.u64_sum
+        f64_sum += float.from_bits64(p.f64_sum_bits)
+        txt_bytes += p.txt_bytes
+    }
+    (rows, i64_sum, u64_sum, float.to_bits64(f64_sum), txt_bytes)
+}
+
+fn k5_load_from_bytes(src: Bytes, spans: Spans) -> Result[Bytes, Fault] {
+    let mut total = 0u64
+    for (_, ln) in spans {
+        total += ln
+    }
+    let mut out: Bytes = list.with_capacity(total)
+    for (off, ln) in spans {
+        if off > list.len(src) || ln > list.len(src) - off {
+            return Error(MissingRange(off, ln))
+        }
+        list.append(mut out, list.slice(src, off, off + ln))
+    }
+    Ok(take out)
+}
+
+fn k5_load_batch_from_bytes(
+    src: Bytes,
+    batches: List[Spans],
+) -> Result[List[Shared[Bytes]], Fault] {
+    let mut out: List[Shared[Bytes]] = list.with_capacity(list.len(batches))
+    for sp in batches {
+        let got = k5_load_from_bytes(src, sp)?
+        list.push(mut out, shared.new(take got))
+    }
+    Ok(take out)
+}
+
+fn k5_make_wide_table(ncols: u64, nrows: u64) -> (List[Column], List[ColumnInput]) {
+    let mut schema: List[Column] = list.with_capacity(ncols)
+    let mut cols: List[ColumnInput] = list.with_capacity(ncols)
+    for c in 0u64 .. ncols {
+        let kind_mod = c % 4
+        if kind_mod == 0 {
+            list.push(mut schema, Column(name: "i_\(c)", kind: Int(64), nullable: false))
+            let mut vs: List[i64] = list.with_capacity(nrows)
+            for r in 0u64 .. nrows {
+                list.push(mut vs, (int.narrow(r) : i64) * (int.narrow(c + 1) : i64) - 500i64)
+            }
+            list.push(mut cols, Int64Col(take vs, list.new()))
+        } else if kind_mod == 1 {
+            list.push(mut schema, Column(name: "u_\(c)", kind: Uint(64), nullable: true))
+            let mut vs: List[u64] = list.with_capacity(nrows)
+            let mut val: Bytes = list.with_capacity(nrows)
+            for r in 0u64 .. nrows {
+                if ((r + c) % 9) == 0 {
+                    list.push(mut vs, 0u64)
+                    list.push(mut val, 0u8)
+                } else {
+                    list.push(mut vs, r * 31 + c * 17)
+                    list.push(mut val, 1u8)
+                }
+            }
+            list.push(mut cols, Uint64Col(take vs, take val))
+        } else if kind_mod == 2 {
+            list.push(mut schema, Column(name: "f_\(c)", kind: Double, nullable: false))
+            let mut vs: List[f64] = list.with_capacity(nrows)
+            for r in 0u64 .. nrows {
+                // Exact powers of 2 so f64 sum is invariant even across column groupings!
+                list.push(mut vs, float.from_int((int.narrow((r + c) % 16) : i64)) * 0.25f64)
+            }
+            list.push(mut cols, Float64Col(take vs, list.new()))
+        } else {
+            list.push(mut schema, Column(name: "s_\(c)", kind: Text, nullable: true))
+            let mut buf = string.new()
+            let mut offs: List[u64] = list.with_capacity(nrows + 1)
+            list.push(mut offs, 0u64)
+            let mut val: Bytes = list.with_capacity(nrows)
+            for r in 0u64 .. nrows {
+                if ((r + c) % 11) == 0 {
+                    list.push(mut val, 0u8)
+                    list.push(mut offs, list.len(string.as_bytes(buf)))
+                } else {
+                    list.push(mut val, 1u8)
+                    string.push(mut buf, "col\(c)-row\(r % 128)-payload-xyz")
+                    list.push(mut offs, list.len(string.as_bytes(buf)))
+                }
+            }
+            list.push(mut cols, TextCol(take buf, take offs, take val))
+        }
+    }
+    (take schema, take cols)
+}
+
+@test
+fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[(), String] waits {
+    // Regime A: Multi-RG (10 RGs x 8 cols)
+    // Regime B: Few-RG wide-column (2 RGs x 32 cols, > 400 KiB per RG -> forces intra-RG sharding!)
+    let (schema_a, cols_a) = k5_make_wide_table(8u64, 2500u64)
+    let (schema_b, cols_b) = k5_make_wide_table(32u64, 4000u64)
+    let serial_a = write_columns(clone(schema_a), Uncompressed, 250u64, list.new(), clone(cols_a))
+        ?=> |_| "serial write A failed"
+    let serial_b_plain = write_columns(
+        clone(schema_b),
+        Uncompressed,
+        2000u64,
+        list.new(),
+        clone(cols_b),
+    )
+        ?=> |_| "serial write B plain failed"
+    let serial_b_zstd = write_columns(clone(schema_b), Zstd(3), 2000u64, list.new(), clone(cols_b))
+        ?=> |_| "serial write B zstd failed"
+
+    let batch_a = share_columns(clone(schema_a), take cols_a) ?=> |_| "share_columns A"
+    let batch_b = share_columns(clone(schema_b), take cols_b) ?=> |_| "share_columns B"
+
+    let f_a = open(serial_a, limits()) ?=> |_| "open A"
+    let f_b = open(serial_b_plain, limits()) ?=> |_| "open B"
+    let sh_a = shared.new(clone(serial_a))
+    let sh_b = shared.new(clone(serial_b_plain))
+
+    let q_full = everything()
+    let q_proj_b = Query(
+        columns: Some([
+            string.from("i_0"),
+            string.from("u_1"),
+            string.from("f_2"),
+            string.from("s_3"),
+            string.from("i_16"),
+            string.from("s_31"),
+        ]),
+        groups: None,
+        filter: None,
+    )
+    let q_pred_b = Query(
+        columns: None,
+        groups: None,
+        filter: Some(And([
+            Ge(string.from("i_0"), Signed(200i64)),
+            Le(string.from("i_0"), Signed(2500i64)),
+        ])),
+    )
+    let q_pred_a = Query(
+        columns: None,
+        groups: None,
+        filter: Some(Ge(string.from("i_0"), Signed(500i64))),
+    )
+
+    let p_a_full = plan(f_a, clone(q_full)) ?=> |_| "plan A full"
+    let p_a_pred = plan(f_a, clone(q_pred_a)) ?=> |_| "plan A pred"
+    let p_b_full = plan(f_b, clone(q_full)) ?=> |_| "plan B full"
+    let p_b_proj = plan(f_b, clone(q_proj_b)) ?=> |_| "plan B proj"
+    let p_b_pred = plan(f_b, clone(q_pred_b)) ?=> |_| "plan B pred"
+
+    // Serial read reference oracles
+    let ref_a_full = k5_reduce_morsels(
+        fold_column_groups(f_a, p_a_full, serial_a, [], limits(), 0u64, k5_fold_morsel_step)
+            ?=> |_| "ref fold A full",
+    )
+    let ref_a_pred = k5_reduce_morsels(
+        fold_column_groups(f_a, p_a_pred, serial_a, [], limits(), 0u64, k5_fold_morsel_step)
+            ?=> |_| "ref fold A pred",
+    )
+    let ref_b_full = k5_reduce_morsels(
+        fold_column_groups(f_b, p_b_full, serial_b_plain, [], limits(), 0u64, k5_fold_morsel_step)
+            ?=> |_| "ref fold B full",
+    )
+    let ref_b_proj = k5_reduce_morsels(
+        fold_column_groups(f_b, p_b_proj, serial_b_plain, [], limits(), 0u64, k5_fold_morsel_step)
+            ?=> |_| "ref fold B proj",
+    )
+    let ref_b_pred = k5_reduce_morsels(
+        fold_column_groups(f_b, p_b_pred, serial_b_plain, [], limits(), 0u64, k5_fold_morsel_step)
+            ?=> |_| "ref fold B pred",
+    )
+
+    // Serial transcode reference oracles
+    let ref_tc_b_zstd = transcode(f_b, p_b_full, serial_b_plain, Zstd(3), list.new(), limits())
+        ?=> |_| "ref transcode B zstd"
+    let ref_tc_b_pred = transcode(f_b, p_b_pred, serial_b_plain, Uncompressed, list.new(), limits())
+        ?=> |_| "ref transcode B pred"
+
+    // Verify determinism across workers = 1, 2, 4, 8, 16 reusing ONE ParquetPool and ONE FoldPool per count!
+    for w in [1u64, 2u64, 4u64, 8u64, 16u64] {
+        // --- ParquetPool: write_columns + transcode + reuse + error recovery ---
+        let mut wpool = open_parquet_pool_parallel(tasks, w)
+            ?=> |_| "open_parquet_pool_parallel w=\(w)"
+
+        let mut got_a: Bytes = list.new()
+        let _ = pool_write_columns_stream_parallel(
+            mut wpool,
+            batch_a,
+            Uncompressed,
+            250u64,
+            list.new(),
+            scoped fn(take ch: Shared[Bytes]) -> Result[(), Fault] waits {
+                list.append(mut got_a, ch)
+                Ok(())
+            },
+        )
+            ?=> |_| "pool_write A w=\(w)"
+        if got_a != serial_a {
+            close_parquet_pool_parallel(take wpool)
+            return Error("ParquetPool multi-RG write mismatch at w=\(w)")
+        }
+
+        let mut got_b_plain: Bytes = list.new()
+        let _ = pool_write_columns_stream_parallel(
+            mut wpool,
+            batch_b,
+            Uncompressed,
+            2000u64,
+            list.new(),
+            scoped fn(take ch: Shared[Bytes]) -> Result[(), Fault] waits {
+                list.append(mut got_b_plain, ch)
+                Ok(())
+            },
+        )
+            ?=> |_| "pool_write B plain w=\(w)"
+        if got_b_plain != serial_b_plain {
+            close_parquet_pool_parallel(take wpool)
+            return Error("ParquetPool wide-col plain write mismatch at w=\(w)")
+        }
+
+        let mut got_b_zstd: Bytes = list.new()
+        let _ = pool_write_columns_shared_parallel(
+            mut wpool,
+            batch_b,
+            Zstd(3),
+            2000u64,
+            list.new(),
+            scoped fn(ch: Bytes) -> Result[(), Fault] waits {
+                list.append(mut got_b_zstd, ch)
+                Ok(())
+            },
+        )
+            ?=> |_| "pool_write B zstd w=\(w)"
+        if got_b_zstd != serial_b_zstd {
+            close_parquet_pool_parallel(take wpool)
+            return Error("ParquetPool wide-col zstd write mismatch at w=\(w)")
+        }
+
+        // Direct transcode (shared + IO, unfiltered + filtered) on the SAME warm pool!
+        let mut got_tc_sh: Bytes = list.new()
+        let _ = pool_transcode_shared_parallel(
+            mut wpool,
+            f_b,
+            p_b_full,
+            shared.share(sh_b),
+            Zstd(3),
+            list.new(),
+            limits(),
+            scoped fn(ch: Bytes) -> Result[(), Fault] waits {
+                list.append(mut got_tc_sh, ch)
+                Ok(())
+            },
+        )
+            ?=> |_| "pool_transcode_shared_parallel w=\(w)"
+        if got_tc_sh != ref_tc_b_zstd {
+            close_parquet_pool_parallel(take wpool)
+            return Error("ParquetPool transcode_shared byte mismatch at w=\(w)")
+        }
+
+        let mut got_tc_io: Bytes = list.new()
+        let _ = pool_transcode_io_stream_parallel(
+            mut wpool,
+            f_b,
+            p_b_full,
+            Zstd(3),
+            list.new(),
+            limits(),
+            scoped fn(spans: Spans) -> Result[Bytes, Fault] waits {
+                k5_load_from_bytes(serial_b_plain, spans)
+            },
+            scoped fn(take ch: Shared[Bytes]) -> Result[(), Fault] waits {
+                list.append(mut got_tc_io, ch)
+                Ok(())
+            },
+        )
+            ?=> |_| "pool_transcode_io w=\(w)"
+        if got_tc_io != ref_tc_b_zstd {
+            close_parquet_pool_parallel(take wpool)
+            return Error("ParquetPool transcode_io byte mismatch at w=\(w)")
+        }
+
+        let mut got_tc_bio: Bytes = list.new()
+        let _ = pool_transcode_batch_io_stream_parallel(
+            mut wpool,
+            f_b,
+            p_b_full,
+            Zstd(3),
+            list.new(),
+            limits(),
+            scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
+                k5_load_batch_from_bytes(serial_b_plain, batches)
+            },
+            scoped fn(take ch: Shared[Bytes]) -> Result[(), Fault] waits {
+                list.append(mut got_tc_bio, ch)
+                Ok(())
+            },
+        )
+            ?=> |_| "pool_transcode_batch_io w=\(w)"
+        if got_tc_bio != ref_tc_b_zstd {
+            close_parquet_pool_parallel(take wpool)
+            return Error("ParquetPool transcode_batch_io byte mismatch at w=\(w)")
+        }
+
+        let mut got_tc_bio_pred: Bytes = list.new()
+        let _ = pool_transcode_batch_io_stream_parallel(
+            mut wpool,
+            f_b,
+            p_b_pred,
+            Uncompressed,
+            list.new(),
+            limits(),
+            scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
+                k5_load_batch_from_bytes(serial_b_plain, batches)
+            },
+            scoped fn(take ch: Shared[Bytes]) -> Result[(), Fault] waits {
+                list.append(mut got_tc_bio_pred, ch)
+                Ok(())
+            },
+        )
+            ?=> |_| "pool_transcode_batch_io pred w=\(w)"
+        if got_tc_bio_pred != ref_tc_b_pred {
+            close_parquet_pool_parallel(take wpool)
+            return Error("ParquetPool transcode_batch_io pred byte mismatch at w=\(w)")
+        }
+
+        // Short-batch error check on ParquetPool batch IO
+        match pool_transcode_batch_io_stream_parallel(
+            mut wpool,
+            f_b,
+            p_b_full,
+            Uncompressed,
+            list.new(),
+            limits(),
+            scoped fn(_batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
+                Ok(list.new())
+            },
+            scoped fn(take _ch: Shared[Bytes]) -> Result[(), Fault] waits {
+                Ok(())
+            },
+        ) {
+            Error(Shape(_)) => (),
+            _ => {
+                close_parquet_pool_parallel(take wpool)
+                return Error("ParquetPool batch_io did not reject short batch at w=\(w)")
+            },
+        }
+
+        let mut got_tc_pred: Bytes = list.new()
+        let _ = pool_transcode_shared_parallel(
+            mut wpool,
+            f_b,
+            p_b_pred,
+            shared.share(sh_b),
+            Uncompressed,
+            list.new(),
+            limits(),
+            scoped fn(ch: Bytes) -> Result[(), Fault] waits {
+                list.append(mut got_tc_pred, ch)
+                Ok(())
+            },
+        )
+            ?=> |_| "pool_transcode_pred w=\(w)"
+        if got_tc_pred != ref_tc_b_pred {
+            close_parquet_pool_parallel(take wpool)
+            return Error("ParquetPool filtered transcode byte mismatch at w=\(w)")
+        }
+
+        // Inject tight Limits.group_bytes fault and confirm pool recovers cleanly for next call!
+        let mut tight = limits()
+        tight.group_bytes = 128u64
+        match pool_transcode_shared_parallel(
+            mut wpool,
+            f_b,
+            p_b_full,
+            shared.share(sh_b),
+            Uncompressed,
+            list.new(),
+            tight,
+            scoped fn(_ch: Bytes) -> Result[(), Fault] waits {
+                Ok(())
+            },
+        ) {
+            Error(Over(_)) => (),
+            _ => {
+                close_parquet_pool_parallel(take wpool)
+                return Error("ParquetPool failed to enforce group_bytes limit at w=\(w)")
+            },
+        }
+        // Pool MUST still work identically after error recovery!
+        let mut after_err: Bytes = list.new()
+        let _ = pool_write_columns_shared_parallel(
+            mut wpool,
+            batch_a,
+            Uncompressed,
+            250u64,
+            list.new(),
+            scoped fn(ch: Bytes) -> Result[(), Fault] waits {
+                list.append(mut after_err, ch)
+                Ok(())
+            },
+        )
+            ?=> |_| "ParquetPool reuse after error failed"
+        if after_err != serial_a {
+            close_parquet_pool_parallel(take wpool)
+            return Error("ParquetPool reuse after error mismatch at w=\(w)")
+        }
+        close_parquet_pool_parallel(take wpool)
+
+        // --- FoldPool: multi-RG + wide-col full/proj/pred (shared & IO) + error recovery ---
+        let mut fpool: FoldPool[
+            u64,
+            K5MorselAcc,
+        ] = open_fold_pool_parallel(tasks, w) ?=> |_| "open_fold_pool_parallel w=\(w)"
+
+        let r_a_full = k5_reduce_morsels(
+            pool_fold_morsels_shared_parallel(
+                mut fpool,
+                f_a,
+                p_a_full,
+                shared.share(sh_a),
+                [],
+                limits(),
+                0u64,
+                k5_fold_morsel_step,
+            )
+                ?=> |_| "fold A full shared",
+        )
+        let r_a_pred = k5_reduce_morsels(
+            pool_fold_morsels_io_parallel(
+                mut fpool,
+                f_a,
+                p_a_pred,
+                limits(),
+                0u64,
+                scoped fn(spans: Spans) -> Result[Bytes, Fault] waits {
+                    k5_load_from_bytes(serial_a, spans)
+                },
+                k5_fold_morsel_step,
+            )
+                ?=> |_| "fold A pred io",
+        )
+        let r_b_full_sh = k5_reduce_morsels(
+            pool_fold_morsels_shared_parallel(
+                mut fpool,
+                f_b,
+                p_b_full,
+                shared.share(sh_b),
+                [],
+                limits(),
+                0u64,
+                k5_fold_morsel_step,
+            )
+                ?=> |_| "fold B full shared",
+        )
+        let r_b_full_io = k5_reduce_morsels(
+            pool_fold_morsels_io_parallel(
+                mut fpool,
+                f_b,
+                p_b_full,
+                limits(),
+                0u64,
+                scoped fn(spans: Spans) -> Result[Bytes, Fault] waits {
+                    k5_load_from_bytes(serial_b_plain, spans)
+                },
+                k5_fold_morsel_step,
+            )
+                ?=> |_| "fold B full io",
+        )
+        let r_b_proj_io = k5_reduce_morsels(
+            pool_fold_morsels_io_parallel(
+                mut fpool,
+                f_b,
+                p_b_proj,
+                limits(),
+                0u64,
+                scoped fn(spans: Spans) -> Result[Bytes, Fault] waits {
+                    k5_load_from_bytes(serial_b_plain, spans)
+                },
+                k5_fold_morsel_step,
+            )
+                ?=> |_| "fold B proj io",
+        )
+        let r_b_pred_sh = k5_reduce_morsels(
+            pool_fold_morsels_shared_parallel(
+                mut fpool,
+                f_b,
+                p_b_pred,
+                shared.share(sh_b),
+                [],
+                limits(),
+                0u64,
+                k5_fold_morsel_step,
+            )
+                ?=> |_| "fold B pred shared",
+        )
+        let r_b_pred_io = k5_reduce_morsels(
+            pool_fold_morsels_io_parallel(
+                mut fpool,
+                f_b,
+                p_b_pred,
+                limits(),
+                0u64,
+                scoped fn(spans: Spans) -> Result[Bytes, Fault] waits {
+                    k5_load_from_bytes(serial_b_plain, spans)
+                },
+                k5_fold_morsel_step,
+            )
+                ?=> |_| "fold B pred io",
+        )
+
+        let r_a_full_bio = k5_reduce_morsels(
+            pool_fold_morsels_batch_io_parallel(
+                mut fpool,
+                f_a,
+                p_a_full,
+                limits(),
+                0u64,
+                scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
+                    k5_load_batch_from_bytes(serial_a, batches)
+                },
+                k5_fold_morsel_step,
+            )
+                ?=> |_| "fold A full batch_io",
+        )
+        let r_b_full_bio = k5_reduce_morsels(
+            pool_fold_morsels_batch_io_parallel(
+                mut fpool,
+                f_b,
+                p_b_full,
+                limits(),
+                0u64,
+                scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
+                    k5_load_batch_from_bytes(serial_b_plain, batches)
+                },
+                k5_fold_morsel_step,
+            )
+                ?=> |_| "fold B full batch_io",
+        )
+        let r_b_proj_bio = k5_reduce_morsels(
+            pool_fold_morsels_batch_io_parallel(
+                mut fpool,
+                f_b,
+                p_b_proj,
+                limits(),
+                0u64,
+                scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
+                    k5_load_batch_from_bytes(serial_b_plain, batches)
+                },
+                k5_fold_morsel_step,
+            )
+                ?=> |_| "fold B proj batch_io",
+        )
+        let r_b_pred_bio = k5_reduce_morsels(
+            pool_fold_morsels_batch_io_parallel(
+                mut fpool,
+                f_b,
+                p_b_pred,
+                limits(),
+                0u64,
+                scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
+                    k5_load_batch_from_bytes(serial_b_plain, batches)
+                },
+                k5_fold_morsel_step,
+            )
+                ?=> |_| "fold B pred batch_io",
+        )
+
+        if r_a_full != ref_a_full
+            || r_a_full_bio != ref_a_full
+            || r_a_pred != ref_a_pred
+            || r_b_full_sh != ref_b_full
+            || r_b_full_io != ref_b_full
+            || r_b_full_bio != ref_b_full
+            || r_b_proj_io != ref_b_proj
+            || r_b_proj_bio != ref_b_proj
+            || r_b_pred_sh != ref_b_pred
+            || r_b_pred_io != ref_b_pred
+            || r_b_pred_bio != ref_b_pred {
+            close_fold_pool_parallel(take fpool)
+            return Error("FoldPool determinism mismatch at w=\(w)")
+        }
+
+        // Short-batch error check on FoldPool batch IO + clean reuse
+        match pool_fold_morsels_batch_io_parallel(
+            mut fpool,
+            f_b,
+            p_b_full,
+            limits(),
+            0u64,
+            scoped fn(_batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
+                Ok(list.new())
+            },
+            k5_fold_morsel_step,
+        ) {
+            Error(Shape(_)) => (),
+            _ => {
+                close_fold_pool_parallel(take fpool)
+                return Error("FoldPool batch_io did not reject short batch at w=\(w)")
+            },
+        }
+
+        // Fault recovery check on FoldPool (tight group_bytes -> Error(Over), then clean reuse)
+        match pool_fold_morsels_shared_parallel(
+            mut fpool,
+            f_b,
+            p_b_full,
+            shared.share(sh_b),
+            [],
+            tight,
+            0u64,
+            k5_fold_morsel_step,
+        ) {
+            Error(Over(_)) => (),
+            _ => {
+                close_fold_pool_parallel(take fpool)
+                return Error("FoldPool failed to enforce group_bytes limit at w=\(w)")
+            },
+        }
+        let r_after = k5_reduce_morsels(
+            pool_fold_morsels_shared_parallel(
+                mut fpool,
+                f_a,
+                p_a_full,
+                shared.share(sh_a),
+                [],
+                limits(),
+                0u64,
+                k5_fold_morsel_step,
+            )
+                ?=> |_| "FoldPool reuse after error failed",
+        )
+        close_fold_pool_parallel(take fpool)
+        if r_after != ref_a_full {
+            return Error("FoldPool reuse after error mismatch at w=\(w)")
+        }
+    }
+    Ok(())
+}

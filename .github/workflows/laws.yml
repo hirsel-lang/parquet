@@ -21,7 +21,7 @@ jobs:
       allow: '{".":"Tasks"}'
       # Tests run in fresh directories, so the suite reads its corpus through a bound fixture.
       tests: . --grant Tasks --grant Fs --fixture suite=suite
-      floors: '{". --grant Tasks --grant Fs --fixture suite=suite": 52}'
+      floors: '{". --grant Tasks --grant Fs --fixture suite=suite": 57}'
       required: |
         hirsel.ai/parquet@2/parquet/variant_arguments_keep_their_names_and_tag_numbers
         hirsel.ai/parquet@2/parquet/a_smaller_declared_type_reads_only_its_columns
@@ -44,6 +44,11 @@ jobs:
         hirsel.ai/parquet@2/parquet/hybrid_packs_or_repeats_at_the_eight_value_boundary
         hirsel.ai/parquet@2/parquet/hybrid_splits_two_long_constant_runs
         hirsel.ai/parquet@2/parquet/hybrid_streams_read_by_the_format_grammar
+        hirsel.ai/parquet@2/parquet/knockout5_bitunpack_and_hybrid_u8_oracle_all_widths_0_to_32
+        hirsel.ai/parquet@2/parquet/knockout5_bufdict32_and_bufdict64_fused_filter_gather_agg_oracle
+        hirsel.ai/parquet@2/parquet/knockout5_bulk_var_and_masked_decode_oracle_with_utf8_rejection
+        hirsel.ai/parquet@2/parquet/knockout5_direct_colbuf_transcode_oracle_and_exact_stats
+        hirsel.ai/parquet@2/parquet/knockout5_morsel_pool_concurrency_determinism_oracle
         hirsel.ai/parquet@2/parquet/large_uncompressed_and_wide_parallel_writes_match_serial
         hirsel.ai/parquet@2/parquet/limits_refuse_before_the_bytes_are_fetched
         hirsel.ai/parquet@2/parquet/long_dictionary_values_expand_only_after_selection

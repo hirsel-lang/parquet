@@ -431,8 +431,31 @@ fn group_texts(g: ColumnGroup, _ctx: u64) -> List[String] {
                     },
                 }
             },
+            Dict32Layout => if ids[r] == 0xffffffff {
+                Missing
+            } else {
+                let w = col_dict_u32(g, 0)[int.widen(ids[r])]
+                match kind {
+                    Float => Real(float.widen(float.from_bits32(w))),
+                    Uint(_) => Unsigned(int.widen(w)),
+                    _ => {
+                        let s: i32 = int.truncate(w)
+                        Signed(int.widen(s))
+                    },
+                }
+            },
             Fixed64Layout => {
                 let w: u64 = list.word_le(raw, r * 8)
+                match kind {
+                    Double => Real(float.from_bits64(w)),
+                    Uint(_) => Unsigned(w),
+                    _ => Signed(int.truncate(w)),
+                }
+            },
+            Dict64Layout => if ids[r] == 0xffffffff {
+                Missing
+            } else {
+                let w = col_dict_u64(g, 0)[int.widen(ids[r])]
                 match kind {
                     Double => Real(float.from_bits64(w)),
                     Uint(_) => Unsigned(w),

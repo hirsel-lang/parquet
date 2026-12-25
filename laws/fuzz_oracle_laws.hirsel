@@ -1846,7 +1846,7 @@ fn fz_extract_cg_rows(g: ColumnGroup, _ctx: u64) -> List[List[Cell]] {
             let layout = col_layout(g, c)
             let val_mask = col_valid(g, c)
             let is_null = match layout {
-                DictVarLayout => col_dict_ids(g, c)[r] == NULL_ID,
+                Dict32Layout | Dict64Layout | DictVarLayout => col_dict_ids(g, c)[r] == NULL_ID,
                 _ => list.len(val_mask) != 0 && val_mask[r] == 0u8,
             }
             if is_null {
@@ -1867,9 +1867,27 @@ fn fz_extract_cg_rows(g: ColumnGroup, _ctx: u64) -> List[List[Cell]] {
                         _ => list.push(mut row, Signed(signed32(w))),
                     }
                 },
+                Dict32Layout => {
+                    let id: u64 = int.widen(col_dict_ids(g, c)[r])
+                    let w: u32 = col_dict_u32(g, c)[id]
+                    match kind {
+                        Float => list.push(mut row, Real(float.widen(float.from_bits32(w)))),
+                        Uint(_) => list.push(mut row, Unsigned(int.widen(w))),
+                        _ => list.push(mut row, Signed(signed32(w))),
+                    }
+                },
                 Fixed64Layout => {
                     let raw = col_raw_bytes(g, c)
                     let w: u64 = list.word_le(raw, r * 8)
+                    match kind {
+                        Double => list.push(mut row, Real(float.from_bits64(w))),
+                        Uint(_) => list.push(mut row, Unsigned(w)),
+                        _ => list.push(mut row, Signed(int.truncate(w))),
+                    }
+                },
+                Dict64Layout => {
+                    let id: u64 = int.widen(col_dict_ids(g, c)[r])
+                    let w: u64 = col_dict_u64(g, c)[id]
                     match kind {
                         Double => list.push(mut row, Real(float.from_bits64(w))),
                         Uint(_) => list.push(mut row, Unsigned(w)),

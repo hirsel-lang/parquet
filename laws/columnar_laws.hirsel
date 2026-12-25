@@ -653,68 +653,20 @@ type ColFoldSum: cross {
 }
 
 fn col_fold_full_step(g: ColumnGroup, _ctx: u64) -> ColFoldSum {
-    let n = group_rows(g)
+    let rows = group_surviving_rows(g)
+    let id_sum = col_agg_u64(g, 0).sum
+    let amt_sum = col_agg_u64(g, 1).sum
+    let cust_bytes = col_agg_var(g, 2).total_bytes
+    let note_agg = col_agg_var(g, 3)
+    let ts_sum = col_agg_i64(g, 4).sum
     let all_pass = group_all_pass(g)
-    let mask = group_row_mask(g)
-    let id_raw = col_raw_bytes(g, 0)
-    let amt_raw = col_raw_bytes(g, 1)
-    let ts_raw = col_raw_bytes(g, 4)
-    let cust_is_dict = match col_layout(g, 2) {
-        DictVarLayout => true,
-        _ => false,
-    }
-    let cust_ids = col_dict_ids(g, 2)
-    let note_is_dict = match col_layout(g, 3) {
-        DictVarLayout => true,
-        _ => false,
-    }
-    let note_ids = col_dict_ids(g, 3)
-    let note_v = col_valid(g, 3)
-    let note_has_v = list.len(note_v) > 0
-    let mut rows = 0u64
-    let mut id_sum = 0u64
-    let mut amt_sum = 0u64
-    let mut cust_bytes = 0u64
-    let mut note_count = 0u64
-    let mut note_bytes = 0u64
-    let mut ts_sum = 0i64
-    let mut r = 0u64
-    while r < n {
-        if all_pass || mask[r] != 0 {
-            rows += 1
-            let id_w: u64 = list.word_le(id_raw, r * 8)
-            let amt_w: u32 = list.word_le(amt_raw, r * 4)
-            let ts_u: u64 = list.word_le(ts_raw, r * 8)
-            let ts_i: i64 = int.truncate(ts_u)
-            id_sum += id_w
-            amt_sum += int.widen(amt_w)
-            let cidx = if cust_is_dict {
-                int.widen(cust_ids[r])
-            } else {
-                r
-            }
-            cust_bytes += col_var_len(g, 2, cidx)
-            if !note_has_v || note_v[r] != 0 {
-                note_count += 1
-                let nidx = if note_is_dict {
-                    int.widen(note_ids[r])
-                } else {
-                    r
-                }
-                let b = col_var_bytes(g, 3, nidx)
-                note_bytes += list.len(b)
-            }
-            ts_sum += ts_i
-        }
-        r += 1
-    }
     ColFoldSum(
         rows,
         id_sum,
         amt_sum,
         cust_bytes,
-        note_count,
-        note_bytes,
+        note_count: note_agg.count,
+        note_bytes: note_agg.total_bytes,
         ts_sum,
         saw_mask: !all_pass,
         saw_all_pass: all_pass,
@@ -723,16 +675,8 @@ fn col_fold_full_step(g: ColumnGroup, _ctx: u64) -> ColFoldSum {
 
 fn col_fold_proj_step(g: ColumnGroup, _ctx: u64) -> ColFoldSum {
     let n = group_rows(g)
-    let id_raw = col_raw_bytes(g, 0)
-    let amt_raw = col_raw_bytes(g, 1)
-    let mut id_sum = 0u64
-    let mut amt_sum = 0u64
-    for r in 0u64 .. n {
-        let id_w: u64 = list.word_le(id_raw, r * 8)
-        let amt_w: u32 = list.word_le(amt_raw, r * 4)
-        id_sum += id_w
-        amt_sum += int.widen(amt_w)
-    }
+    let id_sum = col_agg_u64(g, 0).sum
+    let amt_sum = col_agg_u64(g, 1).sum
     ColFoldSum(
         rows: n,
         id_sum,
@@ -1124,28 +1068,9 @@ type WideDictFold: cross {
 
 fn fold_wide_dict_group(g: ColumnGroup, _ctx: u64) -> WideDictFold {
     let n = group_rows(g)
-    let r32 = col_raw_bytes(g, 0)
-    let r64 = col_raw_bytes(g, 1)
-    let is_dict = match col_layout(g, 2) {
-        DictVarLayout => true,
-        _ => false,
-    }
-    let ids = col_dict_ids(g, 2)
-    let mut k32_sum = 0u64
-    let mut k64_sum = 0u64
-    let mut label_bytes = 0u64
-    for r in 0u64 .. n {
-        let v32: u32 = list.word_le(r32, r * 4)
-        let v64: u64 = list.word_le(r64, r * 8)
-        k32_sum += int.widen(v32)
-        k64_sum += v64
-        let idx = if is_dict {
-            int.widen(ids[r])
-        } else {
-            r
-        }
-        label_bytes += col_var_len(g, 2, idx)
-    }
+    let k32_sum = col_agg_u64(g, 0).sum
+    let k64_sum = col_agg_u64(g, 1).sum
+    let label_bytes = col_agg_var(g, 2).total_bytes
     WideDictFold(
         rows: n,
         k32_sum,
@@ -1355,12 +1280,25 @@ fn fold_big_plain_sum(cg: ColumnGroup, _ctx: u64) -> (u64, u64) {
     let mut sum = 0u64
     let mut c = 0u64
     while c < group_column_count(cg) {
-        let raw = col_raw_bytes(cg, c)
-        if list.len(raw) >= 8 {
-            let first: u64 = list.word_le(raw, 0)
-            let last: u64 = list.word_le(raw, list.len(raw) - 8)
-            sum = int.wrapping_add(sum, first)
-            sum = int.wrapping_add(sum, last)
+        if n > 0 {
+            match col_layout(cg, c) {
+                Fixed64Layout => {
+                    let raw = col_raw_bytes(cg, c)
+                    let first: u64 = list.word_le(raw, 0)
+                    let last: u64 = list.word_le(raw, list.len(raw) - 8)
+                    sum = int.wrapping_add(sum, first)
+                    sum = int.wrapping_add(sum, last)
+                },
+                Dict64Layout => {
+                    let dict = col_dict_u64(cg, c)
+                    let ids = col_dict_ids(cg, c)
+                    let first = dict[int.widen(ids[0])]
+                    let last = dict[int.widen(ids[n - 1])]
+                    sum = int.wrapping_add(sum, first)
+                    sum = int.wrapping_add(sum, last)
+                },
+                _ => (),
+            }
         }
         c += 1
     }
