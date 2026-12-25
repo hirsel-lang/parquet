@@ -1,0 +1,2561 @@
+fn fz_next(mut s: u64) -> u64 {
+    s = int.wrapping_add(s, 0x9e3779b97f4a7c15u64)
+    let mut z = s
+    z = int.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111ebu64)
+    z ^ (z >> 31)
+}
+
+fn fz_bytes(mut rng: u64, n: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut out, int.truncate(fz_next(mut rng)))
+    }
+    take out
+}
+
+fn fz_wrap_parquet(payload: Bytes, meta: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(payload) + list.len(meta) + 12)
+    list.append(mut out, b"PAR1")
+    list.append(mut out, payload)
+    list.append(mut out, meta)
+    let flen: u32 = int.truncate(list.len(meta))
+    list.put_word_le(mut out, flen)
+    list.append(mut out, b"PAR1")
+    take out
+}
+
+fn fz_single_col_file(
+    col: Column,
+    codec: u64,
+    rows: u64,
+    values: u64,
+    chunk_bytes: Bytes,
+    data_rel: u64,
+    dict_rel: Option[u64],
+) -> Bytes {
+    let chunk_off = 4u64
+    let data_at = chunk_off + data_rel
+    let dict_at = match dict_rel {
+        Some(r) => Some(chunk_off + r),
+        None => None,
+    }
+    let ck = Chunk(
+        data_at,
+        dict_at,
+        values,
+        plain_size: list.len(chunk_bytes),
+        stored_size: list.len(chunk_bytes),
+        nulls: 0,
+        nans: 0,
+        min: None,
+        max: None,
+    )
+    let g = Group(rows, chunks: [ck])
+    let mut meta: Bytes = list.new()
+    footer_codec(mut meta, [clone(col)], [take g], codec, rows, list.new())
+    fz_wrap_parquet(chunk_bytes, meta)
+}
+
+fn fz_push_plain_bytes(mut out: Bytes, raw: Bytes) {
+    let n32: u32 = int.truncate(list.len(raw))
+    list.put_word_le(mut out, n32)
+    list.append(mut out, raw)
+}
+
+fn fz_push_rle_u32(mut out: Bytes, width: u8, vals: List[u32]) {
+    list.push(mut out, width)
+    let w: u64 = int.widen(width)
+    let vbytes = (w + 7) / 8
+    for v in vals {
+        varint(mut out, 2u64)
+        for j in 0u64 .. vbytes {
+            list.push(mut out, int.truncate(int.widen(v) >> (8 * j)))
+        }
+    }
+}
+
+fn fz_page_header_v1_crc(
+    mut out: Bytes,
+    plain: u64,
+    stored: u64,
+    count: u64,
+    encoding: u64,
+    def_encoding: u64,
+    crc: i32,
+) {
+    let mut prev = 0u8
+    i32_field(mut out, mut prev, 1, 0)
+    i32_field(mut out, mut prev, 2, plain)
+    i32_field(mut out, mut prev, 3, stored)
+    field(mut out, mut prev, 4, T_I32)
+    zigzag(mut out, int.widen(crc))
+    field(mut out, mut prev, 5, T_STRUCT)
+    let mut p = 0u8
+    i32_field(mut out, mut p, 1, count)
+    i32_field(mut out, mut p, 2, encoding)
+    i32_field(mut out, mut p, 3, def_encoding)
+    i32_field(mut out, mut p, 4, 3)
+    end_struct(mut out)
+    end_struct(mut out)
+}
+
+fn fz_page_header_v2(
+    mut out: Bytes,
+    plain: u64,
+    stored: u64,
+    values: u64,
+    nulls: u64,
+    encoding: u64,
+    def_bytes: u64,
+    rep_bytes: u64,
+    compressed: bool,
+) {
+    let mut prev = 0u8
+    i32_field(mut out, mut prev, 1, 3)
+    i32_field(mut out, mut prev, 2, plain)
+    i32_field(mut out, mut prev, 3, stored)
+    field(mut out, mut prev, 8, T_STRUCT)
+    let mut p = 0u8
+    i32_field(mut out, mut p, 1, values)
+    i32_field(mut out, mut p, 2, nulls)
+    i32_field(mut out, mut p, 3, values)
+    i32_field(mut out, mut p, 4, encoding)
+    i32_field(mut out, mut p, 5, def_bytes)
+    i32_field(mut out, mut p, 6, rep_bytes)
+    field(
+        mut out,
+        mut p,
+        7,
+        if compressed {
+            T_TRUE
+        } else {
+            2u8
+        },
+    )
+    end_struct(mut out)
+    end_struct(mut out)
+}
+
+fn fz_read_all_cells(data: Bytes, l: Limits) -> Result[u64, Fault] {
+    let f = open(data, l)?
+    let p = plan(f, everything())?
+    let mut total = 0u64
+    for n in 0u64 .. list.len(p.groups) {
+        let b = read_group(f, p, n, data, [], l)?
+        total += b.rows
+    }
+    Ok(total)
+}
+
+fn fz_fold_count_step(g: ColumnGroup, _ctx: u64) -> u64 {
+    if group_all_pass(g) {
+        group_rows(g)
+    } else {
+        let m = group_row_mask(g)
+        let mut kept = 0u64
+        for r in 0u64 .. group_rows(g) {
+            if m[r] != 0u8 {
+                kept += 1
+            }
+        }
+        kept
+    }
+}
+
+fn fz_expect_err[T](r: Result[T, Fault], what: String) -> Result[(), String] {
+    match r {
+        Ok(_) => Error("expected error for \(what)"),
+        Error(_) => Ok(()),
+    }
+}
+
+fn fz_expect_corrupt[T](r: Result[T, Fault], what: String) -> Result[(), String] {
+    match r {
+        Error(Corrupt(_)) => Ok(()),
+        Ok(_) => Error("expected Corrupt for \(what), got Ok"),
+        Error(_) => Error("expected Corrupt for \(what), got other Fault"),
+    }
+}
+
+fn fz_expect_over[T](r: Result[T, Fault], what: String) -> Result[(), String] {
+    match r {
+        Error(Over(_)) => Ok(()),
+        Ok(_) => Error("expected Over for \(what), got Ok"),
+        Error(_) => Error("expected Over for \(what), got other Fault"),
+    }
+}
+
+fn fz_expect_unsupported[T](r: Result[T, Fault], what: String) -> Result[(), String] {
+    match r {
+        Error(Unsupported(_)) => Ok(()),
+        Ok(_) => Error("expected Unsupported for \(what), got Ok"),
+        Error(_) => Error("expected Unsupported for \(what), got other Fault"),
+    }
+}
+
+@test
+pub fn thrift_and_footer_metadata_fuzz_oracle() -> Result[(), String] {
+    let l = limits()
+    let mut rng = 0x51a7c0de12345678u64
+
+    let fuzz_box: Result[(), Capacity] = bound bytes 6291456 {
+        for i in 0u64 .. 3000 {
+            let n = if i < 64 {
+                i
+            } else {
+                fz_next(mut rng) % 96
+            }
+            let buf = fz_bytes(mut rng, n)
+            let _ = parse_file(buf, l)
+            let mut at = 0u64
+            let _ = parse_page_header(buf, mut at)
+            let _ = parse_offset_index(buf)
+            let _ = parse_column_index(buf)
+            let mut sat = 0u64
+            let _ = skip(buf, mut sat, T_STRUCT, false, 0)
+            let _ = open(buf, l)
+            let _ = open_staged(list.len(buf), buf, [(0u64, list.len(buf))], l)
+            let wrapped = fz_wrap_parquet([], buf)
+            let _ = open(wrapped, l)
+        }
+    }
+    let Ok(()) = fuzz_box else {
+        return Error("PRNG thrift fuzz exceeded memory bound")
+    }
+
+    let adv_box: Result[(), Capacity] = bound bytes 4194304 {
+        let mut f_overflow: Bytes = [T_I32]
+        zigzag(mut f_overflow, 0x7fffffffffffffffi64)
+        list.push(mut f_overflow, 0x15u8)
+        zigzag(mut f_overflow, 0)
+        end_struct(mut f_overflow)
+        fz_expect_corrupt(parse_file(f_overflow, l), "read_field i64::MAX overflow")?
+
+        let mut f_hi16: Bytes = [T_I32]
+        zigzag(mut f_hi16, 40000i64)
+        zigzag(mut f_hi16, 1)
+        end_struct(mut f_hi16)
+        fz_expect_corrupt(parse_file(f_hi16, l), "read_field > i16::MAX")?
+
+        let mut f_lo16: Bytes = [T_I32]
+        zigzag(mut f_lo16, -40000i64)
+        zigzag(mut f_lo16, 1)
+        end_struct(mut f_lo16)
+        fz_expect_corrupt(parse_file(f_lo16, l), "read_field < i16::MIN")?
+
+        let mut f_delta_hi: Bytes = [T_I32]
+        zigzag(mut f_delta_hi, 32765i64)
+        zigzag(mut f_delta_hi, 0)
+        list.push(mut f_delta_hi, 0x55u8)
+        zigzag(mut f_delta_hi, 0)
+        end_struct(mut f_delta_hi)
+        fz_expect_corrupt(parse_file(f_delta_hi, l), "read_field delta past i16::MAX")?
+
+        let mut neg_unit_meta: Bytes = list.new()
+        let mut p0 = 0u8
+        i32_field(mut neg_unit_meta, mut p0, 1, 1)
+        list_field(mut neg_unit_meta, mut p0, 2, 2, T_STRUCT)
+        let mut rt = 0u8
+        binary_field(mut neg_unit_meta, mut rt, 4, b"schema")
+        i32_field(mut neg_unit_meta, mut rt, 5, 1)
+        end_struct(mut neg_unit_meta)
+        let mut lf = 0u8
+        i32_field(mut neg_unit_meta, mut lf, 1, 2)
+        i32_field(mut neg_unit_meta, mut lf, 3, 0)
+        binary_field(mut neg_unit_meta, mut lf, 4, b"ts")
+        field(mut neg_unit_meta, mut lf, 10, T_STRUCT)
+        let mut lu = 0u8
+        field(mut neg_unit_meta, mut lu, 8, T_STRUCT)
+        let mut ti = 0u8
+        field(mut neg_unit_meta, mut ti, 1, T_TRUE)
+        field(mut neg_unit_meta, mut ti, 2, T_STRUCT)
+        list.push(mut neg_unit_meta, T_STRUCT)
+        zigzag(mut neg_unit_meta, -1i64)
+        end_struct(mut neg_unit_meta)
+        end_struct(mut neg_unit_meta)
+        end_struct(mut neg_unit_meta)
+        end_struct(mut neg_unit_meta)
+        end_struct(mut neg_unit_meta)
+        end_struct(mut neg_unit_meta)
+        end_struct(mut neg_unit_meta)
+        fz_expect_corrupt(parse_file(neg_unit_meta, l), "negative LTimestamp time unit field id")?
+
+        let tight = Limits(
+            file_bytes: l.file_bytes,
+            footer_bytes: 4096,
+            columns: 2,
+            row_groups: 2,
+            group_rows: 100,
+            chunk_bytes: 4096,
+            page_bytes: 4096,
+            group_bytes: 8192,
+            work_bytes: 65536,
+            output_bytes: 65536,
+        )
+        let mut dup_schema: Bytes = list.new()
+        let mut ds = 0u8
+        list_field(mut dup_schema, mut ds, 2, 3, T_STRUCT)
+        for _ in 0u64 .. 3 {
+            end_struct(mut dup_schema)
+        }
+        list.push(mut dup_schema, T_LIST)
+        zigzag(mut dup_schema, 2)
+        sequence(mut dup_schema, 1, T_STRUCT)
+        end_struct(mut dup_schema)
+        end_struct(mut dup_schema)
+        fz_expect_over(parse_file(dup_schema, tight), "duplicate schema list bypassing columns")?
+
+        let mut dup_rg: Bytes = list.new()
+        let mut dr = 0u8
+        list_field(mut dup_rg, mut dr, 4, 2, T_STRUCT)
+        end_struct(mut dup_rg)
+        end_struct(mut dup_rg)
+        list.push(mut dup_rg, T_LIST)
+        zigzag(mut dup_rg, 4)
+        sequence(mut dup_rg, 1, T_STRUCT)
+        end_struct(mut dup_rg)
+        end_struct(mut dup_rg)
+        fz_expect_over(parse_file(dup_rg, tight), "duplicate row_groups list bypassing limit")?
+
+        let mut dup_chunks: Bytes = list.new()
+        let mut dg = 0u8
+        list_field(mut dup_chunks, mut dg, 4, 1, T_STRUCT)
+        let mut gp = 0u8
+        list_field(mut dup_chunks, mut gp, 1, 2, T_STRUCT)
+        for _ in 0u64 .. 2 {
+            let mut cp = 0u8
+            field(mut dup_chunks, mut cp, 3, T_STRUCT)
+            end_struct(mut dup_chunks)
+            end_struct(mut dup_chunks)
+        }
+        list.push(mut dup_chunks, T_LIST)
+        zigzag(mut dup_chunks, 1)
+        sequence(mut dup_chunks, 1, T_STRUCT)
+        let mut cp2 = 0u8
+        field(mut dup_chunks, mut cp2, 3, T_STRUCT)
+        end_struct(mut dup_chunks)
+        end_struct(mut dup_chunks)
+        end_struct(mut dup_chunks)
+        end_struct(mut dup_chunks)
+        fz_expect_over(
+            parse_file(dup_chunks, tight),
+            "duplicate group chunks list bypassing columns",
+        )?
+
+        let mut deep_path: Bytes = list.new()
+        let mut dp = 0u8
+        list_field(mut deep_path, mut dp, 4, 1, T_STRUCT)
+        let mut gp3 = 0u8
+        list_field(mut deep_path, mut gp3, 1, 1, T_STRUCT)
+        let mut cp3 = 0u8
+        field(mut deep_path, mut cp3, 3, T_STRUCT)
+        let mut mp3 = 0u8
+        list_field(mut deep_path, mut mp3, 3, 80, T_BINARY)
+        for _ in 0u64 .. 80 {
+            list.push(mut deep_path, 0u8)
+        }
+        end_struct(mut deep_path)
+        end_struct(mut deep_path)
+        end_struct(mut deep_path)
+        end_struct(mut deep_path)
+        fz_expect_over(parse_file(deep_path, l), "path_in_schema depth bomb")?
+
+        let mut deep_thrift: Bytes = list.new()
+        for _ in 0u64 .. 40 {
+            list.push(mut deep_thrift, 0x1cu8)
+        }
+        for _ in 0u64 .. 41 {
+            list.push(mut deep_thrift, 0u8)
+        }
+        fz_expect_corrupt(parse_file(deep_thrift, l), "deep Thrift struct nesting")?
+
+        let mut deep_schema: Bytes = list.new()
+        let mut pds = 0u8
+        i32_field(mut deep_schema, mut pds, 1, 1)
+        list_field(mut deep_schema, mut pds, 2, 70, T_STRUCT)
+        for i in 0u64 .. 69 {
+            let mut ep = 0u8
+            binary_field(mut deep_schema, mut ep, 4, string.as_bytes("g\(i)"))
+            i32_field(mut deep_schema, mut ep, 5, 1)
+            end_struct(mut deep_schema)
+        }
+        let mut ep_leaf = 0u8
+        i32_field(mut deep_schema, mut ep_leaf, 1, 1)
+        i32_field(mut deep_schema, mut ep_leaf, 3, 0)
+        binary_field(mut deep_schema, mut ep_leaf, 4, b"leaf")
+        end_struct(mut deep_schema)
+        end_struct(mut deep_schema)
+        fz_expect_over(open(fz_wrap_parquet([], deep_schema), l), "deep schema tree > 64")?
+
+        let mut bomb_off: Bytes = list.new()
+        let mut bop = 0u8
+        list_field(mut bomb_off, mut bop, 1, 10000000, T_STRUCT)
+        end_struct(mut bomb_off)
+        if option.is_some(parse_offset_index(bomb_off)) {
+            return Error("bomb offset index must fail")
+        }
+        let mut bomb_col: Bytes = list.new()
+        let mut bcp = 0u8
+        list_field(mut bomb_col, mut bcp, 1, 10000000, T_TRUE)
+        end_struct(mut bomb_col)
+        if option.is_some(parse_column_index(bomb_col)) {
+            return Error("bomb column index must fail")
+        }
+        let mut amp_off: Bytes = list.new()
+        let mut aop = 0u8
+        list_field(mut amp_off, mut aop, 1, 20000, T_STRUCT)
+        for _ in 0u64 .. 20000 {
+            list.push(mut amp_off, 0u8)
+        }
+        end_struct(mut amp_off)
+        if option.is_some(parse_offset_index(amp_off)) {
+            return Error("amplified offset index must fail")
+        }
+
+        let mut map_bomb: Bytes = [0x1bu8]
+        varint(mut map_bomb, 500000000u64)
+        list.push(mut map_bomb, 0x88u8)
+        list.push(mut map_bomb, 0u8)
+        fz_expect_err(parse_file(map_bomb, l), "huge T_MAP count")?
+
+        let mut bin_bomb: Bytes = [0x68u8]
+        varint(mut bin_bomb, 0xffffffffu64)
+        fz_expect_err(parse_file(bin_bomb, l), "huge T_BINARY string length")?
+
+        let mut list_bomb: Bytes = [0x29u8, 0xfcu8]
+        varint(mut list_bomb, 0xffffffffu64)
+        fz_expect_err(parse_file(list_bomb, l), "huge T_LIST length")?
+
+        let mut set_bomb: Bytes = [0x1au8, 0xf5u8]
+        varint(mut set_bomb, 0x7fffffffffffffffu64)
+        fz_expect_err(parse_file(set_bomb, l), "huge T_SET length")?
+
+        let mut neg_ph_plain: Bytes = list.new()
+        let mut npp = 0u8
+        i32_field(mut neg_ph_plain, mut npp, 1, 0)
+        field(mut neg_ph_plain, mut npp, 2, T_I32)
+        zigzag(mut neg_ph_plain, -1i64)
+        i32_field(mut neg_ph_plain, mut npp, 3, 4)
+        end_struct(mut neg_ph_plain)
+        let mut ph_at = 0u64
+        fz_expect_corrupt(
+            parse_page_header(neg_ph_plain, mut ph_at),
+            "negative uncompressed_page_size",
+        )?
+
+        let mut neg_ph_stored: Bytes = list.new()
+        let mut nps = 0u8
+        i32_field(mut neg_ph_stored, mut nps, 1, 0)
+        i32_field(mut neg_ph_stored, mut nps, 2, 4)
+        field(mut neg_ph_stored, mut nps, 3, T_I32)
+        zigzag(mut neg_ph_stored, -4i64)
+        end_struct(mut neg_ph_stored)
+        let mut ph_at2 = 0u64
+        fz_expect_corrupt(
+            parse_page_header(neg_ph_stored, mut ph_at2),
+            "negative compressed_page_size",
+        )?
+
+        let mut varint_ovf: Bytes = [
+            0x15u8,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0x02,
+        ]
+        fz_expect_corrupt(parse_file(varint_ovf, l), "varint shift 63 overflow")?
+
+        let mut bad_magic1 = fz_wrap_parquet([], [0u8])
+        bad_magic1[0] = 0x58u8
+        fz_expect_err(open(bad_magic1, l), "bad leading PAR1")?
+        let mut bad_magic2 = fz_wrap_parquet([], [0u8])
+        bad_magic2[list.len(bad_magic2) - 1] = 0x58u8
+        fz_expect_err(open(bad_magic2, l), "bad trailing PAR1")?
+        let mut huge_flen: Bytes = list.new()
+        list.append(mut huge_flen, b"PAR1")
+        list.put_word_le(mut huge_flen, 0xffffffffu32)
+        list.append(mut huge_flen, b"PAR1")
+        fz_expect_err(open(huge_flen, l), "u32::MAX footer length")?
+        let mut zero_flen: Bytes = list.new()
+        list.append(mut zero_flen, b"PAR1")
+        list.put_word_le(mut zero_flen, 0u32)
+        list.append(mut zero_flen, b"PAR1")
+        fz_expect_corrupt(open(zero_flen, l), "zero footer length")?
+
+        let huge_rows = 16000000u64
+        for kind in [Int(64), Int(32), Bool, Text] {
+            let col = Column(name: string.from("c"), kind, nullable: true)
+            let garbage: Bytes = [0xffu8, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0xf9, 0xf8]
+            let file_bytes = fz_single_col_file(col, 0, huge_rows, huge_rows, garbage, 0, None)
+            fz_expect_err(fz_read_all_cells(file_bytes, l), "huge rows on tiny corrupt chunk")?
+        }
+
+        let mut neg_rows: Bytes = list.new()
+        let mut nr = 0u8
+        i32_field(mut neg_rows, mut nr, 1, 1)
+        field(mut neg_rows, mut nr, 2, T_LIST)
+        schema(mut neg_rows, [Column(name: string.from("a"), kind: Int(32), nullable: false)])
+        field(mut neg_rows, mut nr, 3, T_I64)
+        zigzag(mut neg_rows, -5i64)
+        end_struct(mut neg_rows)
+        fz_expect_corrupt(open(fz_wrap_parquet([], neg_rows), l), "negative num_rows")?
+
+        let mut trunc_children: Bytes = list.new()
+        let mut tc = 0u8
+        i32_field(mut trunc_children, mut tc, 1, 1)
+        list_field(mut trunc_children, mut tc, 2, 2, T_STRUCT)
+        let mut r1 = 0u8
+        binary_field(mut trunc_children, mut r1, 4, b"schema")
+        i32_field(mut trunc_children, mut r1, 5, 5)
+        end_struct(mut trunc_children)
+        let mut l1 = 0u8
+        i32_field(mut trunc_children, mut l1, 1, 1)
+        i32_field(mut trunc_children, mut l1, 3, 0)
+        binary_field(mut trunc_children, mut l1, 4, b"a")
+        end_struct(mut trunc_children)
+        end_struct(mut trunc_children)
+        fz_expect_corrupt(
+            open(fz_wrap_parquet([], trunc_children), l),
+            "truncated schema num_children",
+        )?
+
+        let mut extra_children: Bytes = list.new()
+        let mut ec = 0u8
+        i32_field(mut extra_children, mut ec, 1, 1)
+        list_field(mut extra_children, mut ec, 2, 3, T_STRUCT)
+        let mut r2 = 0u8
+        binary_field(mut extra_children, mut r2, 4, b"schema")
+        i32_field(mut extra_children, mut r2, 5, 1)
+        end_struct(mut extra_children)
+        for nm in ["a", "b"] {
+            let mut l2 = 0u8
+            i32_field(mut extra_children, mut l2, 1, 1)
+            i32_field(mut extra_children, mut l2, 3, 0)
+            binary_field(mut extra_children, mut l2, 4, string.as_bytes(nm))
+            end_struct(mut extra_children)
+        }
+        end_struct(mut extra_children)
+        fz_expect_corrupt(open(fz_wrap_parquet([], extra_children), l), "extra schema elements")?
+
+        let mut bad_enum: Bytes = list.new()
+        let mut be = 0u8
+        i32_field(mut bad_enum, mut be, 1, 1)
+        list_field(mut bad_enum, mut be, 2, 2, T_STRUCT)
+        let mut r3 = 0u8
+        binary_field(mut bad_enum, mut r3, 4, b"schema")
+        i32_field(mut bad_enum, mut r3, 5, 1)
+        end_struct(mut bad_enum)
+        let mut l3 = 0u8
+        i32_field(mut bad_enum, mut l3, 1, 99)
+        i32_field(mut bad_enum, mut l3, 3, 0)
+        binary_field(mut bad_enum, mut l3, 4, b"bad")
+        end_struct(mut bad_enum)
+        end_struct(mut bad_enum)
+        fz_expect_corrupt(open(fz_wrap_parquet([], bad_enum), l), "invalid physical enum")?
+
+        let mut bad_rep: Bytes = list.new()
+        let mut br = 0u8
+        i32_field(mut bad_rep, mut br, 1, 1)
+        list_field(mut bad_rep, mut br, 2, 2, T_STRUCT)
+        let mut r4 = 0u8
+        binary_field(mut bad_rep, mut r4, 4, b"schema")
+        i32_field(mut bad_rep, mut r4, 5, 1)
+        end_struct(mut bad_rep)
+        let mut l4 = 0u8
+        i32_field(mut bad_rep, mut l4, 1, 1)
+        i32_field(mut bad_rep, mut l4, 3, 7)
+        binary_field(mut bad_rep, mut l4, 4, b"badrep")
+        end_struct(mut bad_rep)
+        end_struct(mut bad_rep)
+        fz_expect_corrupt(open(fz_wrap_parquet([], bad_rep), l), "invalid repetition enum")?
+
+        let bad_dict_off = fz_single_col_file(
+            Column(name: string.from("x"), kind: Int(32), nullable: false),
+            0,
+            1,
+            1,
+            [0u8, 0, 0, 0, 0, 0, 0, 0],
+            2,
+            Some(4),
+        )
+        fz_expect_corrupt(open(bad_dict_off, l), "dictionary_page_offset > data_page_offset")?
+
+    }
+    let Ok(()) = adv_box else {
+        return Error("adversarial metadata corpus exceeded 4 MiB memory bound")
+    }
+
+    let bases: List[Bytes] = [mixed_file(18, Uncompressed, 7), mixed_file(18, Zstd(3), 7)]
+    for base in bases {
+        let len = list.len(base)
+        for cut in 0u64 .. len {
+            let prefix = clone(list.slice(base, 0, cut))
+            if let Ok(_) = fz_read_all_cells(prefix, l) {
+                return Error("prefix \(cut)/\(len) unexpectedly succeeded")
+            }
+        }
+    }
+
+    let mut_box: Result[(), Capacity] = bound bytes 8388608 {
+        for iter in 0u64 .. 1500 {
+            let src = bases[iter % 2]
+            let mut m = clone(src)
+            let len = list.len(m)
+            let mode = fz_next(mut rng) % 5
+            if mode == 0 {
+                let flips = 1 + (fz_next(mut rng) % 4)
+                for _ in 0u64 .. flips {
+                    let pos = fz_next(mut rng) % len
+                    m[pos] ^= int.truncate(1u64 << (fz_next(mut rng) % 8))
+                }
+            } else if mode == 1 {
+                let flen = footer_length(m)
+                let fstart = len - 8 - flen
+                let pos = fstart + (fz_next(mut rng) % flen)
+                m[pos] = int.truncate(fz_next(mut rng))
+            } else if mode == 2 {
+                let cut = fz_next(mut rng) % len
+                list.truncate(mut m, cut)
+            } else if mode == 3 {
+                let pos = fz_next(mut rng) % len
+                let val: u8 = if fz_next(mut rng) % 2 == 0 {
+                    0xffu8
+                } else {
+                    0x00u8
+                }
+                m[pos] = val
+            } else {
+                let flen: u32 = int.truncate(fz_next(mut rng) % (len + 64))
+                list.set_word_le(mut m, len - 8, flen)
+            }
+            if let Ok(f) = open(m, l) {
+                if let Ok(p) = plan(f, everything()) {
+                    let mut serial_rows = 0u64
+                    let mut serial_ok = true
+                    for n in 0u64 .. list.len(p.groups) {
+                        match read_group(f, p, n, m, [], l) {
+                            Ok(b) => {
+                                serial_rows += b.rows
+                            },
+                            Error(_) => {
+                                serial_ok = false
+                                break
+                            },
+                        }
+                    }
+                    let fold_res = fold_column_groups(f, p, m, [], l, 0u64, fz_fold_count_step)
+                    match (serial_ok, fold_res) {
+                        (true, Ok(counts)) => {
+                            let mut col_rows = 0u64
+                            for c in counts {
+                                col_rows += c
+                            }
+                            if col_rows != serial_rows {
+                                return Error("mutated file serial vs columnar row mismatch")
+                            }
+                        },
+                        (false, Error(_)) => (),
+                        (true, Error(_)) => return Error("mutated file serial ok but columnar err"),
+                        (false, Ok(_)) => return Error("mutated file serial err but columnar ok"),
+                    }
+                }
+            }
+        }
+    }
+    let Ok(()) = mut_box else {
+        return Error("structured mutation fuzz exceeded 8 MiB memory bound")
+    }
+    Ok(())
+}
+
+@test
+pub fn page_hybrid_dict_codec_fuzz_oracle() -> Result[(), String] {
+    let l = limits()
+    let mut rng = 0x9badd00dcafebabeu64
+
+    let rle_box: Result[(), Capacity] = bound bytes 4194304 {
+        let mut out32: List[u32] = list.new()
+        let mut out8: Bytes = list.new()
+
+        for w in 33u64 .. 256u64 {
+            list.clear(mut out32)
+            fz_expect_corrupt(
+                hybrid_decode_into([0x02u8, 0x00], 0, 2, w, 1, mut out32), "hybrid width \(w)",
+            )?
+        }
+
+        for w in 1u64 .. 33u64 {
+            let mut trunc_bp: Bytes = [0x03u8]
+            for _ in 0u64 .. (w - 1) {
+                list.push(mut trunc_bp, 0xaa)
+            }
+            list.clear(mut out32)
+            fz_expect_err(
+                hybrid_decode_into(
+                    trunc_bp,
+                    0,
+                    list.len(trunc_bp),
+                    w,
+                    8,
+                    mut out32,
+                ), "truncated bitpack width \(w)",
+            )?
+        }
+
+        list.clear(mut out32)
+        hybrid_decode_into([0x02u8], 0, 1, 0, 1, mut out32) ?=> |_| "width 0 RLE"
+        if out32 != [0u32] {
+            return Error("width 0 RLE decoded non-zero")
+        }
+        list.clear(mut out32)
+        hybrid_decode_into([0x03u8], 0, 1, 0, 5, mut out32) ?=> |_| "width 0 bitpack"
+        if out32 != [0u32, 0, 0, 0, 0] {
+            return Error("width 0 bitpack decoded non-zero")
+        }
+
+        let bad_rle: List[
+            (Bytes, u64, u64),
+        ] = [
+            ([0x00u8, 0x00], 1, 1),
+            ([0x01u8, 0x00], 1, 1),
+            ([0x02u8, 0x08], 3, 1),
+            ([0x02u8, 0x02], 1, 1),
+            ([0x03u8], 1, 8),
+            ([0x03u8, 0x00, 0x00], 3, 8),
+            ([0x04u8], 8, 2),
+            ([0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02], 1, 1),
+            ([0xfeu8, 0xff, 0xff, 0xff, 0x0f], 8, 16000000),
+            ([0xffu8, 0xff, 0xff, 0xff, 0x1f, 0x00], 8, 16000000),
+        ]
+        for (stream, width, cnt) in bad_rle {
+            list.clear(mut out32)
+            fz_expect_err(
+                hybrid_decode_into(stream, 0, list.len(stream), width, cnt, mut out32),
+                "bad hybrid stream",
+            )?
+        }
+
+        fz_expect_err(hybrid_decode_into([0x02u8, 0x00], 2, 1, 1, 1, mut out32), "end < start u32")?
+        fz_expect_err(hybrid_decode_u8([0x02u8, 0x00], 2, 1, 1, mut out8), "end < start u8")?
+        fz_expect_corrupt(hybrid_decode_u8([0x02u8, 0x02], 0, 2, 1, mut out8), "u8 value > 1")?
+        fz_expect_corrupt(hybrid_decode_u8([0x00u8, 0x00], 0, 2, 1, mut out8), "u8 empty run")?
+        fz_expect_err(
+            hybrid_decode_u8([0xffu8, 0xff, 0xff, 0xff, 0x0f], 0, 5, 16000000, mut out8),
+            "u8 bomb count",
+        )?
+
+        for i in 0u64 .. 2000 {
+            let n = fz_next(mut rng) % 48
+            let stream = fz_bytes(mut rng, n)
+            let width = fz_next(mut rng) % 40
+            let cnt = fz_next(mut rng) % 64
+            list.clear(mut out32)
+            match hybrid_decode_into(stream, 0, n, width, cnt, mut out32) {
+                Ok(()) => {
+                    if width > 32 {
+                        return Error("hybrid accepted width > 32")
+                    }
+                    if list.len(out32) != cnt {
+                        return Error("hybrid output len mismatch")
+                    }
+                    if width < 32 {
+                        let lim = 1u64 << width
+                        for v in out32 {
+                            if int.widen(v) >= lim {
+                                return Error("hybrid decoded value >= 2^width")
+                            }
+                        }
+                    }
+                },
+                Error(_) => (),
+            }
+            if i < 400 {
+                list.clear(mut out8)
+                match hybrid_decode_u8(stream, 0, n, cnt, mut out8) {
+                    Ok(set) => {
+                        if list.len(out8) != cnt {
+                            return Error("hybrid_u8 len mismatch")
+                        }
+                        let mut ones = 0u64
+                        for b in out8 {
+                            if b > 1u8 {
+                                return Error("hybrid_u8 decoded > 1")
+                            }
+                            ones += int.widen(b)
+                        }
+                        if ones != set {
+                            return Error("hybrid_u8 set count mismatch")
+                        }
+                    },
+                    Error(_) => (),
+                }
+            }
+        }
+    }
+    let Ok(()) = rle_box else {
+        return Error("RLE hybrid fuzz exceeded 4 MiB memory bound")
+    }
+
+    let mut dict_body: Bytes = list.new()
+    fz_push_plain_bytes(mut dict_body, b"alpha")
+    fz_push_plain_bytes(mut dict_body, b"beta")
+    let mut plain_body: Bytes = list.new()
+    fz_push_plain_bytes(mut plain_body, b"gamma")
+    fz_push_plain_bytes(mut plain_body, b"delta")
+    let mut bad_idx_body: Bytes = list.new()
+    fz_push_rle_u32(mut bad_idx_body, 2u8, [0u32, 2u32])
+    let mut good_idx_body: Bytes = list.new()
+    fz_push_rle_u32(mut good_idx_body, 1u8, [1u32, 0u32])
+
+    let mut bad_fallback_chunk: Bytes = list.new()
+    page_header(mut bad_fallback_chunk, list.len(dict_body), list.len(dict_body), 2, true, 2)
+    list.append(mut bad_fallback_chunk, dict_body)
+    let data_rel_bad = list.len(bad_fallback_chunk)
+    page_header(mut bad_fallback_chunk, list.len(plain_body), list.len(plain_body), 2, false, 0)
+    list.append(mut bad_fallback_chunk, plain_body)
+    page_header(mut bad_fallback_chunk, list.len(bad_idx_body), list.len(bad_idx_body), 2, false, 8)
+    list.append(mut bad_fallback_chunk, bad_idx_body)
+    let bad_fb_file = fz_single_col_file(
+        Column(name: string.from("s"), kind: Text, nullable: false),
+        0,
+        4,
+        4,
+        bad_fallback_chunk,
+        data_rel_bad,
+        Some(0),
+    )
+    fz_expect_corrupt(
+        fz_read_all_cells(bad_fb_file, l),
+        "dict index referencing PLAIN fallback entry (unfiltered)",
+    )?
+    let f_bf = open(bad_fb_file, l) ?=> |_| "open bad_fb_file"
+    let p_bf = plan(
+        f_bf,
+        Query(
+            columns: None,
+            groups: None,
+            filter: Some(Eq(string.from("s"), Chars(string.from("alpha")))),
+        ),
+    )
+        ?=> |_| "plan bad_fb_file"
+    fz_expect_corrupt(
+        read_group(f_bf, p_bf, 0, bad_fb_file, [], l),
+        "dict index referencing PLAIN fallback entry (filtered)",
+    )?
+
+    let mut null_plain_body: Bytes = [2u8, 0, 0, 0, 4, 1]
+    fz_push_plain_bytes(mut null_plain_body, b"gamma")
+    fz_push_plain_bytes(mut null_plain_body, b"delta")
+    let mut null_bad_idx_body: Bytes = [2u8, 0, 0, 0, 4, 1]
+    fz_push_rle_u32(mut null_bad_idx_body, 2u8, [0u32, 2u32])
+    let mut bad_fb_null_chunk: Bytes = list.new()
+    page_header(mut bad_fb_null_chunk, list.len(dict_body), list.len(dict_body), 2, true, 2)
+    list.append(mut bad_fb_null_chunk, dict_body)
+    let data_rel_nb = list.len(bad_fb_null_chunk)
+    page_header(
+        mut bad_fb_null_chunk,
+        list.len(null_plain_body),
+        list.len(null_plain_body),
+        2,
+        false,
+        0,
+    )
+    list.append(mut bad_fb_null_chunk, null_plain_body)
+    page_header(
+        mut bad_fb_null_chunk,
+        list.len(null_bad_idx_body),
+        list.len(null_bad_idx_body),
+        2,
+        false,
+        8,
+    )
+    list.append(mut bad_fb_null_chunk, null_bad_idx_body)
+    let bad_fb_null_file = fz_single_col_file(
+        Column(name: string.from("s"), kind: Text, nullable: true),
+        0,
+        4,
+        4,
+        bad_fb_null_chunk,
+        data_rel_nb,
+        Some(0),
+    )
+    let f_bfn = open(bad_fb_null_file, l) ?=> |_| "open bad_fb_null_file"
+    let p_bfn = plan(
+        f_bfn,
+        Query(
+            columns: None,
+            groups: None,
+            filter: Some(Eq(string.from("s"), Chars(string.from("alpha")))),
+        ),
+    )
+        ?=> |_| "plan bad_fb_null_file"
+    fz_expect_corrupt(
+        read_group(f_bfn, p_bfn, 0, bad_fb_null_file, [], l),
+        "nullable dict index referencing PLAIN fallback entry (filtered)",
+    )?
+
+    let mut good_fb_chunk: Bytes = list.new()
+    page_header(mut good_fb_chunk, list.len(dict_body), list.len(dict_body), 2, true, 2)
+    list.append(mut good_fb_chunk, dict_body)
+    let data_rel_good = list.len(good_fb_chunk)
+    page_header(mut good_fb_chunk, list.len(plain_body), list.len(plain_body), 2, false, 0)
+    list.append(mut good_fb_chunk, plain_body)
+    page_header(mut good_fb_chunk, list.len(good_idx_body), list.len(good_idx_body), 2, false, 8)
+    list.append(mut good_fb_chunk, good_idx_body)
+    let good_fb_file = fz_single_col_file(
+        Column(name: string.from("s"), kind: Text, nullable: false),
+        0,
+        4,
+        4,
+        good_fb_chunk,
+        data_rel_good,
+        Some(0),
+    )
+    let f_gf = open(good_fb_file, l) ?=> |_| "open good_fb_file"
+    let p_gf = plan(f_gf, everything()) ?=> |_| "plan good_fb_file"
+    let b_gf = read_group(f_gf, p_gf, 0, good_fb_file, [], l) ?=> |_| "read good_fb_file"
+    let want_gf: List[
+        Cell,
+    ] = [
+        Chars(string.from("gamma")),
+        Chars(string.from("delta")),
+        Chars(string.from("beta")),
+        Chars(string.from("alpha")),
+    ]
+    if b_gf.rows != 4 {
+        return Error("valid dict + PLAIN fallback + dict row count")
+    }
+    for r in 0u64 .. 4 {
+        if !same_cell(b_gf.columns[0][r], want_gf[r]) {
+            return Error("valid dict + PLAIN fallback + dict cell \(r) mismatch")
+        }
+    }
+    let p_gf_filt = plan(
+        f_gf,
+        Query(
+            columns: None,
+            groups: None,
+            filter: Some(Eq(string.from("s"), Chars(string.from("gamma")))),
+        ),
+    )
+        ?=> |_| "plan good_fb_file filtered"
+    let b_gff = read_group(f_gf, p_gf_filt, 0, good_fb_file, [], l)
+        ?=> |_| "read good_fb_file filtered"
+    if b_gff.rows != 1 || !same_cell(b_gff.columns[0][0], Chars(string.from("gamma"))) {
+        return Error("valid dict + PLAIN fallback + dict filtered match failed")
+    }
+
+    let mut oob32_chunk: Bytes = list.new()
+    let mut d32: Bytes = list.new()
+    list.put_word_le(mut d32, 10u32)
+    list.put_word_le(mut d32, 20u32)
+    page_header(mut oob32_chunk, list.len(d32), list.len(d32), 2, true, 2)
+    list.append(mut oob32_chunk, d32)
+    let rel32 = list.len(oob32_chunk)
+    let mut idx32: Bytes = list.new()
+    fz_push_rle_u32(mut idx32, 2u8, [0u32, 3u32])
+    page_header(mut oob32_chunk, list.len(idx32), list.len(idx32), 2, false, 8)
+    list.append(mut oob32_chunk, idx32)
+    let oob32_file = fz_single_col_file(
+        Column(name: string.from("i"), kind: Int(32), nullable: false),
+        0,
+        2,
+        2,
+        oob32_chunk,
+        rel32,
+        Some(0),
+    )
+    fz_expect_corrupt(fz_read_all_cells(oob32_file, l), "Int32 OOB dict index")?
+
+    let mut oob64_chunk: Bytes = list.new()
+    let mut d64: Bytes = list.new()
+    list.put_word_le(mut d64, 100u64)
+    page_header(mut oob64_chunk, list.len(d64), list.len(d64), 1, true, 2)
+    list.append(mut oob64_chunk, d64)
+    let rel64 = list.len(oob64_chunk)
+    let mut idx64: Bytes = list.new()
+    fz_push_rle_u32(mut idx64, 1u8, [1u32])
+    page_header(mut oob64_chunk, list.len(idx64), list.len(idx64), 1, false, 8)
+    list.append(mut oob64_chunk, idx64)
+    fz_expect_corrupt(
+        fz_read_all_cells(
+            fz_single_col_file(
+                Column(name: string.from("j"), kind: Int(64), nullable: false),
+                0,
+                1,
+                1,
+                oob64_chunk,
+                rel64,
+                Some(0),
+            ),
+            l,
+        ),
+        "Int64 OOB dict index",
+    )?
+
+    let mut oob_bool_chunk: Bytes = list.new()
+    page_header(mut oob_bool_chunk, 1, 1, 1, true, 2)
+    list.push(mut oob_bool_chunk, 1u8)
+    let rel_b = list.len(oob_bool_chunk)
+    page_header(mut oob_bool_chunk, list.len(idx64), list.len(idx64), 1, false, 8)
+    list.append(mut oob_bool_chunk, idx64)
+    fz_expect_corrupt(
+        fz_read_all_cells(
+            fz_single_col_file(
+                Column(name: string.from("b"), kind: Bool, nullable: false),
+                0,
+                1,
+                1,
+                oob_bool_chunk,
+                rel_b,
+                Some(0),
+            ),
+            l,
+        ),
+        "Bool OOB dict index",
+    )?
+
+    let mut empty_dict_chunk: Bytes = list.new()
+    page_header(mut empty_dict_chunk, 0, 0, 0, true, 2)
+    let rel_ed = list.len(empty_dict_chunk)
+    let mut idx0: Bytes = list.new()
+    fz_push_rle_u32(mut idx0, 0u8, [0u32])
+    page_header(mut empty_dict_chunk, list.len(idx0), list.len(idx0), 1, false, 8)
+    list.append(mut empty_dict_chunk, idx0)
+    fz_expect_corrupt(
+        fz_read_all_cells(
+            fz_single_col_file(
+                Column(name: string.from("e"), kind: Int(32), nullable: false),
+                0,
+                1,
+                1,
+                empty_dict_chunk,
+                rel_ed,
+                Some(0),
+            ),
+            l,
+        ),
+        "empty dict index 0",
+    )?
+
+    let mut double_dict_chunk: Bytes = list.new()
+    page_header(mut double_dict_chunk, list.len(d32), list.len(d32), 2, true, 2)
+    list.append(mut double_dict_chunk, d32)
+    let rel_dd = list.len(double_dict_chunk)
+    page_header(mut double_dict_chunk, list.len(d32), list.len(d32), 2, true, 2)
+    list.append(mut double_dict_chunk, d32)
+    fz_expect_corrupt(
+        fz_read_all_cells(
+            fz_single_col_file(
+                Column(name: string.from("dd"), kind: Int(32), nullable: false),
+                0,
+                2,
+                2,
+                double_dict_chunk,
+                rel_dd,
+                Some(0),
+            ),
+            l,
+        ),
+        "misplaced second dictionary page",
+    )?
+
+    let mut no_dict_chunk: Bytes = list.new()
+    page_header(mut no_dict_chunk, list.len(idx32), list.len(idx32), 2, false, 8)
+    list.append(mut no_dict_chunk, idx32)
+    let no_dict_file = fz_single_col_file(
+        Column(name: string.from("i"), kind: Int(32), nullable: false),
+        0,
+        2,
+        2,
+        no_dict_chunk,
+        0,
+        None,
+    )
+    fz_expect_corrupt(fz_read_all_cells(no_dict_file, l), "dict-encoded page without dict")?
+
+    let mut bad_utf8_body: Bytes = list.new()
+    fz_push_plain_bytes(mut bad_utf8_body, [0xffu8, 0xfe, 0xfd])
+    let mut bad_utf8_chunk: Bytes = list.new()
+    page_header(mut bad_utf8_chunk, list.len(bad_utf8_body), list.len(bad_utf8_body), 1, false, 0)
+    list.append(mut bad_utf8_chunk, bad_utf8_body)
+    let bad_utf8_file = fz_single_col_file(
+        Column(name: string.from("t"), kind: Text, nullable: false),
+        0,
+        1,
+        1,
+        bad_utf8_chunk,
+        0,
+        None,
+    )
+    fz_expect_corrupt(fz_read_all_cells(bad_utf8_file, l), "invalid UTF-8 in Text PLAIN page")?
+
+    let mut bad_i8_body: Bytes = list.new()
+    list.put_word_le(mut bad_i8_body, 200u32)
+    let mut bad_i8_chunk: Bytes = list.new()
+    page_header(mut bad_i8_chunk, 4, 4, 1, false, 0)
+    list.append(mut bad_i8_chunk, bad_i8_body)
+    let bad_i8_file = fz_single_col_file(
+        Column(name: string.from("x"), kind: Int(8), nullable: false),
+        0,
+        1,
+        1,
+        bad_i8_chunk,
+        0,
+        None,
+    )
+    fz_expect_corrupt(fz_read_all_cells(bad_i8_file, l), "out-of-width Int(8)")?
+
+    let mut bad_def_chunk: Bytes = list.new()
+    let bad_def_body: Bytes = [2u8, 0, 0, 0, 2, 2, 1, 0, 0, 0]
+    page_header(mut bad_def_chunk, list.len(bad_def_body), list.len(bad_def_body), 1, false, 0)
+    list.append(mut bad_def_chunk, bad_def_body)
+    let bad_def_file = fz_single_col_file(
+        Column(name: string.from("x"), kind: Int(32), nullable: true),
+        0,
+        1,
+        1,
+        bad_def_chunk,
+        0,
+        None,
+    )
+    fz_expect_corrupt(fz_read_all_cells(bad_def_file, l), "def level > max_def")?
+
+    let mut v2_req_def: Bytes = list.new()
+    fz_page_header_v2(mut v2_req_def, 6, 6, 1, 0, 0, 2, 0, false)
+    list.append(mut v2_req_def, [2u8, 1, 7, 0, 0, 0])
+    fz_expect_corrupt(
+        fz_read_all_cells(
+            fz_single_col_file(
+                Column(name: string.from("x"), kind: Int(32), nullable: false),
+                0,
+                1,
+                1,
+                v2_req_def,
+                0,
+                None,
+            ),
+            l,
+        ),
+        "V2 def_bytes > 0 on required col",
+    )?
+
+    let mut v2_bad_nulls: Bytes = list.new()
+    fz_page_header_v2(mut v2_bad_nulls, 6, 6, 1, 1, 0, 2, 0, false)
+    list.append(mut v2_bad_nulls, [2u8, 1, 7, 0, 0, 0])
+    fz_expect_corrupt(
+        fz_read_all_cells(
+            fz_single_col_file(
+                Column(name: string.from("x"), kind: Int(32), nullable: true),
+                0,
+                1,
+                1,
+                v2_bad_nulls,
+                0,
+                None,
+            ),
+            l,
+        ),
+        "V2 null count mismatch",
+    )?
+
+    let mut v2_over_lead: Bytes = list.new()
+    fz_page_header_v2(mut v2_over_lead, 4, 4, 1, 0, 0, 4, 4, false)
+    list.append(mut v2_over_lead, [0u8, 0, 0, 0])
+    fz_expect_corrupt(
+        fz_read_all_cells(
+            fz_single_col_file(
+                Column(name: string.from("x"), kind: Int(32), nullable: true),
+                0,
+                1,
+                1,
+                v2_over_lead,
+                0,
+                None,
+            ),
+            l,
+        ),
+        "V2 def_bytes + rep_bytes > stored",
+    )?
+
+    let mut bad_def_enc: Bytes = list.new()
+    fz_page_header_v1_crc(mut bad_def_enc, 8, 8, 1, 0, 4, 0)
+    list.append(mut bad_def_enc, [2u8, 0, 0, 0, 2, 1, 0, 0])
+    fz_expect_unsupported(
+        fz_read_all_cells(
+            fz_single_col_file(
+                Column(name: string.from("x"), kind: Int(32), nullable: true),
+                0,
+                1,
+                1,
+                bad_def_enc,
+                0,
+                None,
+            ),
+            l,
+        ),
+        "unsupported def_encoding",
+    )?
+
+    let mut crc_chunk: Bytes = list.new()
+    let mut crc_body: Bytes = list.new()
+    list.put_word_le(mut crc_body, 42u32)
+    fz_page_header_v1_crc(mut crc_chunk, 4, 4, 1, 0, 3, -123456789i32)
+    list.append(mut crc_chunk, crc_body)
+    let crc_file = fz_single_col_file(
+        Column(name: string.from("x"), kind: Int(32), nullable: false),
+        0,
+        1,
+        1,
+        crc_chunk,
+        0,
+        None,
+    )
+    let crc_rows = fz_read_all_cells(crc_file, l) ?=> |_| "CRC header page should decode cleanly"
+    if crc_rows != 1 {
+        return Error("CRC header page row count mismatch")
+    }
+
+    let delta_payload: Bytes = [
+        0xffu8,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0x01,
+        0x80,
+        0x80,
+        0x80,
+        0x80,
+        0x08,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0x7f,
+    ]
+    for enc in [5u64, 6u64, 7u64, 9u64, 99u64] {
+        for kind in [Int(32), Int(64), Text, Double] {
+            let mut dc: Bytes = list.new()
+            page_header(mut dc, list.len(delta_payload), list.len(delta_payload), 4, false, enc)
+            list.append(mut dc, delta_payload)
+            let df = fz_single_col_file(
+                Column(name: string.from("d"), kind, nullable: false),
+                0,
+                4,
+                4,
+                dc,
+                0,
+                None,
+            )
+            fz_expect_unsupported(fz_read_all_cells(df, l), "unsupported encoding \(enc)")?
+        }
+    }
+
+    let codec_box: Result[(), Capacity] = bound bytes 6291456 {
+        let mut out: Bytes = list.new()
+        let mut zr = new_zstd_reuse()
+        let bomb_plain = 67108864u64
+
+        fz_expect_corrupt(
+            decompress_into(0, [1u8, 2, 3], 4, mut out, mut zr),
+            "uncompressed length mismatch",
+        )?
+        fz_expect_corrupt(
+            decompress_into(1, [0x80u8, 0x80, 0x80, 0x20, 0x00], bomb_plain, mut out, mut zr),
+            "snappy 64 MiB declared-length bomb",
+        )?
+        fz_expect_corrupt(
+            decompress_into(2, [0x01u8, 0x02, 0x03, 0x04], bomb_plain, mut out, mut zr),
+            "gzip 64 MiB corrupt bomb",
+        )?
+        fz_expect_corrupt(
+            decompress_into(6, [0x01u8, 0x02, 0x03, 0x04], bomb_plain, mut out, mut zr),
+            "zstd bad magic 64 MiB bomb",
+        )?
+        fz_expect_corrupt(
+            decompress_into(6, [0x28u8, 0xb5, 0x2f, 0xfd, 0x00, 0x00], bomb_plain, mut out, mut zr),
+            "zstd valid magic truncated 64 MiB bomb",
+        )?
+        fz_expect_corrupt(
+            decompress_into(
+                6,
+                [0x50u8, 0x2a, 0x4d, 0x18, 0xff, 0xff, 0xff, 0x7f],
+                bomb_plain,
+                mut out,
+                mut zr,
+            ),
+            "zstd skippable bomb",
+        )?
+
+        let lv_flate = option.unwrap(std.flate.checked_level(3))
+        let mut gz_multi: Bytes = list.new()
+        std.flate.encode(mut gz_multi, std.flate.Gzip, b"hello ", lv_flate)
+        std.flate.encode(mut gz_multi, std.flate.Gzip, b"parquet!", lv_flate)
+        list.clear(mut out)
+        decompress_into(2, gz_multi, 14, mut out, mut zr) ?=> |_| "valid multi-member gzip failed"
+        if out != b"hello parquet!" {
+            return Error("multi-member gzip output mismatch")
+        }
+        let mut gz_bad_tail = clone(gz_multi)
+        list.append(mut gz_bad_tail, [0x1fu8, 0x8b, 0x08, 0xff, 0x00])
+        list.clear(mut out)
+        fz_expect_corrupt(
+            decompress_into(2, gz_bad_tail, 64, mut out, mut zr),
+            "multi-member gzip trailing garbage",
+        )?
+        if list.len(out) != 0 {
+            return Error("failed gunzip left dirty bytes in output")
+        }
+
+        let zprof = std.zstd.Profile(
+            level: option.unwrap(std.zstd.checked_level(3)),
+            window_log: 17,
+            checksum: false,
+        )
+        let mut zenc = result.unwrap(std.zstd.try_encoder(zprof, 0x7fffffff))
+        let zplain = b"reused-zstd-frame-payload-0123456789abcdef"
+        let zlim = option.unwrap(std.zstd.encode_bound(zprof, list.len(zplain)))
+        let mut zframe: Bytes = list.with_capacity(zlim)
+        let _ = std.zstd.encode_bounded(mut zenc, mut zframe, zplain, zlim)
+        let mut zmulti = clone(zframe)
+        list.append(mut zmulti, zframe)
+
+        let mut zzeros: Bytes = list.with_capacity(65536)
+        list.fill(mut zzeros, 65536, 0u8)
+        let zlim_hi = option.unwrap(std.zstd.encode_bound(zprof, list.len(zzeros)))
+        let mut zhi_frame: Bytes = list.with_capacity(zlim_hi)
+        let _ = std.zstd.encode_bounded(mut zenc, mut zhi_frame, zzeros, zlim_hi)
+
+        list.clear(mut out)
+        decompress_into(6, zframe, list.len(zplain), mut out, mut zr) ?=> |_| "valid zstd 1"
+        if out != zplain {
+            return Error("valid zstd 1 mismatch")
+        }
+        list.clear(mut out)
+        decompress_into(6, zhi_frame, 65536, mut out, mut zr) ?=> |_| "valid high-ratio zstd"
+        if out != zzeros {
+            return Error("high-ratio zstd mismatch")
+        }
+        list.clear(mut out)
+        fz_expect_corrupt(
+            decompress_into(6, [0x28u8, 0xb5, 0x2f, 0xfd, 0x20, 0x01, 0xff], 100, mut out, mut zr),
+            "corrupt zstd between valid frames",
+        )?
+        if list.len(out) != 0 {
+            return Error("failed zstd left dirty bytes")
+        }
+        list.clear(mut out)
+        decompress_into(6, zmulti, list.len(zplain) * 2, mut out, mut zr) ?=> |_| "multi-frame zstd"
+        if list.len(out) != list.len(zplain) * 2 {
+            return Error("multi-frame zstd length mismatch")
+        }
+        list.clear(mut out)
+        decompress_into(6, zframe, list.len(zplain), mut out, mut zr)
+            ?=> |_| "valid zstd after corrupt"
+        if out != zplain {
+            return Error("reused zstd leaked corrupt state")
+        }
+
+        for uc in [3u64, 4u64, 5u64, 7u64, 42u64] {
+            list.clear(mut out)
+            fz_expect_unsupported(
+                decompress_into(uc, [1u8, 2, 3, 4], 4, mut out, mut zr), "unsupported codec \(uc)",
+            )?
+        }
+
+        for _ in 0u64 .. 400 {
+            let n = fz_next(mut rng) % 40
+            let payload = fz_bytes(mut rng, n)
+            let want_plain = 1 + (fz_next(mut rng) % 256)
+            for codec in [0u64, 1u64, 2u64, 6u64] {
+                list.clear(mut out)
+                match decompress_into(codec, payload, want_plain, mut out, mut zr) {
+                    Ok(()) => if list.len(out) != want_plain {
+                        return Error("codec \(codec) returned wrong length")
+                    },
+                    Error(_) => (),
+                }
+            }
+        }
+    }
+    let Ok(()) = codec_box else {
+        return Error("codec fuzz exceeded 6 MiB memory bound")
+    }
+    Ok(())
+}
+
+fn fz_all_kinds() -> List[Kind] {
+    [
+        Bool,
+        Int(8),
+        Int(16),
+        Int(32),
+        Int(64),
+        Uint(8),
+        Uint(16),
+        Uint(32),
+        Uint(64),
+        Float,
+        Double,
+        Text,
+        Blob,
+        Micros,
+    ]
+}
+
+fn fz_utf8_sample(idx: u64) -> String {
+    let pool: List[
+        String,
+    ] = [
+        string.from(""),
+        string.from("a"),
+        string.from("alpha"),
+        string.from("beta"),
+        string.from("caf\u{00e9}"),
+        string.from("\u{65e5}\u{672c}\u{8a9e}"),
+        string.from("\u{1f680}\u{1f525}"),
+        string.from("z\u{0000}nul"),
+    ]
+    clone(pool[idx % list.len(pool)])
+}
+
+fn fz_gen_cell(mut rng: u64, kind: Kind, nullable: bool, low_card: bool, row: u64) -> Cell {
+    if nullable && (fz_next(mut rng) % 5 == 0) {
+        return Missing
+    }
+    let r = fz_next(mut rng)
+    match kind {
+        Bool => Flag((r & 1) == 1),
+        Int(8) => {
+            let edge: List[i64] = [-128i64, -1i64, 0i64, 1i64, 127i64]
+            if low_card || r % 4 == 0 {
+                Signed(edge[r % list.len(edge)])
+            } else {
+                let b: i8 = int.truncate(r)
+                Signed(int.widen(b))
+            }
+        },
+        Int(16) => {
+            let edge: List[i64] = [-32768i64, -1i64, 0i64, 1i64, 32767i64]
+            if low_card || r % 4 == 0 {
+                Signed(edge[r % list.len(edge)])
+            } else {
+                let s: i16 = int.truncate(r)
+                Signed(int.widen(s))
+            }
+        },
+        Int(32) => {
+            let edge: List[i64] = [-2147483648i64, -1i64, 0i64, 1i64, 2147483647i64]
+            if low_card || r % 4 == 0 {
+                Signed(edge[r % list.len(edge)])
+            } else {
+                let s: i32 = int.truncate(r)
+                Signed(int.widen(s))
+            }
+        },
+        Int(_) | Micros => {
+            let edge: List[
+                i64,
+            ] = [-9223372036854775807i64 - 1, -1000i64, 0i64, 1000i64, 9223372036854775807i64]
+            if low_card || r % 4 == 0 {
+                Signed(edge[r % list.len(edge)])
+            } else {
+                Signed(int.truncate(r))
+            }
+        },
+        Uint(8) => {
+            let edge: List[u64] = [0u64, 1u64, 127u64, 255u64]
+            if low_card || r % 4 == 0 {
+                Unsigned(edge[r % list.len(edge)])
+            } else {
+                Unsigned(r & 0xffu64)
+            }
+        },
+        Uint(16) => {
+            let edge: List[u64] = [0u64, 1u64, 32768u64, 65535u64]
+            if low_card || r % 4 == 0 {
+                Unsigned(edge[r % list.len(edge)])
+            } else {
+                Unsigned(r & 0xffffu64)
+            }
+        },
+        Uint(32) => {
+            let edge: List[u64] = [0u64, 1u64, 2147483648u64, 0xffffffffu64]
+            if low_card || r % 4 == 0 {
+                Unsigned(edge[r % list.len(edge)])
+            } else {
+                Unsigned(r & 0xffffffffu64)
+            }
+        },
+        Uint(_) => {
+            let edge: List[
+                u64,
+            ] = [0u64, 1u64, 0x7fffffffffffffffu64, 0x8000000000000000u64, 0xffffffffffffffffu64]
+            if low_card || r % 4 == 0 {
+                Unsigned(edge[r % list.len(edge)])
+            } else {
+                Unsigned(r)
+            }
+        },
+        Float => {
+            let bits: List[
+                u32,
+            ] = [
+                0x00000000u32,
+                0x80000000u32,
+                0x3f800000u32,
+                0xbf800000u32,
+                0x7f800000u32,
+                0xff800000u32,
+                0x7fc00000u32,
+                0x00000001u32,
+                0x42f6e979u32,
+            ]
+            let b32 = if low_card || r % 3 == 0 {
+                bits[r % list.len(bits)]
+            } else {
+                let raw: u32 = int.truncate(r)
+                if (raw & 0x7f800000u32) == 0x7f800000u32 {
+                    0x7fc00000u32
+                } else {
+                    raw
+                }
+            }
+            Real(float.widen(float.from_bits32(b32)))
+        },
+        Double => {
+            let bits: List[
+                u64,
+            ] = [
+                0x0000000000000000u64,
+                0x8000000000000000u64,
+                0x3ff0000000000000u64,
+                0xbff0000000000000u64,
+                0x7ff0000000000000u64,
+                0xfff0000000000000u64,
+                0x7ff8000000000000u64,
+                0x0000000000000001u64,
+                0x400921fb54442d18u64,
+            ]
+            let b64 = if low_card || r % 3 == 0 {
+                bits[r % list.len(bits)]
+            } else if (r & 0x7ff0000000000000u64) == 0x7ff0000000000000u64 {
+                0x7ff8000000000000u64
+            } else {
+                r
+            }
+            Real(float.from_bits64(b64))
+        },
+        Text => if low_card {
+            Chars(fz_utf8_sample(r))
+        } else {
+            Chars(string.from("row_\(row)_\(r % 997)_\(fz_utf8_sample(r))"))
+        },
+        Blob => if low_card {
+            let pool: List[Bytes] = [[], [0u8], [0xffu8, 0x00, 0x7f], b"blob-a", b"blob-b"]
+            Octets(clone(pool[r % list.len(pool)]))
+        } else {
+            let n = r % 19
+            Octets(fz_bytes(mut rng, n))
+        },
+    }
+}
+
+fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
+    let n = list.len(cells)
+    let mut valid: Bytes = if col.nullable {
+        list.with_capacity(n)
+    } else {
+        list.new()
+    }
+    match col.kind {
+        Bool => {
+            let mut vals: Bytes = list.with_capacity(n)
+            for c in cells {
+                match c {
+                    Flag(v) => {
+                        list.push(
+                            mut vals,
+                            if v {
+                                1u8
+                            } else {
+                                0u8
+                            },
+                        )
+                        if col.nullable {
+                            list.push(mut valid, 1u8)
+                        }
+                    },
+                    _ => {
+                        list.push(mut vals, 0u8)
+                        list.push(mut valid, 0u8)
+                    },
+                }
+            }
+            BoolCol(take vals, take valid)
+        },
+        Int(8) => {
+            let mut vals: List[i8] = list.with_capacity(n)
+            for c in cells {
+                match c {
+                    Signed(v) => {
+                        list.push(mut vals, int.narrow(v))
+                        if col.nullable {
+                            list.push(mut valid, 1u8)
+                        }
+                    },
+                    _ => {
+                        list.push(mut vals, 0i8)
+                        list.push(mut valid, 0u8)
+                    },
+                }
+            }
+            Int8Col(take vals, take valid)
+        },
+        Int(16) => {
+            let mut vals: List[i16] = list.with_capacity(n)
+            for c in cells {
+                match c {
+                    Signed(v) => {
+                        list.push(mut vals, int.narrow(v))
+                        if col.nullable {
+                            list.push(mut valid, 1u8)
+                        }
+                    },
+                    _ => {
+                        list.push(mut vals, 0i16)
+                        list.push(mut valid, 0u8)
+                    },
+                }
+            }
+            Int16Col(take vals, take valid)
+        },
+        Int(32) => {
+            let mut vals: List[i32] = list.with_capacity(n)
+            for c in cells {
+                match c {
+                    Signed(v) => {
+                        list.push(mut vals, int.narrow(v))
+                        if col.nullable {
+                            list.push(mut valid, 1u8)
+                        }
+                    },
+                    _ => {
+                        list.push(mut vals, 0i32)
+                        list.push(mut valid, 0u8)
+                    },
+                }
+            }
+            Int32Col(take vals, take valid)
+        },
+        Int(_) | Micros => {
+            let mut vals: List[i64] = list.with_capacity(n)
+            for c in cells {
+                match c {
+                    Signed(v) => {
+                        list.push(mut vals, v)
+                        if col.nullable {
+                            list.push(mut valid, 1u8)
+                        }
+                    },
+                    _ => {
+                        list.push(mut vals, 0i64)
+                        list.push(mut valid, 0u8)
+                    },
+                }
+            }
+            Int64Col(take vals, take valid)
+        },
+        Uint(8) => {
+            let mut vals: List[u8] = list.with_capacity(n)
+            for c in cells {
+                match c {
+                    Unsigned(v) => {
+                        list.push(mut vals, int.narrow(v))
+                        if col.nullable {
+                            list.push(mut valid, 1u8)
+                        }
+                    },
+                    _ => {
+                        list.push(mut vals, 0u8)
+                        list.push(mut valid, 0u8)
+                    },
+                }
+            }
+            Uint8Col(take vals, take valid)
+        },
+        Uint(16) => {
+            let mut vals: List[u16] = list.with_capacity(n)
+            for c in cells {
+                match c {
+                    Unsigned(v) => {
+                        list.push(mut vals, int.narrow(v))
+                        if col.nullable {
+                            list.push(mut valid, 1u8)
+                        }
+                    },
+                    _ => {
+                        list.push(mut vals, 0u16)
+                        list.push(mut valid, 0u8)
+                    },
+                }
+            }
+            Uint16Col(take vals, take valid)
+        },
+        Uint(32) => {
+            let mut vals: List[u32] = list.with_capacity(n)
+            for c in cells {
+                match c {
+                    Unsigned(v) => {
+                        list.push(mut vals, int.narrow(v))
+                        if col.nullable {
+                            list.push(mut valid, 1u8)
+                        }
+                    },
+                    _ => {
+                        list.push(mut vals, 0u32)
+                        list.push(mut valid, 0u8)
+                    },
+                }
+            }
+            Uint32Col(take vals, take valid)
+        },
+        Uint(_) => {
+            let mut vals: List[u64] = list.with_capacity(n)
+            for c in cells {
+                match c {
+                    Unsigned(v) => {
+                        list.push(mut vals, v)
+                        if col.nullable {
+                            list.push(mut valid, 1u8)
+                        }
+                    },
+                    _ => {
+                        list.push(mut vals, 0u64)
+                        list.push(mut valid, 0u8)
+                    },
+                }
+            }
+            Uint64Col(take vals, take valid)
+        },
+        Float => {
+            let mut vals: List[f32] = list.with_capacity(n)
+            for c in cells {
+                match c {
+                    Real(v) => {
+                        list.push(mut vals, float.narrow(v))
+                        if col.nullable {
+                            list.push(mut valid, 1u8)
+                        }
+                    },
+                    _ => {
+                        list.push(mut vals, 0.0f32)
+                        list.push(mut valid, 0u8)
+                    },
+                }
+            }
+            Float32Col(take vals, take valid)
+        },
+        Double => {
+            let mut vals: List[f64] = list.with_capacity(n)
+            for c in cells {
+                match c {
+                    Real(v) => {
+                        list.push(mut vals, v)
+                        if col.nullable {
+                            list.push(mut valid, 1u8)
+                        }
+                    },
+                    _ => {
+                        list.push(mut vals, 0.0f64)
+                        list.push(mut valid, 0u8)
+                    },
+                }
+            }
+            Float64Col(take vals, take valid)
+        },
+        Text => {
+            let mut buf = string.new()
+            let mut offs: List[u64] = list.with_capacity(n + 1)
+            list.push(mut offs, 0u64)
+            for c in cells {
+                match c {
+                    Chars(s) => {
+                        string.push(mut buf, s)
+                        if col.nullable {
+                            list.push(mut valid, 1u8)
+                        }
+                    },
+                    _ => {
+                        list.push(mut valid, 0u8)
+                    },
+                }
+                list.push(mut offs, list.len(string.as_bytes(buf)))
+            }
+            TextCol(take buf, take offs, take valid)
+        },
+        Blob => {
+            let mut buf: Bytes = list.new()
+            let mut offs: List[u64] = list.with_capacity(n + 1)
+            list.push(mut offs, 0u64)
+            for c in cells {
+                match c {
+                    Octets(b) => {
+                        list.append(mut buf, b)
+                        if col.nullable {
+                            list.push(mut valid, 1u8)
+                        }
+                    },
+                    _ => {
+                        list.push(mut valid, 0u8)
+                    },
+                }
+                list.push(mut offs, list.len(buf))
+            }
+            BlobCol(take buf, take offs, take valid)
+        },
+    }
+}
+
+fn fz_extract_cg_rows(g: ColumnGroup, _ctx: u64) -> List[List[Cell]] {
+    let rows = group_rows(g)
+    let all = group_all_pass(g)
+    let mask = group_row_mask(g)
+    let fields = group_fields(g)
+    let nc = group_column_count(g)
+    let mut out: List[List[Cell]] = list.new()
+    for r in 0u64 .. rows {
+        if !all && mask[r] == 0u8 {
+            continue
+        }
+        let mut row: List[Cell] = list.with_capacity(nc)
+        for c in 0u64 .. nc {
+            let kind = option.unwrap(fields[c].kind)
+            let layout = col_layout(g, c)
+            let val_mask = col_valid(g, c)
+            let is_null = match layout {
+                DictVarLayout => col_dict_ids(g, c)[r] == NULL_ID,
+                _ => list.len(val_mask) != 0 && val_mask[r] == 0u8,
+            }
+            if is_null {
+                list.push(mut row, Missing)
+                continue
+            }
+            match layout {
+                BoolLayout => {
+                    let raw = col_raw_bytes(g, c)
+                    list.push(mut row, Flag(raw[r] != 0u8))
+                },
+                Fixed32Layout => {
+                    let raw = col_raw_bytes(g, c)
+                    let w: u32 = list.word_le(raw, r * 4)
+                    match kind {
+                        Float => list.push(mut row, Real(float.widen(float.from_bits32(w)))),
+                        Uint(_) => list.push(mut row, Unsigned(int.widen(w))),
+                        _ => list.push(mut row, Signed(signed32(w))),
+                    }
+                },
+                Fixed64Layout => {
+                    let raw = col_raw_bytes(g, c)
+                    let w: u64 = list.word_le(raw, r * 8)
+                    match kind {
+                        Double => list.push(mut row, Real(float.from_bits64(w))),
+                        Uint(_) => list.push(mut row, Unsigned(w)),
+                        _ => list.push(mut row, Signed(int.truncate(w))),
+                    }
+                },
+                VarLayout => {
+                    let b = clone(col_var_bytes(g, c, r))
+                    if kind == Text {
+                        list.push(mut row, Chars(result.unwrap(string.from_utf8(take b))))
+                    } else {
+                        list.push(mut row, Octets(take b))
+                    }
+                },
+                DictVarLayout => {
+                    let id: u64 = int.widen(col_dict_ids(g, c)[r])
+                    let b = clone(col_var_bytes(g, c, id))
+                    if kind == Text {
+                        list.push(mut row, Chars(result.unwrap(string.from_utf8(take b))))
+                    } else {
+                        list.push(mut row, Octets(take b))
+                    }
+                },
+            }
+        }
+        list.push(mut out, take row)
+    }
+    take out
+}
+
+fn fz_cell_hash(c: Cell) -> u64 {
+    let mut h = 0xcbf29ce484222325u64
+    match c {
+        Missing => {
+            h = int.wrapping_mul(h ^ 0x11u64, 0x100000001b3u64)
+        },
+        Flag(v) => {
+            h = int.wrapping_mul(
+                h
+                    ^ (
+                        if v {
+                            0x22u64
+                        } else {
+                            0x21u64
+                        }
+                    ),
+                0x100000001b3u64,
+            )
+        },
+        Signed(v) => {
+            let u: u64 = int.truncate(v)
+            h = int.wrapping_mul(h ^ 0x31u64 ^ u, 0x100000001b3u64)
+        },
+        Unsigned(v) => {
+            h = int.wrapping_mul(h ^ 0x41u64 ^ v, 0x100000001b3u64)
+        },
+        Real(v) => {
+            let bits = float.to_bits64(v)
+            h = int.wrapping_mul(h ^ 0x51u64 ^ bits, 0x100000001b3u64)
+        },
+        Chars(s) => {
+            h = int.wrapping_mul(h ^ 0x61u64, 0x100000001b3u64)
+            for b in string.as_bytes(s) {
+                h = int.wrapping_mul(h ^ int.widen(b), 0x100000001b3u64)
+            }
+        },
+        Octets(bs) => {
+            h = int.wrapping_mul(h ^ 0x71u64, 0x100000001b3u64)
+            for b in bs {
+                h = int.wrapping_mul(h ^ int.widen(b), 0x100000001b3u64)
+            }
+        },
+    }
+    h
+}
+
+fn fz_fold_group_digest(g: ColumnGroup, _ctx: u64) -> (u64, u64) {
+    let rows = fz_extract_cg_rows(g, 0u64)
+    let mut h = 0x84222325cbf29ce4u64
+    for row in rows {
+        for c in row {
+            h = int.wrapping_mul(h ^ fz_cell_hash(c), 0x100000001b3u64)
+        }
+    }
+    (list.len(rows), h)
+}
+
+type FzTag: codec = Empty | Pair(i16, String) | Flagged(bool, Option[u32])
+
+type FzNested: codec {
+    k: i32,
+    tag: FzTag,
+    items: List[u16],
+    meta: Map[String, i64],
+    maybe: Option[Bytes],
+    outcome: Result[f64, String],
+}
+
+fn fz_gen_nested(mut rng: u64, i: u64) -> FzNested {
+    let r = fz_next(mut rng)
+    let tag = match r % 3 {
+        0 => Empty,
+        1 => Pair(int.truncate(r), fz_utf8_sample(r >> 3)),
+        _ => Flagged(
+            (r & 8) != 0,
+            if r % 2 == 0 {
+                Some(int.truncate(r >> 4))
+            } else {
+                None
+            },
+        ),
+    }
+    let mut items: List[u16] = list.new()
+    for _ in 0u64 .. (r % 5) {
+        list.push(mut items, int.truncate(fz_next(mut rng)))
+    }
+    let mut meta: Map[String, i64] = map.new()
+    for j in 0u64 .. (r % 3) {
+        let _ = map.insert(mut meta, string.from("k\(j)"), int.truncate(fz_next(mut rng)))
+    }
+    let maybe = if r % 3 == 0 {
+        None
+    } else {
+        Some(fz_bytes(mut rng, r % 7))
+    }
+    let outcome: Result[f64, String] = if r % 2 == 0 {
+        Ok(float.from_bits64(0x3ff0000000000000u64 | (r & 0x000fffffffffffffu64)))
+    } else {
+        Error(string.from("err_\(i)"))
+    }
+    FzNested(
+        k: int.truncate(r),
+        tag: take tag,
+        items: take items,
+        meta: take meta,
+        maybe: take maybe,
+        outcome: take outcome,
+    )
+}
+
+@test
+pub fn multitype_roundtrip_differential_oracle(tasks: Tasks) -> Result[(), String] {
+    let mut rng = 0x13579bdf2468ace0u64
+    let l = limits()
+    let kinds = fz_all_kinds()
+    let comps: List[Compression] = [Uncompressed, Zstd(1), Zstd(3), Zstd(9)]
+    let grp_sizes: List[u64] = [1u64, 7u64, 19u64, 64u64]
+
+    for trial in 0u64 .. 24 {
+        let ncols = if trial == 0 {
+            list.len(kinds)
+        } else {
+            2 + (fz_next(mut rng) % 8)
+        }
+        let nrows = if trial == 0 {
+            140u64
+        } else {
+            1 + (fz_next(mut rng) % 90)
+        }
+        let comp = comps[trial % list.len(comps)]
+        let gsz = grp_sizes[trial % list.len(grp_sizes)]
+
+        let mut cols: List[Column] = list.with_capacity(ncols)
+        let mut low_cards: List[bool] = list.with_capacity(ncols)
+        for c in 0u64 .. ncols {
+            let kind = if trial == 0 {
+                kinds[c]
+            } else {
+                kinds[fz_next(mut rng) % list.len(kinds)]
+            }
+            let nullable = (fz_next(mut rng) & 1) == 1
+            let low_card = (fz_next(mut rng) % 3) != 0
+            list.push(mut cols, Column(name: string.from("c\(c)"), kind, nullable))
+            list.push(mut low_cards, low_card)
+        }
+
+        let mut col_cells: List[List[Cell]] = list.with_capacity(ncols)
+        for _ in 0u64 .. ncols {
+            list.push(mut col_cells, list.with_capacity(nrows))
+        }
+        for r in 0u64 .. nrows {
+            for c in 0u64 .. ncols {
+                let cell = fz_gen_cell(mut rng, cols[c].kind, cols[c].nullable, low_cards[c], r)
+                list.push(mut col_cells[c], take cell)
+            }
+        }
+
+        let mut w = writer(clone(cols), comp, gsz) ?=> |_| "writer init"
+        for r in 0u64 .. nrows {
+            for c in 0u64 .. ncols {
+                push_cell(mut w, col_cells[c][r])
+            }
+        }
+        let row_bytes = finish(take w)
+
+        let mut col_inputs: List[ColumnInput] = list.with_capacity(ncols)
+        for c in 0u64 .. ncols {
+            list.push(mut col_inputs, fz_build_column_input(cols[c], col_cells[c]))
+        }
+        let col_bytes = write_columns(clone(cols), comp, gsz, [], col_inputs)
+            ?=> |_| "write_columns"
+        if row_bytes != col_bytes {
+            return Error("trial \(trial): row writer vs write_columns bytes differ")
+        }
+
+        let f = open(row_bytes, l) ?=> |_| "open trial \(trial)"
+        if f.rows != nrows || list.len(f.fields) != ncols {
+            return Error("trial \(trial): footer shape mismatch")
+        }
+        for c in 0u64 .. ncols {
+            if f.fields[c].name != cols[c].name
+                || f.fields[c].kind != Some(cols[c].kind)
+                || f.fields[c].nullable != cols[c].nullable {
+                return Error("trial \(trial): schema mismatch at col \(c)")
+            }
+        }
+
+        let p = plan(f, everything()) ?=> |_| "plan trial \(trial)"
+        let mut serial_rows: List[List[Cell]] = list.with_capacity(nrows)
+        let mut want_digests: List[(u64, u64)] = list.with_capacity(list.len(p.groups))
+        for n in 0u64 .. list.len(p.groups) {
+            let b = read_group(f, p, n, row_bytes, [], l) ?=> |_| "read_group"
+            let mut h = 0x84222325cbf29ce4u64
+            for r in 0u64 .. b.rows {
+                let mut row: List[Cell] = list.with_capacity(ncols)
+                for c in 0u64 .. ncols {
+                    let cell = clone(b.columns[c][r])
+                    h = int.wrapping_mul(h ^ fz_cell_hash(cell), 0x100000001b3u64)
+                    list.push(mut row, take cell)
+                }
+                list.push(mut serial_rows, take row)
+            }
+            list.push(mut want_digests, (b.rows, h))
+        }
+        if list.len(serial_rows) != nrows {
+            return Error("trial \(trial): serial row count mismatch")
+        }
+        for r in 0u64 .. nrows {
+            for c in 0u64 .. ncols {
+                if !same_cell(serial_rows[r][c], col_cells[c][r]) {
+                    return Error("trial \(trial): serial cell mismatch at r=\(r) c=\(c)")
+                }
+            }
+        }
+
+        let cg_parts = fold_column_groups(f, p, row_bytes, [], l, 0u64, fz_extract_cg_rows)
+            ?=> |_| "fold_column_groups"
+        let mut cg_row_idx = 0u64
+        for part in cg_parts {
+            for row in part {
+                for c in 0u64 .. ncols {
+                    if !same_cell(row[c], col_cells[c][cg_row_idx]) {
+                        return Error(
+                            "trial \(trial): columnar cell mismatch at r=\(cg_row_idx) c=\(c)",
+                        )
+                    }
+                }
+                cg_row_idx += 1
+            }
+        }
+        if cg_row_idx != nrows {
+            return Error("trial \(trial): columnar row count mismatch")
+        }
+
+        if trial < 6 {
+            let mut par_row_idx = 0u64
+            let _ = read_groups_parallel(
+                tasks,
+                2,
+                f,
+                p,
+                row_bytes,
+                [],
+                l,
+                fn(take b: Batch) -> Result[(), Fault] waits {
+                    for r in 0u64 .. b.rows {
+                        for c in 0u64 .. ncols {
+                            if !same_cell(b.columns[c][r], col_cells[c][par_row_idx]) {
+                                return Error(corrupt("parallel cell mismatch"))
+                            }
+                        }
+                        par_row_idx += 1
+                    }
+                    Ok(())
+                },
+            )
+                ?=> |_| "read_groups_parallel"
+            if par_row_idx != nrows {
+                return Error("trial \(trial): parallel row count mismatch")
+            }
+
+            let par_digests = fold_column_groups_parallel(
+                tasks,
+                2,
+                f,
+                p,
+                row_bytes,
+                [],
+                l,
+                0u64,
+                fz_fold_group_digest,
+            )
+                ?=> |_| "fold_column_groups_parallel"
+            if par_digests != want_digests {
+                return Error("trial \(trial): parallel columnar digest mismatch")
+            }
+        }
+    }
+
+    let mut page_split_cols: List[
+        Column,
+    ] = [
+        Column(name: string.from("k"), kind: Int(32), nullable: false),
+        Column(name: string.from("big"), kind: Text, nullable: true),
+    ]
+    let mut big_chunk = string.new()
+    for _ in 0u64 .. 512 {
+        string.push(mut big_chunk, "0123456789abcdef")
+    }
+    let mut expect_big: List[Cell] = list.new()
+    let mut pw = writer(clone(page_split_cols), Zstd(3), 400) ?=> |_| "page split writer"
+    for i in 0u64 .. 220 {
+        push_i64(mut pw, int.truncate(i))
+        if i % 9 == 0 {
+            push_null(mut pw)
+            list.push(mut expect_big, Missing)
+        } else {
+            let s = string.from("\(i)_\(big_chunk)")
+            push_text(mut pw, s)
+            list.push(mut expect_big, Chars(take s))
+        }
+    }
+    let split_bytes = finish(take pw)
+    let f_sp = open(split_bytes, l) ?=> |_| "open split_bytes"
+    let p_sp = plan(f_sp, everything()) ?=> |_| "plan split_bytes"
+    let b_sp = read_group(f_sp, p_sp, 0, split_bytes, [], l) ?=> |_| "read split_bytes"
+    if b_sp.rows != 220 {
+        return Error("multi-page split row count")
+    }
+    for i in 0u64 .. 220 {
+        if !same_cell(b_sp.columns[1][i], expect_big[i]) {
+            return Error("multi-page split cell mismatch at \(i)")
+        }
+    }
+
+    for comp in [Uncompressed, Zstd(3)] {
+        let mut vals: List[FzNested] = list.with_capacity(48)
+        for i in 0u64 .. 48 {
+            list.push(mut vals, fz_gen_nested(mut rng, i))
+        }
+        let vals_copy = clone(vals)
+        let raw_bytes = typed_file(take vals_copy, comp, 11)
+        let got: List[FzNested] = read_typed(raw_bytes, Exact) ?=> |_| "read_typed FzNested"
+        if !same_values(got, vals) {
+            return Error("typed nested codec round-trip mismatch")
+        }
+    }
+    Ok(())
+}
+
+fn fz_oracle_eval(p: Pred, names: List[String], row: List[Cell]) -> bool {
+    match p {
+        And(ps) => {
+            for q in ps {
+                if !fz_oracle_eval(q, names, row) {
+                    return false
+                }
+            }
+            true
+        },
+        Or(ps) => {
+            for q in ps {
+                if fz_oracle_eval(q, names, row) {
+                    return true
+                }
+            }
+            false
+        },
+        IsNull(n) => {
+            let idx = find_col_name(names, n)
+            is_missing(row[idx])
+        },
+        NotNull(n) => {
+            let idx = find_col_name(names, n)
+            !is_missing(row[idx])
+        },
+        Eq(n, v) => match compare(row[find_col_name(names, n)], v) {
+            Some(o) => o == 0,
+            None => false,
+        },
+        Lt(n, v) => match compare(row[find_col_name(names, n)], v) {
+            Some(o) => o < 0,
+            None => false,
+        },
+        Le(n, v) => match compare(row[find_col_name(names, n)], v) {
+            Some(o) => o <= 0,
+            None => false,
+        },
+        Gt(n, v) => match compare(row[find_col_name(names, n)], v) {
+            Some(o) => o > 0,
+            None => false,
+        },
+        Ge(n, v) => match compare(row[find_col_name(names, n)], v) {
+            Some(o) => o >= 0,
+            None => false,
+        },
+    }
+}
+
+fn fz_rand_target(mut rng: u64, kind: Kind, samples: List[Cell]) -> Cell {
+    let r = fz_next(mut rng)
+    if r % 2 == 0 {
+        for _ in 0u64 .. 4 {
+            let s = samples[fz_next(mut rng) % list.len(samples)]
+            if !is_missing(s) {
+                return clone(s)
+            }
+        }
+    }
+    match kind {
+        Bool => Flag((r & 1) == 1),
+        Int(_) | Micros => match r % 5 {
+            0 => Signed(0i64),
+            1 => Signed(-50i64),
+            2 => Unsigned(0u64),
+            3 => Unsigned(100u64),
+            _ => Unsigned(0xffffffffffffffffu64),
+        },
+        Uint(_) => match r % 5 {
+            0 => Unsigned(0u64),
+            1 => Unsigned(100u64),
+            2 => Signed(-1i64),
+            3 => Signed(0i64),
+            _ => Signed(9223372036854775807i64),
+        },
+        Float | Double => match r % 6 {
+            0 => Real(0.0f64),
+            1 => Real(float.from_bits64(0x8000000000000000u64)),
+            2 => Real(float.from_bits64(0x7ff8000000000000u64)),
+            3 => Real(float.from_bits64(0x7ff0000000000000u64)),
+            4 => Real(float.from_bits64(0xfff0000000000000u64)),
+            _ => Real(1.5f64),
+        },
+        Text => Chars(fz_utf8_sample(r)),
+        Blob => Octets(
+            if r % 2 == 0 {
+                b"blob-a"
+            } else {
+                []
+            },
+        ),
+    }
+}
+
+fn fz_make_cmp(op: u64, name: String, target: Cell) -> Pred {
+    match op % 5 {
+        0 => Eq(clone(name), clone(target)),
+        1 => Lt(clone(name), clone(target)),
+        2 => Le(clone(name), clone(target)),
+        3 => Gt(clone(name), clone(target)),
+        _ => Ge(clone(name), clone(target)),
+    }
+}
+
+fn fz_gen_pred(mut rng: u64, cols: List[Column], col_cells: List[List[Cell]], depth: u64) -> Pred {
+    let r = fz_next(mut rng)
+    if depth == 0 || r % 3 == 0 {
+        let c = fz_next(mut rng) % list.len(cols)
+        let name = clone(cols[c].name)
+        let mode = fz_next(mut rng) % 8
+        if mode == 0 {
+            IsNull(take name)
+        } else if mode == 1 {
+            NotNull(take name)
+        } else if mode == 2 {
+            let a = fz_rand_target(mut rng, cols[c].kind, col_cells[c])
+            let b = fz_rand_target(mut rng, cols[c].kind, col_cells[c])
+            let lo_op = if fz_next(mut rng) % 2 == 0 {
+                3u64
+            } else {
+                4u64
+            }
+            let hi_op = if fz_next(mut rng) % 2 == 0 {
+                1u64
+            } else {
+                2u64
+            }
+            And([fz_make_cmp(lo_op, name, a), fz_make_cmp(hi_op, name, b)])
+        } else {
+            let target = fz_rand_target(mut rng, cols[c].kind, col_cells[c])
+            fz_make_cmp(mode - 3, name, target)
+        }
+    } else {
+        let is_and = (r & 1) == 0
+        let n = fz_next(mut rng) % 4
+        let mut kids: List[Pred] = list.with_capacity(n)
+        for _ in 0u64 .. n {
+            list.push(mut kids, fz_gen_pred(mut rng, cols, col_cells, depth - 1))
+        }
+        if is_and {
+            And(take kids)
+        } else {
+            Or(take kids)
+        }
+    }
+}
+
+@test
+pub fn randomized_filter_pushdown_differential_oracle(tasks: Tasks) -> Result[(), String] {
+    let mut rng = 0xf117e404ac1e5eedu64
+    let l = limits()
+    let cols: List[
+        Column,
+    ] = [
+        Column(name: string.from("b_req"), kind: Bool, nullable: false),
+        Column(name: string.from("b_opt"), kind: Bool, nullable: true),
+        Column(name: string.from("i8"), kind: Int(8), nullable: true),
+        Column(name: string.from("i32_dict"), kind: Int(32), nullable: false),
+        Column(name: string.from("i32_plain"), kind: Int(32), nullable: true),
+        Column(name: string.from("u32"), kind: Uint(32), nullable: true),
+        Column(name: string.from("i64"), kind: Int(64), nullable: true),
+        Column(name: string.from("u64"), kind: Uint(64), nullable: false),
+        Column(name: string.from("f32"), kind: Float, nullable: true),
+        Column(name: string.from("f64"), kind: Double, nullable: true),
+        Column(name: string.from("txt_dict"), kind: Text, nullable: true),
+        Column(name: string.from("txt_plain"), kind: Text, nullable: false),
+        Column(name: string.from("blob"), kind: Blob, nullable: true),
+        Column(name: string.from("ts"), kind: Micros, nullable: true),
+    ]
+    let low_cards: List[
+        bool,
+    ] = [true, true, true, true, false, true, false, true, true, true, true, false, true, false]
+    let ncols = list.len(cols)
+    let nrows = 150u64
+    let mut names: List[String] = list.with_capacity(ncols)
+    let mut col_cells: List[List[Cell]] = list.with_capacity(ncols)
+    for c in 0u64 .. ncols {
+        list.push(mut names, clone(cols[c].name))
+        list.push(mut col_cells, list.with_capacity(nrows))
+    }
+    let mut rows: List[List[Cell]] = list.with_capacity(nrows)
+    for r in 0u64 .. nrows {
+        let mut row: List[Cell] = list.with_capacity(ncols)
+        for c in 0u64 .. ncols {
+            let cell = fz_gen_cell(mut rng, cols[c].kind, cols[c].nullable, low_cards[c], r)
+            list.push(mut col_cells[c], clone(cell))
+            list.push(mut row, take cell)
+        }
+        list.push(mut rows, take row)
+    }
+
+    let mut files: List[Bytes] = list.new()
+    for comp in [Uncompressed, Zstd(3)] {
+        let mut w = writer(clone(cols), comp, 23) ?=> |_| "filter writer"
+        for r in 0u64 .. nrows {
+            for c in 0u64 .. ncols {
+                push_cell(mut w, rows[r][c])
+            }
+        }
+        list.push(mut files, finish(take w))
+    }
+
+    for qidx in 0u64 .. 220 {
+        let data = files[qidx % 2]
+        let f = open(data, l) ?=> |_| "open filter file"
+        let pred = if qidx == 0 {
+            And([])
+        } else if qidx == 1 {
+            Or([])
+        } else if qidx == 2 {
+            Eq(string.from("f64"), Real(float.from_bits64(0x7ff8000000000000u64)))
+        } else if qidx == 3 {
+            Eq(string.from("f32"), Real(float.from_bits64(0x8000000000000000u64)))
+        } else if qidx == 4 {
+            And([IsNull(string.from("i32_plain")), Eq(string.from("i32_plain"), Signed(0))])
+        } else {
+            fz_gen_pred(mut rng, cols, col_cells, 3)
+        }
+
+        let proj_mode = qidx % 4
+        let mut proj_idx: List[u64] = list.new()
+        let proj_names: Option[List[String]] = if proj_mode == 0 {
+            for c in 0u64 .. ncols {
+                list.push(mut proj_idx, c)
+            }
+            None
+        } else {
+            let k = 1 + (fz_next(mut rng) % 5)
+            let mut pn: List[String] = list.new()
+            for _ in 0u64 .. k {
+                let c = fz_next(mut rng) % ncols
+                if !std.list.contains(proj_idx, c) {
+                    list.push(mut proj_idx, c)
+                    list.push(mut pn, clone(cols[c].name))
+                }
+            }
+            Some(take pn)
+        }
+
+        let mut want: List[List[Cell]] = list.new()
+        for r in 0u64 .. nrows {
+            if fz_oracle_eval(pred, names, rows[r]) {
+                let mut prow: List[Cell] = list.with_capacity(list.len(proj_idx))
+                for c in proj_idx {
+                    list.push(mut prow, clone(rows[r][c]))
+                }
+                list.push(mut want, take prow)
+            }
+        }
+
+        let p = plan(f, Query(columns: proj_names, groups: None, filter: Some(clone(pred))))
+            ?=> |_| "plan q\(qidx)"
+        let mut got_serial: List[List[Cell]] = list.new()
+        for n in 0u64 .. list.len(p.groups) {
+            let b = read_group(f, p, n, data, [], l) ?=> |_| "read_group q\(qidx)"
+            for r in 0u64 .. b.rows {
+                let mut prow: List[Cell] = list.with_capacity(list.len(proj_idx))
+                for c in 0u64 .. list.len(proj_idx) {
+                    list.push(mut prow, clone(b.columns[c][r]))
+                }
+                list.push(mut got_serial, take prow)
+            }
+        }
+        if list.len(got_serial) != list.len(want) {
+            return Error(
+                "query \(qidx): serial row count \(list.len(got_serial)) != oracle \(list.len(want))",
+            )
+        }
+        for r in 0u64 .. list.len(want) {
+            for c in 0u64 .. list.len(proj_idx) {
+                if !same_cell(got_serial[r][c], want[r][c]) {
+                    return Error("query \(qidx): serial cell mismatch at r=\(r) c=\(c)")
+                }
+            }
+        }
+
+        let cg_parts = fold_column_groups(f, p, data, [], l, 0u64, fz_extract_cg_rows)
+            ?=> |_| "fold_column_groups q\(qidx)"
+        let mut cg_r = 0u64
+        for part in cg_parts {
+            for row in part {
+                if cg_r >= list.len(want) {
+                    return Error("query \(qidx): columnar produced extra rows")
+                }
+                for c in 0u64 .. list.len(proj_idx) {
+                    if !same_cell(row[c], want[cg_r][c]) {
+                        return Error("query \(qidx): columnar cell mismatch at r=\(cg_r) c=\(c)")
+                    }
+                }
+                cg_r += 1
+            }
+        }
+        if cg_r != list.len(want) {
+            return Error("query \(qidx): columnar row count \(cg_r) != oracle \(list.len(want))")
+        }
+
+        if qidx < 12 {
+            let mut pr = 0u64
+            let _ = read_groups_parallel(
+                tasks,
+                2,
+                f,
+                p,
+                data,
+                [],
+                l,
+                fn(take b: Batch) -> Result[(), Fault] waits {
+                    for r in 0u64 .. b.rows {
+                        if pr >= list.len(want) {
+                            return Error(corrupt("parallel extra rows"))
+                        }
+                        for c in 0u64 .. list.len(proj_idx) {
+                            if !same_cell(b.columns[c][r], want[pr][c]) {
+                                return Error(corrupt("parallel cell mismatch"))
+                            }
+                        }
+                        pr += 1
+                    }
+                    Ok(())
+                },
+            )
+                ?=> |_| "read_groups_parallel q\(qidx)"
+            if pr != list.len(want) {
+                return Error("query \(qidx): parallel row count mismatch")
+            }
+        }
+    }
+    Ok(())
+}

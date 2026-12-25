@@ -63,6 +63,7 @@ pkg_v1.Package(
             ("laws/data_laws.hirsel", "parquet"),
             ("laws/hybrid_laws.hirsel", "parquet"),
             ("laws/tier0_laws.hirsel", "parquet"),
+            ("laws/fuzz_oracle_laws.hirsel", "parquet"),
         ],
         root_limit: Some(268435456),
         grants: [Tasks, ReadOnlyDir("suite")],

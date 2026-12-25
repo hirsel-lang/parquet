@@ -104,9 +104,17 @@ fn read_field(b: Bytes, mut at: u64, mut prev: i64) -> Result[(i64, u8), Fault] 
     }
     let delta = head >> 4
     let id = if delta == 0 {
-        read_zigzag(b, mut at)?
+        let v = read_zigzag(b, mut at)?
+        if v < -32768 || v > 32767 {
+            return Error(corrupt("field id out of range"))
+        }
+        v
     } else {
-        prev + int.widen(delta)
+        let v = prev + int.widen(delta)
+        if v > 32767 {
+            return Error(corrupt("field id out of range"))
+        }
+        v
     }
     prev = id
     Ok((id, kind))
@@ -200,10 +208,10 @@ fn skip(b: Bytes, mut at: u64, kind: u8, element: bool, depth: u64) -> Result[()
         11 => {
             let count = read_varint(b, mut at)?
             if count != 0 {
-                if count > list.len(b) - at {
+                let kinds = byte_at(b, mut at)?
+                if count > (list.len(b) - at) / 2 {
                     return Error(Truncated)
                 }
-                let kinds = byte_at(b, mut at)?
                 for _ in 0u64 .. count {
                     skip(b, mut at, kinds >> 4, true, depth + 1)?
                     skip(b, mut at, kinds & 0x0f, true, depth + 1)?

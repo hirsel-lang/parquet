@@ -281,6 +281,9 @@ fn parse_logical(b: Bytes, mut at: u64) -> Result[Logical, Fault] {
                             if ut == T_STOP {
                                 break
                             }
+                            if which < 0 {
+                                return Error(corrupt("negative logical time unit"))
+                            }
                             unit = int.narrow(which)
                             skip(b, mut at, ut, false, 2)?
                         }
@@ -532,6 +535,9 @@ fn parse_meta(b: Bytes, mut at: u64, mut c: RawChunk) -> Result[(), Fault] {
             3 if kind == T_LIST => {
                 let (count, element) = read_list(b, mut at)?
                 expect(element, T_BINARY)?
+                if count > 64 - list.len(c.path) {
+                    return Error(Over("schema depth"))
+                }
                 for _ in 0u64 .. count {
                     list.push(mut c.path, read_text(b, mut at)?)
                 }
@@ -630,7 +636,7 @@ fn parse_group(b: Bytes, mut at: u64, l: Limits) -> Result[RawGroup, Fault] {
             1 if kind == T_LIST => {
                 let (count, element) = read_list(b, mut at)?
                 expect(element, T_STRUCT)?
-                if count > l.columns {
+                if count > l.columns - list.len(g.chunks) {
                     return Error(Over("columns"))
                 }
                 for _ in 0u64 .. count {
@@ -675,7 +681,8 @@ fn parse_file(b: Bytes, l: Limits) -> Result[RawFile, Fault] {
             2 if kind == T_LIST => {
                 let (count, element) = read_list(b, mut at)?
                 expect(element, T_STRUCT)?
-                if count != 0 && count - 1 > l.columns {
+                let cur = list.len(f.elements)
+                if count != 0 && (cur > l.columns || count - 1 > l.columns - cur) {
                     return Error(Over("columns"))
                 }
                 for _ in 0u64 .. count {
@@ -688,7 +695,7 @@ fn parse_file(b: Bytes, l: Limits) -> Result[RawFile, Fault] {
             4 if kind == T_LIST => {
                 let (count, element) = read_list(b, mut at)?
                 expect(element, T_STRUCT)?
-                if count > l.row_groups {
+                if count > l.row_groups - list.len(f.groups) {
                     return Error(Over("row_groups"))
                 }
                 for _ in 0u64 .. count {
@@ -1064,6 +1071,7 @@ fn parse_footer(size: u64, footer_at: u64, meta: Bytes, l: Limits) -> Result[Fil
                 ) if ioff >= 4
                     && ioff <= footer_at
                     && ilen > 0
+                    && ilen <= l.footer_bytes
                     && ilen <= footer_at - ioff => Some((ioff, ilen)),
                 _ => None,
             }
@@ -1074,6 +1082,7 @@ fn parse_footer(size: u64, footer_at: u64, meta: Bytes, l: Limits) -> Result[Fil
                 ) if ioff >= 4
                     && ioff <= footer_at
                     && ilen > 0
+                    && ilen <= l.footer_bytes
                     && ilen <= footer_at - ioff => Some((ioff, ilen)),
                 _ => None,
             }
@@ -1148,7 +1157,10 @@ fn parse_offset_index(b: Bytes) -> Option[List[PageLoc]] {
             if element != T_STRUCT {
                 return None
             }
-            list.reserve(mut locs, count)
+            if count > (list.len(b) - at) / 7 {
+                return None
+            }
+            list.reserve(mut locs, order.min(count, 256u64))
             for _ in 0u64 .. count {
                 let mut p = 0i64
                 let mut offset = 0u64
@@ -1239,7 +1251,7 @@ fn parse_column_index(b: Bytes) -> Option[RawColumnIndex] {
                 if element != T_TRUE && element != T_FALSE {
                     return None
                 }
-                list.reserve(mut null_pages, count)
+                list.reserve(mut null_pages, order.min(count, 256u64))
                 for _ in 0u64 .. count {
                     let Ok(v) = byte_at(b, mut at) else {
                         return None
@@ -1260,7 +1272,7 @@ fn parse_column_index(b: Bytes) -> Option[RawColumnIndex] {
                 if element != T_BINARY {
                     return None
                 }
-                list.reserve(mut min_values, count)
+                list.reserve(mut min_values, order.min(count, 256u64))
                 for _ in 0u64 .. count {
                     let Ok(take v) = read_binary(b, mut at) else {
                         return None
@@ -1275,7 +1287,7 @@ fn parse_column_index(b: Bytes) -> Option[RawColumnIndex] {
                 if element != T_BINARY {
                     return None
                 }
-                list.reserve(mut max_values, count)
+                list.reserve(mut max_values, order.min(count, 256u64))
                 for _ in 0u64 .. count {
                     let Ok(take v) = read_binary(b, mut at) else {
                         return None
@@ -1290,7 +1302,7 @@ fn parse_column_index(b: Bytes) -> Option[RawColumnIndex] {
                 if element != T_I64 {
                     return None
                 }
-                let mut ncs: List[u64] = list.with_capacity(count)
+                let mut ncs: List[u64] = list.with_capacity(order.min(count, 256u64))
                 for _ in 0u64 .. count {
                     let Ok(v) = read_count(b, mut at) else {
                         return None

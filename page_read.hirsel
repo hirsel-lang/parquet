@@ -138,12 +138,18 @@ fn parse_page_header(b: Bytes, mut at: u64) -> Result[Header, Fault] {
 
 // A gzip page may hold several members, which decode to one body.
 fn gunzip(data: Bytes, plain: u64, mut out: Bytes) -> Result[(), Fault] {
+    if list.len(data) < 18 || data[0] != 0x1f || data[1] != 0x8b {
+        return Error(corrupt("gzip page"))
+    }
     let entry = list.len(out)
-    list.reserve(mut out, plain)
+    list.reserve(mut out, order.min(plain, list.len(data) * 16 + 4096))
     match std.flate.decode(mut out, std.flate.Gzip, data, plain) {
         Ok(()) => return Ok(()),
-        Error(std.flate.Data(std.flate.TrailingData(_))) => (),
-        Error(_) => return Error(corrupt("gzip page")),
+        Error(std.flate.Data(std.flate.TrailingData(_))) => list.truncate(mut out, entry),
+        Error(_) => {
+            list.truncate(mut out, entry)
+            return Error(corrupt("gzip page"))
+        },
     }
     let mut d = std.flate.decoder(std.flate.Gzip)
     let mut at = 0u64
@@ -151,10 +157,13 @@ fn gunzip(data: Bytes, plain: u64, mut out: Bytes) -> Result[(), Fault] {
         std.flate.next_member(mut d)
         let room = plain - (list.len(out) - entry)
         match std.flate.decode_step_bounded(mut d, mut out, data, at, list.len(data), room) {
-            Ok(step) if step.stop == std.flate.Done => {
+            Ok(step) if step.stop == std.flate.Done && step.consumed > 0 => {
                 at += step.consumed
             },
-            _ => return Error(corrupt("gzip page")),
+            _ => {
+                list.truncate(mut out, entry)
+                return Error(corrupt("gzip page"))
+            },
         }
     }
     Ok(())
@@ -205,13 +214,18 @@ fn zstd_decode_reused(
     plain: u64,
     mut out: Bytes,
 ) -> Result[(), Fault] {
+    if list.len(data) < 4 {
+        return Error(corrupt("zstd page"))
+    }
+    let magic: u32 = list.word_le(data, 0)
+    let standard = magic == 0xfd2fb528u32
+    let skippable = (magic & 0xfffffff0u32) == 0x184d2a50u32
+    if !standard && !skippable {
+        return Error(corrupt("zstd page"))
+    }
     let start_len = list.len(out)
     let want = order.max(plain, 1u64 << 17)
-    // Only reuse for reasonable page sizes so a huge page_bytes limit doesn't
-    // pre-allocate a multi-hundred-MiB history ring. Start at 128 KiB (wlog 17)
-    // so short projected multi-worker queries don't fault 1 MiB+ rings per worker,
-    // growing by powers of two up to 8 MiB on demand.
-    if plain <= (1u64 << 23) {
+    if standard && plain <= (1u64 << 23) && plain <= list.len(data) * 32 + 4096 {
         let need_new = match zr.dec {
             None => true,
             Some(_) => plain > zr.max_output || want > zr.max_window,
@@ -253,7 +267,7 @@ fn zstd_decode_reused(
         }
     }
     let fallback_window = order.max(plain, 1u64 << 20)
-    list.reserve(mut out, plain)
+    list.reserve(mut out, order.min(plain, list.len(data) * 16 + 4096))
     match std.zstd.decode(mut out, data, plain, fallback_window) {
         Ok(()) => {
             if list.len(out) - start_len != plain {
@@ -304,11 +318,19 @@ fn decompress_into(
     }
     let before = list.len(out)
     match codec {
-        0 => list.append(mut out, data),
+        0 => {
+            if list.len(data) != plain {
+                return Error(corrupt("page size differs from its header"))
+            }
+            list.append(mut out, data)
+        },
         1 => {
             let declared = snappy.declared_length(data) ?=> |e| snappy_fault(e)
             if declared != plain {
                 return Error(corrupt("snappy length differs from its page header"))
+            }
+            if declared / 32 > list.len(data) {
+                return Error(corrupt("snappy output differs from its declared length"))
             }
             let decoded = snappy.decode(data, plain) ?=> |e| snappy_fault(e)
             list.append(mut out, decoded)
@@ -339,9 +361,12 @@ fn hybrid_decode_u8(
     count: u64,
     mut out: Bytes,
 ) -> Result[u64, Fault] {
+    if end < start {
+        return Error(Truncated)
+    }
     let mut at = start
     let base = list.len(out)
-    list.reserve(mut out, count)
+    list.reserve(mut out, order.min(count, order.max((end - start) * 8, 256u64)))
     let mut set = 0u64
     while list.len(out) - base < count {
         let mut header = 0u64
@@ -425,9 +450,12 @@ fn hybrid_decode_into(
     if width > 32 {
         return Error(corrupt("bit width"))
     }
+    if end < start {
+        return Error(Truncated)
+    }
     let mut at = start
     let base = list.len(out)
-    list.reserve(mut out, count)
+    list.reserve(mut out, order.min(count, order.max((end - start) * 8, 256u64)))
     let value_bytes = (width + 7) / 8
     let mask: u64 = if width == 0 {
         0
@@ -481,7 +509,7 @@ fn hybrid_decode_into(
             if groups == 0 {
                 return Error(Truncated)
             }
-            let take_values = if groups > (want + 7) / 8 {
+            let take_values = if groups > (want - 1) / 8 + 1 {
                 want
             } else {
                 order.min(groups * 8, want)
@@ -679,7 +707,12 @@ fn hybrid_decode(
     width: u64,
     count: u64,
 ) -> Result[List[u32], Fault] {
-    let mut out: List[u32] = list.with_capacity(count)
+    let cap = if end >= start {
+        order.min(count, order.max((end - start) * 8, 256u64))
+    } else {
+        0u64
+    }
+    let mut out: List[u32] = list.with_capacity(cap)
     hybrid_decode_into(b, start, end, width, count, mut out)?
     Ok(take out)
 }
@@ -1149,15 +1182,16 @@ fn decode_chunk_raw32(
     materialize_col: bool,
 ) -> Result[(ColBuf, bool), Fault] {
     let rows = info.values
+    let init_rows = order.min(rows, order.max(list.len(chunk) * 8, 256u64))
     let has_preds = list.len(col_preds) > 0
     let null_ok = !has_preds || terms_allow_null(col_preds)
     let mut raw: Bytes = if materialize_col {
-        list.with_capacity(rows * 4)
+        list.with_capacity(init_rows * 4)
     } else {
         list.new()
     }
     let mut valid: Bytes = if materialize_col && field.nullable {
-        list.with_capacity(rows)
+        list.with_capacity(init_rows)
     } else {
         list.new()
     }
@@ -1274,7 +1308,8 @@ fn decode_chunk_raw32(
                 if materialize_col
                     && !field.nullable
                     && h.encoding == 0
-                    && data_plain == h.values * 4 {
+                    && data_plain % 4 == 0
+                    && data_plain / 4 == h.values {
                     check_page_nulls(field, h, h.values, h.values)?
                     let before = list.len(raw)
                     if need_decomp {
@@ -1319,7 +1354,7 @@ fn decode_chunk_raw32(
                 }
                 match h.encoding {
                     0 => {
-                        if set * 4 > bend - start {
+                        if set > (bend - start) / 4 {
                             return Error(Truncated)
                         }
                         if !materialize_col && has_preds {
@@ -1617,15 +1652,16 @@ fn decode_chunk_raw64(
     materialize_col: bool,
 ) -> Result[(ColBuf, bool), Fault] {
     let rows = info.values
+    let init_rows = order.min(rows, order.max(list.len(chunk) * 8, 256u64))
     let has_preds = list.len(col_preds) > 0
     let null_ok = !has_preds || terms_allow_null(col_preds)
     let mut raw: Bytes = if materialize_col {
-        list.with_capacity(rows * 8)
+        list.with_capacity(init_rows * 8)
     } else {
         list.new()
     }
     let mut valid: Bytes = if materialize_col && field.nullable {
-        list.with_capacity(rows)
+        list.with_capacity(init_rows)
     } else {
         list.new()
     }
@@ -1741,7 +1777,8 @@ fn decode_chunk_raw64(
                 if materialize_col
                     && !field.nullable
                     && h.encoding == 0
-                    && data_plain == h.values * 8 {
+                    && data_plain % 8 == 0
+                    && data_plain / 8 == h.values {
                     check_page_nulls(field, h, h.values, h.values)?
                     if need_decomp {
                         decompress_into(
@@ -1784,7 +1821,7 @@ fn decode_chunk_raw64(
                 }
                 match h.encoding {
                     0 => {
-                        if set * 8 > bend - start {
+                        if set > (bend - start) / 8 {
                             return Error(Truncated)
                         }
                         if !materialize_col && has_preds {
@@ -2075,11 +2112,12 @@ fn decode_chunk_bool(
     page_stats: Option[List[PageStatsEntry]],
 ) -> Result[(ColBuf, bool), Fault] {
     let rows = info.values
+    let init_rows = order.min(rows, order.max(list.len(chunk) * 8, 256u64))
     let has_preds = list.len(col_preds) > 0
     let null_ok = !has_preds || terms_allow_null(col_preds)
-    let mut vals: Bytes = list.with_capacity(rows)
+    let mut vals: Bytes = list.with_capacity(init_rows)
     let mut valid: Bytes = if field.nullable {
-        list.with_capacity(rows)
+        list.with_capacity(init_rows)
     } else {
         list.new()
     }
@@ -2319,6 +2357,7 @@ fn decode_chunk_var(
     page_stats: Option[List[PageStatsEntry]],
 ) -> Result[(ColBuf, bool), Fault] {
     let rows = info.values
+    let init_rows = order.min(rows, order.max(list.len(chunk) * 8, 256u64))
     let kind: Kind = if is_text {
         Text
     } else {
@@ -2329,6 +2368,7 @@ fn decode_chunk_var(
     let mut dict_data: Bytes = list.new()
     let mut dict_offsets: List[u64] = list.with_capacity(64)
     list.push(mut dict_offsets, 0u64)
+    let mut dict_len = 0u64
     let mut dict_match: Bytes = list.new()
     let mut any_dict_match = true
     let mut ids: List[u32] = list.new()
@@ -2392,6 +2432,9 @@ fn decode_chunk_var(
                 if h.values > list.len(body) / 4 {
                     return Error(Truncated)
                 }
+                if h.values >= 0xffffffffu64 {
+                    return Error(corrupt("dictionary too large"))
+                }
                 list.reserve(mut dict_data, list.len(body))
                 parse_var_entries(
                     body,
@@ -2403,12 +2446,13 @@ fn decode_chunk_var(
                     mut dict_data,
                     mut dict_offsets,
                 )?
+                dict_len = h.values
                 if has_preds {
                     let (take dm, any) = build_dict_match_var(dict_data, dict_offsets, col_preds)
                     dict_match = take dm
                     any_dict_match = any
                 }
-                list.reserve(mut ids, rows)
+                list.reserve(mut ids, init_rows)
                 has_dict = true
             },
             DataV1 | DataV2 => {
@@ -2439,10 +2483,10 @@ fn decode_chunk_var(
                         list.fill(mut ids, h.values, NULL_ID)
                     } else {
                         if list.len(plain_offsets) == 0 {
-                            list.reserve(mut plain_offsets, rows + 1)
+                            list.reserve(mut plain_offsets, init_rows + 1)
                             list.push(mut plain_offsets, 0u64)
                             if field.nullable {
-                                list.reserve(mut valid, rows)
+                                list.reserve(mut valid, init_rows)
                             }
                         }
                         if field.nullable {
@@ -2474,7 +2518,7 @@ fn decode_chunk_var(
                 if has_dict {
                     match h.encoding {
                         2 | 8 => {
-                            let dlen = list.len(dict_offsets) - 1
+                            let dlen = dict_len
                             if !field.nullable {
                                 if set > 0 {
                                     if start >= bend {
@@ -2544,11 +2588,13 @@ fn decode_chunk_var(
                             }
                         },
                         0 => {
-                            // PLAIN fallback page after a dictionary page: append into dict table.
-                            if set * 4 > bend - start {
+                            if set > (bend - start) / 4 {
                                 return Error(Truncated)
                             }
                             let base_id = list.len(dict_offsets) - 1
+                            if base_id >= 0xffffffffu64 || set >= 0xffffffffu64 - base_id {
+                                return Error(corrupt("dictionary too large"))
+                            }
                             parse_var_entries(
                                 body,
                                 start,
@@ -2587,14 +2633,14 @@ fn decode_chunk_var(
                         }
                         return Error(Unsupported(string.from("value encoding")))
                     }
-                    if set * 4 > bend - start {
+                    if set > (bend - start) / 4 {
                         return Error(Truncated)
                     }
                     if list.len(plain_offsets) == 0 {
-                        list.reserve(mut plain_offsets, rows + 1)
+                        list.reserve(mut plain_offsets, init_rows + 1)
                         list.push(mut plain_offsets, 0u64)
                         if field.nullable {
-                            list.reserve(mut valid, rows)
+                            list.reserve(mut valid, init_rows)
                         }
                     }
                     if field.nullable {

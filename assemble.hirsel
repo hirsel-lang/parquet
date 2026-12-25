@@ -1046,9 +1046,12 @@ fn colbuf_cell(col: ColBuf, r: u64) -> Cell {
             if list.len(valid) != 0 && valid[r] == 0 {
                 return Missing
             }
-            let start = offsets[r] + 4
+            let lo = offsets[r]
             let end = offsets[r + 1]
-            let b: Bytes = clone(list.slice(data, start, end))
+            if end - lo < 4 {
+                return Missing
+            }
+            let b: Bytes = clone(list.slice(data, lo + 4, end))
             if is_text {
                 match string.from_utf8(take b) {
                     Ok(take s) => Chars(take s),
@@ -1064,9 +1067,12 @@ fn colbuf_cell(col: ColBuf, r: u64) -> Cell {
                 return Missing
             }
             let idx: u64 = int.widen(id)
-            let start = offsets[idx] + 4
+            let lo = offsets[idx]
             let end = offsets[idx + 1]
-            let b: Bytes = clone(list.slice(data, start, end))
+            if end - lo < 4 {
+                return Missing
+            }
+            let b: Bytes = clone(list.slice(data, lo + 4, end))
             if is_text {
                 match string.from_utf8(take b) {
                     Ok(take s) => Chars(take s),

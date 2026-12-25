@@ -21,7 +21,7 @@ jobs:
       allow: '{".":"Tasks"}'
       # Tests run in fresh directories, so the suite reads its corpus through a bound fixture.
       tests: . --grant Tasks --grant Fs --fixture suite=suite
-      floors: '{". --grant Tasks --grant Fs --fixture suite=suite": 48}'
+      floors: '{". --grant Tasks --grant Fs --fixture suite=suite": 52}'
       required: |
         hirsel.ai/parquet@2/parquet/variant_arguments_keep_their_names_and_tag_numbers
         hirsel.ai/parquet@2/parquet/a_smaller_declared_type_reads_only_its_columns
@@ -47,8 +47,10 @@ jobs:
         hirsel.ai/parquet@2/parquet/large_uncompressed_and_wide_parallel_writes_match_serial
         hirsel.ai/parquet@2/parquet/limits_refuse_before_the_bytes_are_fetched
         hirsel.ai/parquet@2/parquet/long_dictionary_values_expand_only_after_selection
+        hirsel.ai/parquet@2/parquet/multitype_roundtrip_differential_oracle
         hirsel.ai/parquet@2/parquet/nullable_dictionary_page_size_counts_levels_and_omits_null_ids
         hirsel.ai/parquet@2/parquet/offsets_bodies_and_dictionary_ids_fail_independently
+        hirsel.ai/parquet@2/parquet/page_hybrid_dict_codec_fuzz_oracle
         hirsel.ai/parquet@2/parquet/parallel_edge_cases_and_error_propagation
         hirsel.ai/parquet@2/parquet/parallel_reads_handle_complex_wide_and_evolution
         hirsel.ai/parquet@2/parquet/parallel_reads_match_serial_full_proj_and_pred
@@ -58,10 +60,12 @@ jobs:
         hirsel.ai/parquet@2/parquet/parquet_testing_data
         hirsel.ai/parquet@2/parquet/pruned_groups_are_never_fetched
         hirsel.ai/parquet@2/parquet/pruning_keeps_every_matching_row
+        hirsel.ai/parquet@2/parquet/randomized_filter_pushdown_differential_oracle
         hirsel.ai/parquet@2/parquet/runtime_versions_share_one_widened_layout
         hirsel.ai/parquet@2/parquet/single_pass_hybrid_u32_range_and_u8_match_grammar_with_offsets
         hirsel.ai/parquet@2/parquet/snappy_streams_decode_by_the_format
         hirsel.ai/parquet@2/parquet/staged_footer_and_payload_require_complete_coverage
+        hirsel.ai/parquet@2/parquet/thrift_and_footer_metadata_fuzz_oracle
         hirsel.ai/parquet@2/parquet/tier0a_span_index_and_zero_copy_staging_match_naive_oracle
         hirsel.ai/parquet@2/parquet/tier0b_zstd_decoder_reuse_and_checksum_free_frames_match_oneshot
         hirsel.ai/parquet@2/parquet/tier0c_late_materialization_and_pruning_match_naive_full_decode_oracle

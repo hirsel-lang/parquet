@@ -580,9 +580,12 @@ fn buf_compare(col: ColBuf, r: u64, target: Cell) -> Option[i8] {
             if list.len(valid) != 0 && valid[r] == 0 {
                 return None
             }
-            let start = offsets[r] + 4
+            let lo = offsets[r]
             let end = offsets[r + 1]
-            compare_bytes_target(list.slice(data, start, end), target)
+            if end - lo < 4 {
+                return None
+            }
+            compare_bytes_target(list.slice(data, lo + 4, end), target)
         },
         BufDictVar(data, offsets, ids, _) => {
             let id = ids[r]
@@ -590,9 +593,12 @@ fn buf_compare(col: ColBuf, r: u64, target: Cell) -> Option[i8] {
                 return None
             }
             let idx: u64 = int.widen(id)
-            let start = offsets[idx] + 4
+            let lo = offsets[idx]
             let end = offsets[idx + 1]
-            compare_bytes_target(list.slice(data, start, end), target)
+            if end - lo < 4 {
+                return None
+            }
+            compare_bytes_target(list.slice(data, lo + 4, end), target)
         },
     }
 }
@@ -1127,7 +1133,12 @@ fn admit_output_masked(
 }
 
 fn binary_cell(data: Bytes, offsets: List[u64], i: u64, text: bool) -> Cell {
-    let raw = clone(list.slice(data, offsets[i] + 4, offsets[i + 1]))
+    let lo = offsets[i]
+    let hi = offsets[i + 1]
+    if hi - lo < 4 {
+        return Missing
+    }
+    let raw = clone(list.slice(data, lo + 4, hi))
     if text {
         let Ok(take s) = string.from_utf8(take raw) else {
             fail("validated UTF-8")
