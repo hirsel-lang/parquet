@@ -348,8 +348,7 @@ fn decompress_into(
             if declared / 32 > list.len(data) {
                 return Error(corrupt("snappy output differs from its declared length"))
             }
-            let decoded = snappy.decode(data, plain) ?=> |e| snappy_fault(e)
-            list.append(mut out, decoded)
+            snappy.decode_into(data, plain, mut out) ?=> |e| snappy_fault(e)
         },
         2 => {
             gunzip(data, plain, mut out)?

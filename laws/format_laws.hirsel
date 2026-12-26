@@ -42,6 +42,14 @@ pub fn snappy_streams_decode_by_the_format() -> Result[(), String] {
             return Error("a refused page changed the output")
         }
     }
+    decompress_into(1, [4u8, 0, 0x78, 0x0a, 1, 0], 4, mut out, mut zr) ?=> |_| "append page"
+    if out != [17u8, 0x78, 0x78, 0x78, 0x78] {
+        return Error("appended page changed its prefix or overlapping copy")
+    }
+    match decompress_into(1, [4u8, 0, 0x61, 0x0a, 2, 0], 4, mut out, mut zr) {
+        Error(Corrupt(reason)) if reason == "snappy copy offset" => (),
+        _ => return Error("copy reached into the preceding page"),
+    }
     // An offset past the output, an offset of zero, a declared length other
     // than the page's and a literal past the input are all refused.
     let malformed: List[
@@ -53,8 +61,11 @@ pub fn snappy_streams_decode_by_the_format() -> Result[(), String] {
         ([0x05u8, 0x10u8, 0x61u8, 0x62u8], 5u64),
     ]
     for (stream, size) in malformed {
-        if let Ok(_) = decode_page(stream, size) {
+        if let Ok(_) = decompress_into(1, stream, size, mut out, mut zr) {
             return Error("a malformed stream decoded")
+        }
+        if out != [17u8, 0x78, 0x78, 0x78, 0x78] {
+            return Error("a malformed page changed previous output")
         }
     }
     Ok(())

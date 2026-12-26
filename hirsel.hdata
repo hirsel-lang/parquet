@@ -40,10 +40,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/snappy",
                 major: 1,
-                root: "sha256:123c8e07dbeed1671bc68676ae5c70cadf0efb9645107f2d6d5a14898fb4c8b8",
+                root: "sha256:6388b88635d68094e36789f0a3e53b1de503e5b2374ec6cd931fc98ab19893a2",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/formats",
-                    rev: "12675ec782b6d20f4d26be916886586a8ca7a6ac",
+                    rev: "7f5c3de21046a33f6993d8d474950e30cd3370f9",
                     reference: None,
                     dir: Some("packages/snappy"),
                 ),
