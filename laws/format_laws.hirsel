@@ -81,6 +81,108 @@ fn footer_length(data: Bytes) -> u64 {
 }
 
 @test
+pub fn compact_varints_preserve_bytes_and_cursor() -> Result[(), String] {
+    for width in 1u64 .. 11 {
+        let low = if width == 1 {
+            0u64
+        } else {
+            1u64 << (7 * (width - 1))
+        }
+        let high = if width == 10 {
+            0xffffffffffffffffu64
+        } else {
+            (1u64 << (7 * width)) - 1
+        }
+        for value in [low, high] {
+            let mut wire: Bytes = [42]
+            varint(mut wire, value)
+            let mut expected: Bytes = [42]
+            list.reserve(mut expected, width)
+            result.unwrap(bitpack.put_uleb128(mut expected, value, VARINT))
+            if wire != expected || list.len(wire) != width + 1 {
+                return Error("width \(width) varint bytes")
+            }
+            for cut in 1u64 .. width + 1 {
+                let mut at = 1u64
+                match read_varint(list.slice(wire, 0, cut), mut at) {
+                    Error(Truncated) if at == cut => (),
+                    _ => return Error("width \(width) prefix at \(cut)"),
+                }
+            }
+            list.push(mut wire, 99)
+            let mut at = 1u64
+            let decoded = read_varint(wire, mut at) ?=> |_| "valid varint"
+            if decoded != value || at != width + 1 {
+                return Error("width \(width) value or cursor")
+            }
+        }
+    }
+    let mut wire: Bytes = [128, 128, 128, 128, 128, 128, 128, 128, 128, 0, 42]
+    for last in 0u64 .. 256 {
+        wire[9] = int.narrow(last)
+        let mut at = 0u64
+        match read_varint(wire, mut at) {
+            Ok(v) if last <= 1 && v == (last << 63) && at == 10 => (),
+            Error(Corrupt(reason)) if last > 1 && reason == "varint overflow" && at == 10 => (),
+            _ => return Error("tenth varint byte \(last)"),
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn compact_text_distinguishes_invalid_and_missing_bytes() -> Result[(), String] {
+    let mut at = 0u64
+    let text = read_text([2u8, 0xc3, 0xa9, 0xff], mut at) ?=> |_| "valid UTF-8"
+    if text != "é" || at != 3 {
+        return Error("metadata string boundary")
+    }
+    at = 0
+    match read_text([1u8, 0xc3, 0xa9], mut at) {
+        Error(Corrupt(reason)) if reason == "metadata string is not UTF-8" && at == 2 => (),
+        _ => return Error("invalid UTF-8 metadata"),
+    }
+    at = 0
+    match read_text([2u8, 0xff], mut at) {
+        Error(Truncated) if at == 1 => Ok(()),
+        _ => Error("truncated metadata text"),
+    }
+}
+
+@test
+pub fn compact_footer_and_page_match_wire_format() -> Result[(), String] {
+    let mut meta: Bytes = list.new()
+    footer_codec(mut meta, [Column(name: "x", kind: Bool, nullable: false)], [], 0, 0, [])
+    if std.hex.encode(meta)
+        != "1502192c4806736368656d6115020015002500180178001600190c281168697273656c2e61692f70617271756574191c1c000000" {
+        return Error("empty boolean footer bytes")
+    }
+    let f = parse_footer(list.len(meta) + 12, 4, meta, limits()) ?=> |_| "footer"
+    if f.rows != 0
+        || list.len(f.fields) != 1
+        || f.fields[0].name != "x"
+        || f.fields[0].kind != Some(Bool) {
+        return Error("boolean schema")
+    }
+    let mut page: Bytes = list.new()
+    page_header(mut page, 64, 63, 128, false, 0)
+    if std.hex.encode(page) != "1500158001157e2c1580021500150615060000" {
+        return Error("data page header bytes")
+    }
+    let mut at = 0u64
+    let h = parse_page_header(page, mut at) ?=> |_| "page header"
+    if h.kind != DataV1
+        || h.plain != 64
+        || h.stored != 63
+        || h.values != 128
+        || h.encoding != 0
+        || at != list.len(page) {
+        return Error("data page header fields")
+    }
+    Ok(())
+}
+
+@test
 pub fn limits_refuse_before_the_bytes_are_fetched() -> Result[(), String] {
     let data = mixed_file(600, Zstd(3), 300)
     let size = list.len(data)

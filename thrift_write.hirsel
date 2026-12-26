@@ -17,8 +17,12 @@ const VARINT: bitpack.VarintPolicy = bitpack.VarintPolicy(
 )
 
 fn varint(mut out: Bytes, value: u64) {
-    list.reserve(mut out, result.unwrap(bitpack.uleb128_len(value, VARINT)))
-    result.unwrap(bitpack.put_uleb128(mut out, value, VARINT))
+    if value < 0x80 {
+        list.push(mut out, int.narrow(value))
+    } else {
+        list.reserve(mut out, result.unwrap(bitpack.uleb128_len(value, VARINT)))
+        result.unwrap(bitpack.put_uleb128(mut out, value, VARINT))
+    }
 }
 
 fn zigzag(mut out: Bytes, n: i64) {
