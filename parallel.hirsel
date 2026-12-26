@@ -1967,11 +1967,7 @@ fn fast_shred_push_parallel(
             },
             2 => {
                 let ch = std.codec.take_char(raw, mut pos) ?=> |_| Decode
-                let mut s = string.new()
-                string.push_char(mut s, ch)
-                let bs = string.as_bytes(s)
-                col_push_var(mut w.cols[f.col], f.nullable, bs)
-                added_bytes += list.len(bs) + 4
+                added_bytes += col_push_char(mut w.cols[f.col], f.nullable, ch)
             },
             3 => {
                 if pos >= end {

@@ -150,8 +150,6 @@ fn put_scalar(op: u8, c: Cell, path: String, mut out: Bytes) -> Result[(), Fault
     Ok(())
 }
 
-/// Appends the codec bytes of the value at `at` in `expr` whose columns
-/// lie under `path`.
 fn build_expr(
     l: Layout,
     s: std.codec.Schema,
@@ -159,7 +157,25 @@ fn build_expr(
     at: u64,
     row: Row,
     path: String,
-    mut active: List[u64],
+    mut overflow: List[u64],
+    mut out: Bytes,
+) -> Result[(), Fault] {
+    let mut active = Active(bits: [0; 4], overflow: replace(mut overflow, list.new()))
+    build_nested(l, s, expr, at, row, path, mut active, mut out)?
+    overflow = replace(mut active.overflow, list.new())
+    Ok(())
+}
+
+/// Appends the codec bytes of the value at `at` in `expr` whose columns
+/// lie under `path`.
+fn build_nested(
+    l: Layout,
+    s: std.codec.Schema,
+    expr: Bytes,
+    at: u64,
+    row: Row,
+    path: String,
+    mut active: Active,
     mut out: Bytes,
 ) -> Result[(), Fault] {
     let op = expr[at]
@@ -209,17 +225,17 @@ fn build_expr(
         } else {
             clone(path)
         }
-        return build_expr(l, s, expr, next, row, inner, mut active, mut out)
+        return build_nested(l, s, expr, next, row, inner, mut active, mut out)
     }
     if op == 17 {
         let tag = child(path, "$tag")
         match row_cell(l, row, tag)? {
             Chars(t) => if t == "Ok" {
                 std.codec.put_tag(mut out, 0)
-                build_expr(l, s, expr, next, row, child(path, "Ok.0"), mut active, mut out)
+                build_nested(l, s, expr, next, row, child(path, "Ok.0"), mut active, mut out)
             } else if t == "Error" {
                 std.codec.put_tag(mut out, 1)
-                build_expr(
+                build_nested(
                     l,
                     s,
                     expr,
@@ -239,18 +255,17 @@ fn build_expr(
         let n = std.codec.schema_word(expr, next)
         let mut start = next + 4
         for i in 0u64 .. n {
-            build_expr(l, s, expr, start, row, child(path, "\(i)"), mut active, mut out)?
+            build_nested(l, s, expr, start, row, child(path, "\(i)"), mut active, mut out)?
             start = std.codec.schema_next(expr, start)
         }
         Ok(())
     } else if op == 19 {
         let id = std.codec.schema_word(expr, next)
-        if std.list.contains(active, id) {
+        if !enter_id(mut active, id) {
             return json_cell(s, expr, at, row_cell(l, row, path)?, path, mut out)
         }
-        list.push(mut active, id)
         build_definition(l, s, std.codec.schema_definition(s, id), row, path, mut active, mut out)?
-        let _ = list.pop(mut active)
+        leave_id(mut active, id)
         Ok(())
     } else {
         Error(Decode)
@@ -263,11 +278,11 @@ fn build_definition(
     def: Bytes,
     row: Row,
     path: String,
-    mut active: List[u64],
+    mut active: Active,
     mut out: Bytes,
 ) -> Result[(), Fault] {
     if def[0] == 2 {
-        return build_expr(l, s, def, 1, row, path, mut active, mut out)
+        return build_nested(l, s, def, 1, row, path, mut active, mut out)
     }
     let n = std.codec.schema_word(def, 1)
     if def[0] == 0 {
@@ -278,7 +293,7 @@ fn build_definition(
                 let p = child(path, entry.name)
                 match map.get(l.defaults, p) {
                     Some(d) if !has_bound_under(row, p) => list.append(mut out, d),
-                    _ => build_expr(l, s, def, field, row, p, mut active, mut out)?,
+                    _ => build_nested(l, s, def, field, row, p, mut active, mut out)?,
                 }
             }
             field = std.codec.schema_next(def, field)
@@ -301,7 +316,7 @@ fn build_definition(
         for j in 0u64 .. entry.width {
             let (label, at) = next_argument(def, mut field, entry.named)?
             if picked {
-                build_expr(
+                build_nested(
                     l,
                     s,
                     def,
@@ -873,7 +888,7 @@ fn compile_fast_assemble_expr(
     names: List[Option[String]],
     under: Map[String, bool],
     f: File,
-    mut active: List[u64],
+    mut active: Active,
     mut ops: List[FastAssembleOp],
 ) -> bool {
     let op = expr[at]
@@ -918,12 +933,11 @@ fn compile_fast_assemble_expr(
     }
     if op == 19 {
         let id = std.codec.schema_word(expr, next)
-        if std.list.contains(active, id) {
+        if !enter_id(mut active, id) {
             return false
         }
         let def = std.codec.schema_definition(s, id)
         if def[0] == 2 {
-            list.push(mut active, id)
             let ok = compile_fast_assemble_expr(
                 l,
                 s,
@@ -936,18 +950,18 @@ fn compile_fast_assemble_expr(
                 mut active,
                 mut ops,
             )
-            let _ = list.pop(mut active)
+            leave_id(mut active, id)
             return ok
         }
         if def[0] != 0 {
+            leave_id(mut active, id)
             return false
         }
-        list.push(mut active, id)
         let n = std.codec.schema_word(def, 1)
         let mut field = 5u64
         for _ in 0u64 .. n {
             let Ok(entry) = next_entry(def, mut field) else {
-                let _ = list.pop(mut active)
+                leave_id(mut active, id)
                 return false
             }
             if entry.live {
@@ -979,7 +993,7 @@ fn compile_fast_assemble_expr(
                             mut active,
                             mut ops,
                         ) {
-                            let _ = list.pop(mut active)
+                            leave_id(mut active, id)
                             return false
                         }
                     },
@@ -987,7 +1001,7 @@ fn compile_fast_assemble_expr(
             }
             field = std.codec.schema_next(def, field)
         }
-        let _ = list.pop(mut active)
+        leave_id(mut active, id)
         return true
     }
     false
@@ -1001,7 +1015,7 @@ fn compile_fast_assemble(
     f: File,
 ) -> Option[List[FastAssembleOp]] {
     let root = std.codec.schema_root(s)
-    let mut active: List[u64] = list.new()
+    let mut active = active_ids()
     let mut ops: List[FastAssembleOp] = list.with_capacity(list.len(l.leaves))
     if compile_fast_assemble_expr(l, s, root, 0, "", names, under, f, mut active, mut ops) {
         Some(take ops)

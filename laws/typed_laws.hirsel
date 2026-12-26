@@ -203,6 +203,63 @@ fn wides(n: u64) -> List[Wide] {
 }
 
 @test
+pub fn char_columns_round_trip_utf8_boundaries(tasks: Tasks) -> Result[(), String] waits {
+    let values: List[
+        char,
+    ] = [
+        '\0',
+        '\u{7f}',
+        '\u{80}',
+        '\u{7ff}',
+        '\u{800}',
+        '\u{d7ff}',
+        '\u{e000}',
+        '\u{ffff}',
+        '\u{10000}',
+        '\u{10ffff}',
+    ]
+    let data = typed_file(clone(values), Uncompressed, 3)
+    let back: List[char] = read_typed(data, Exact) ?=> |_| "read chars"
+    if back != values {
+        return Error("char column changed a Unicode scalar")
+    }
+    let mut t: ParallelTable[char] = table_parallel(tasks, 2, Uncompressed, 3) ?=> |_| "writer"
+    for ch in values {
+        append_parallel(mut t, ch) ?=> |_| "append char"
+    }
+    if table_finish_parallel(take t) != data {
+        return Error("parallel char column differs from serial")
+    }
+    Ok(())
+}
+
+@test
+pub fn schema_cycles_are_path_local_across_id_ranges() -> Result[(), String] {
+    let ids: List[u64] = [0u64, 63u64, 64u64, 127u64, 128u64, 255u64, 256u64, 319u64, 320u64]
+    let mut active = active_ids()
+    for id in ids {
+        if !enter_id(mut active, id) {
+            return Error("distinct schema ID \(id) detected as a cycle")
+        }
+    }
+    let mut n = list.len(ids)
+    while n > 0 {
+        for i in 0u64 .. n {
+            if enter_id(mut active, ids[i]) {
+                return Error("missed cycle for schema ID \(ids[i])")
+            }
+        }
+        n -= 1
+        leave_id(mut active, ids[n])
+        if !enter_id(mut active, ids[n]) {
+            return Error("schema ID \(ids[n]) still active in a sibling")
+        }
+        leave_id(mut active, ids[n])
+    }
+    Ok(())
+}
+
+@test
 pub fn typed_values_read_back_as_written() -> Result[(), String] {
     for (
         rows,
@@ -506,7 +563,7 @@ fn variant_cells(
     mut l: Layout,
     raw: Option[Bytes],
 ) -> Result[List[Cell], Fault] {
-    let mut w = Walk(pos: 0, active: list.new(), defaults: map.new())
+    let mut w = Walk(pos: 0, active: active_ids(), defaults: map.new())
     let mut cells: List[Cell] = list.new()
     for _ in l.leaves {
         list.push(mut cells, Missing)
@@ -646,7 +703,7 @@ pub fn variant_arguments_keep_their_names_and_tag_numbers() -> Result[(), String
             list.push(mut cells, clone(b.columns[i][r]))
         }
         let row = Row(cells: take cells, under: map.new())
-        let mut active: List[u64] = list.new()
+        let mut active = active_ids()
         let mut out: Bytes = list.new()
         build_definition(l, s, def, row, "v", mut active, mut out) ?=> |_| "assemble"
         if out != raw[r] {
