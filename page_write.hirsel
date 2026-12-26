@@ -9704,6 +9704,69 @@ fn colbuf_has_nulls(col: ColBuf, rows: u64) -> bool {
     }
 }
 
+fn compact_mask_bits(mask: Bytes, base: u64, rows: u64) -> u64 noalloc {
+    if rows - base >= 32 {
+        let lanes: Simd[u8, 32] = list.lanes(mask, base)
+        let zeros: Simd[u8, 32] = simd.splat(0u8)
+        return simd.bitmask(simd.eq(lanes, zeros)) ^ 0xffffffffu64
+    }
+    let mut bits = 0u64
+    for r in base .. rows {
+        if mask[r] != 0u8 {
+            bits |= 1u64 << (r - base)
+        }
+    }
+    bits
+}
+
+fn fragmented_selection(mask: Bytes, rows: u64, kept: u64) -> bool noalloc {
+    if rows < 32 || kept <= rows / 4 {
+        return false
+    }
+    let mut selected = 0u32
+    let mut adjacent = 0u32
+    for base in [0u64, (rows - 32) / 2, rows - 32] {
+        let bits = compact_mask_bits(mask, base, rows)
+        selected += int.count_ones(bits)
+        adjacent += int.count_ones(bits & (bits << 1))
+    }
+    adjacent * 2 < selected
+}
+
+fn compact_fragmented(
+    data: Bytes,
+    offsets: List[u64],
+    valid: Bytes,
+    is_text: bool,
+    mask: Bytes,
+    rows: u64,
+    kept: u64,
+) -> ColBuf {
+    let has_v = list.len(valid) > 0
+    let mut out_offs: List[u64] = list.with_capacity(kept + 1)
+    list.push(mut out_offs, 0u64)
+    let mut out_valid: Bytes = if has_v {
+        list.with_capacity(kept)
+    } else {
+        list.new()
+    }
+    let mut out_data: Bytes = list.with_capacity(kept)
+    for r in 0u64 .. rows {
+        if mask[r] != 0u8 {
+            let a = offsets[r]
+            let b = offsets[r + 1]
+            if b > a {
+                list.append(mut out_data, list.slice(data, a, b))
+            }
+            list.push(mut out_offs, list.len(out_data))
+            if has_v {
+                list.push(mut out_valid, valid[r])
+            }
+        }
+    }
+    BufVar(take out_data, take out_offs, take out_valid, is_text)
+}
+
 fn compact_colbuf(col: ColBuf, mask: Bytes, rows: u64, kept: u64) -> ColBuf {
     match col {
         BufBool(vals, valid) => {
@@ -9781,8 +9844,10 @@ fn compact_colbuf(col: ColBuf, mask: Bytes, rows: u64, kept: u64) -> ColBuf {
             BufDict64(clone(dict), take out_ids, kind)
         },
         BufVar(data, offsets, valid, is_text) => {
+            if fragmented_selection(mask, rows, kept) {
+                return compact_fragmented(data, offsets, valid, is_text, mask, rows, kept)
+            }
             let has_v = list.len(valid) > 0
-            let mut out_data: Bytes = list.new()
             let mut out_offs: List[u64] = list.with_capacity(kept + 1)
             list.push(mut out_offs, 0u64)
             let mut out_valid: Bytes = if has_v {
@@ -9790,18 +9855,45 @@ fn compact_colbuf(col: ColBuf, mask: Bytes, rows: u64, kept: u64) -> ColBuf {
             } else {
                 list.new()
             }
-            for r in 0u64 .. rows {
-                if mask[r] != 0u8 {
-                    let a = offsets[r]
-                    let b = offsets[r + 1]
-                    if b > a {
-                        list.append(mut out_data, list.slice(data, a, b))
-                    }
-                    list.push(mut out_offs, list.len(out_data))
+            let mut total = 0u64
+            let mut base = 0u64
+            while base < rows {
+                let mut bits = compact_mask_bits(mask, base, rows)
+                while bits != 0 {
+                    let r = base + int.widen(int.trailing_zeros(bits))
+                    total += offsets[r + 1] - offsets[r]
+                    list.push(mut out_offs, total)
                     if has_v {
                         list.push(mut out_valid, valid[r])
                     }
+                    bits &= bits - 1
                 }
+                base += 32
+            }
+            let mut out_data: Bytes = list.with_capacity(total)
+            let mut start = 0u64
+            let mut in_run = false
+            base = 0
+            while base < rows {
+                let bits = compact_mask_bits(mask, base, rows)
+                let mut edges = (bits ^ (bits << 1)) & 0xffffffffu64
+                if in_run {
+                    edges ^= 1
+                }
+                while edges != 0 {
+                    let pos = offsets[base + int.widen(int.trailing_zeros(edges))]
+                    if !in_run {
+                        start = pos
+                    } else if pos > start {
+                        list.append(mut out_data, list.slice(data, start, pos))
+                    }
+                    in_run = !in_run
+                    edges &= edges - 1
+                }
+                base += 32
+            }
+            if in_run && offsets[rows] > start {
+                list.append(mut out_data, list.slice(data, start, offsets[rows]))
             }
             BufVar(take out_data, take out_offs, take out_valid, is_text)
         },

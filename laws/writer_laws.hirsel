@@ -1440,3 +1440,69 @@ pub fn single_pass_hybrid_u32_range_and_u8_match_grammar_with_offsets() -> Resul
     }
     Ok(())
 }
+
+@test
+pub fn compact_var_preserves_selected_bytes_offsets_and_validity() -> Result[(), String] {
+    let values = [b"", b"a", b"bc", b"", b"def", b"\x00", b"ghijk"]
+    let present = b"\x01\x01\x01\x00\x01\x01\x01"
+    for rows in [0u64, 1u64, 31u64, 32u64, 33u64, 64u64, 99u64] {
+        for nullable in [false, true] {
+            let mut data: Bytes = list.new()
+            let mut offsets: List[u64] = [0u64]
+            let mut valid: Bytes = list.new()
+            for r in 0u64 .. rows {
+                list.append(mut data, values[r % 7])
+                list.push(mut offsets, list.len(data))
+                if nullable {
+                    list.push(mut valid, present[r % 7])
+                }
+            }
+            let col = BufVar(take data, take offsets, take valid, nullable)
+            for pattern in 0u64 .. 7 {
+                let mut mask: Bytes = list.new()
+                let mut expected: Bytes = list.new()
+                let mut ends: List[u64] = [0u64]
+                let mut flags: Bytes = list.new()
+                for r in 0u64 .. rows {
+                    let keep = match pattern {
+                        0 => true,
+                        1 => r % 2 == 0,
+                        2 => r % 31 == 0,
+                        3 => r % 7 == 0 || r % 7 == 3,
+                        4 => r % 23 >= 5,
+                        5 => r >= 3 && r < 94,
+                        _ => false,
+                    }
+                    if keep {
+                        list.push(mut mask, 0xffu8)
+                        for byte in values[r % 7] {
+                            list.push(mut expected, byte)
+                        }
+                        list.push(mut ends, list.len(expected))
+                        if nullable {
+                            list.push(mut flags, present[r % 7])
+                        }
+                    } else {
+                        list.push(mut mask, 0u8)
+                    }
+                }
+                let got = compact_colbuf(col, mask, rows, list.len(ends) - 1)
+                let same = match got {
+                    BufVar(
+                        d,
+                        o,
+                        v,
+                        text,
+                    ) => d == expected && o == ends && v == flags && text == nullable,
+                    _ => false,
+                }
+                if !same {
+                    return Error(
+                        "BufVar compaction rows=\(rows) pattern=\(pattern) nullable=\(nullable)",
+                    )
+                }
+            }
+        }
+    }
+    Ok(())
+}
