@@ -2514,16 +2514,54 @@ fn apply_dict_match_ids(
     mut mask: Bytes,
     mut kept: u64,
 ) {
+    // The hybrid consumer has checked every live ID against this dictionary.
+    // Pack the low bytes in row order and test sixteen IDs with one lookup.
+    let mut j = 0u64
+    if list.len(dict_match) <= 16 && count >= 16 {
+        let mut table: Inline[u8, 16] = [0; 16]
+        for i in 0u64 .. list.len(dict_match) {
+            table[i] = dict_match[i]
+        }
+        let lookup = simd.from(table)
+        let ones: Simd[u8, 16] = simd.splat(1u8)
+        let mut dropped = 0u64
+        while j + 16 <= count {
+            let p = id_base + j
+            let a: Simd[u32, 4] = list.lanes(ids, p)
+            let b: Simd[u32, 4] = list.lanes(ids, p + 4)
+            let c: Simd[u32, 4] = list.lanes(ids, p + 8)
+            let d: Simd[u32, 4] = list.lanes(ids, p + 12)
+            let lo: Simd[
+                i16,
+                8,
+            ] = simd.pack_saturating((simd.cast(a) : Simd[i32, 4]), (simd.cast(b) : Simd[i32, 4]))
+            let hi: Simd[
+                i16,
+                8,
+            ] = simd.pack_saturating((simd.cast(c) : Simd[i32, 4]), (simd.cast(d) : Simd[i32, 4]))
+            let indices: Simd[u8, 16] = simd.pack_saturating(lo, hi)
+            let before = if use_mask {
+                (list.lanes(mask, decoded + j) : Simd[u8, 16])
+            } else {
+                ones
+            }
+            let after = before & simd.swizzle(lookup, indices)
+            list.set_lanes(mut mask, decoded + j, after)
+            dropped += int.widen(int.count_ones(simd.bitmask(simd.eq(before ^ after, ones))))
+            j += 16
+        }
+        kept -= dropped
+    }
     if !use_mask {
         let mut dropped = 0u64
-        for j in 0u64 .. count {
+        while j < count {
             let m = dict_match[int.widen(ids[id_base + j])]
             mask[decoded + j] = m
             dropped += int.widen(1u8 - m)
+            j += 1
         }
         kept -= dropped
     } else {
-        let mut j = 0u64
         let ones: Simd[u8, 32] = simd.splat(1u8)
         while j + 32 <= count {
             let lanes: Simd[u8, 32] = list.lanes(mask, decoded + j)
@@ -2547,6 +2585,54 @@ fn apply_dict_match_ids(
             j += 1
         }
     }
+}
+
+// The checked decoder has already expanded nullable positions in the output.
+// Rewrite its new page in place, keeping only source IDs needed for the gather.
+fn remap_lazy_ids(
+    mut ids: List[u32],
+    decoded: u64,
+    mask: Bytes,
+    dict_base: u64,
+    max_add: u64,
+    mut source: List[u32],
+) -> Result[(), Fault] {
+    if max_add >= 0xffffffffu64 || dict_base >= 0xffffffffu64 - max_add {
+        return Error(Over("page_bytes"))
+    }
+    list.clear(mut source)
+    let mut r = decoded
+    let ones: Simd[u8, 32] = simd.splat(1u8)
+    while list.len(ids) - r >= 32 {
+        let lanes: Simd[u8, 32] = list.lanes(mask, r)
+        let mut active = simd.bitmask(simd.eq(lanes, ones))
+        let mut mapped: Inline[u32, 32] = [NULL_ID; 32]
+        while active != 0u64 {
+            let k: u64 = int.widen(int.trailing_zeros(active))
+            let id = ids[r + k]
+            if id != NULL_ID {
+                mapped[k] = int.narrow(dict_base + list.len(source))
+                list.push(mut source, id)
+            }
+            active &= active - 1
+        }
+        for j in 0u64 .. 4 {
+            let block: Simd[u32, 8] = inline.lanes(mapped, j * 8)
+            list.set_lanes(mut ids, r + j * 8, block)
+        }
+        r += 32
+    }
+    while r < list.len(ids) {
+        let id = ids[r]
+        if mask[r] != 0u8 && id != NULL_ID {
+            ids[r] = int.narrow(dict_base + list.len(source))
+            list.push(mut source, id)
+        } else {
+            ids[r] = NULL_ID
+        }
+        r += 1
+    }
+    Ok(())
 }
 
 fn decode_chunk_raw32(
@@ -2801,96 +2887,39 @@ fn decode_chunk_raw32(
                 if has_dict {
                     match h.encoding {
                         2 | 8 => {
+                            decode_ids(
+                                body,
+                                start,
+                                set,
+                                orig_dict_len,
+                                present,
+                                decoded,
+                                dict_match,
+                                null_ok,
+                                use_mask,
+                                mut mask,
+                                mut kept,
+                                materialize_col,
+                                mut out_ids,
+                            )?
                             if lazy_dict {
-                                list.clear(mut tmp_ids)
-                                decode_ids(
-                                    body,
-                                    start,
-                                    set,
-                                    orig_dict_len,
-                                    [],
-                                    0,
-                                    [],
-                                    true,
-                                    false,
-                                    mut mask,
-                                    mut kept,
-                                    true,
+                                remap_lazy_ids(
+                                    mut out_ids,
+                                    decoded,
+                                    mask,
+                                    list.len(dict),
+                                    order.min(set, kept),
                                     mut tmp_ids,
                                 )?
-                                let max_add = order.min(set, kept)
-                                if max_add >= 0xffffffffu64
-                                    || list.len(dict) >= 0xffffffffu64 - max_add {
-                                    return Error(Over("page_bytes"))
-                                }
                                 let dict_bytes: View[Bytes] = if list.len(dict_raw_buf) > 0 {
                                     list.slice(dict_raw_buf, 0, list.len(dict_raw_buf))
                                 } else {
                                     list.slice(chunk, dict_raw_off, dict_raw_off + dict_raw_len)
                                 }
-                                let base_out = list.len(out_ids)
-                                list.fill(mut out_ids, h.values, NULL_ID)
-                                if !field.nullable || set == h.values {
-                                    let mut j = 0u64
-                                    while j + 8 <= h.values {
-                                        let mw: u64 = list.word_le(mask, decoded + j)
-                                        if mw == 0u64 {
-                                            j += 8
-                                            continue
-                                        }
-                                        for q in 0u64 .. 8 {
-                                            let jq = j + q
-                                            if mask[decoded + jq] != 0u8 {
-                                                let orig_id: u64 = int.widen(tmp_ids[jq])
-                                                let w: u32 = list.word_le(dict_bytes, orig_id * 4)
-                                                let nid = list.len(dict)
-                                                list.push(mut dict, w)
-                                                out_ids[base_out + jq] = int.narrow(nid)
-                                            }
-                                        }
-                                        j += 8
-                                    }
-                                    while j < h.values {
-                                        if mask[decoded + j] != 0u8 {
-                                            let orig_id: u64 = int.widen(tmp_ids[j])
-                                            let w: u32 = list.word_le(dict_bytes, orig_id * 4)
-                                            let nid = list.len(dict)
-                                            list.push(mut dict, w)
-                                            out_ids[base_out + j] = int.narrow(nid)
-                                        }
-                                        j += 1
-                                    }
-                                } else {
-                                    let mut next = 0u64
-                                    for j in 0u64 .. h.values {
-                                        if present[j] == 1 {
-                                            let orig_id: u64 = int.widen(tmp_ids[next])
-                                            next += 1
-                                            if mask[decoded + j] != 0u8 {
-                                                let w: u32 = list.word_le(dict_bytes, orig_id * 4)
-                                                let nid = list.len(dict)
-                                                list.push(mut dict, w)
-                                                out_ids[base_out + j] = int.narrow(nid)
-                                            }
-                                        }
-                                    }
+                                for id in tmp_ids {
+                                    let w: u32 = list.word_le(dict_bytes, int.widen(id) * 4)
+                                    list.push(mut dict, w)
                                 }
-                            } else {
-                                decode_ids(
-                                    body,
-                                    start,
-                                    set,
-                                    orig_dict_len,
-                                    present,
-                                    decoded,
-                                    dict_match,
-                                    null_ok,
-                                    use_mask,
-                                    mut mask,
-                                    mut kept,
-                                    materialize_col,
-                                    mut out_ids,
-                                )?
                             }
                         },
                         0 => {
@@ -3343,96 +3372,39 @@ fn decode_chunk_raw64(
                 if has_dict {
                     match h.encoding {
                         2 | 8 => {
+                            decode_ids(
+                                body,
+                                start,
+                                set,
+                                orig_dict_len,
+                                present,
+                                decoded,
+                                dict_match,
+                                null_ok,
+                                use_mask,
+                                mut mask,
+                                mut kept,
+                                materialize_col,
+                                mut out_ids,
+                            )?
                             if lazy_dict {
-                                list.clear(mut tmp_ids)
-                                decode_ids(
-                                    body,
-                                    start,
-                                    set,
-                                    orig_dict_len,
-                                    [],
-                                    0,
-                                    [],
-                                    true,
-                                    false,
-                                    mut mask,
-                                    mut kept,
-                                    true,
+                                remap_lazy_ids(
+                                    mut out_ids,
+                                    decoded,
+                                    mask,
+                                    list.len(dict),
+                                    order.min(set, kept),
                                     mut tmp_ids,
                                 )?
-                                let max_add = order.min(set, kept)
-                                if max_add >= 0xffffffffu64
-                                    || list.len(dict) >= 0xffffffffu64 - max_add {
-                                    return Error(Over("page_bytes"))
-                                }
                                 let dict_bytes: View[Bytes] = if list.len(dict_raw_buf) > 0 {
                                     list.slice(dict_raw_buf, 0, list.len(dict_raw_buf))
                                 } else {
                                     list.slice(chunk, dict_raw_off, dict_raw_off + dict_raw_len)
                                 }
-                                let base_out = list.len(out_ids)
-                                list.fill(mut out_ids, h.values, NULL_ID)
-                                if !field.nullable || set == h.values {
-                                    let mut j = 0u64
-                                    while j + 8 <= h.values {
-                                        let mw: u64 = list.word_le(mask, decoded + j)
-                                        if mw == 0u64 {
-                                            j += 8
-                                            continue
-                                        }
-                                        for q in 0u64 .. 8 {
-                                            let jq = j + q
-                                            if mask[decoded + jq] != 0u8 {
-                                                let orig_id: u64 = int.widen(tmp_ids[jq])
-                                                let w: u64 = list.word_le(dict_bytes, orig_id * 8)
-                                                let nid = list.len(dict)
-                                                list.push(mut dict, w)
-                                                out_ids[base_out + jq] = int.narrow(nid)
-                                            }
-                                        }
-                                        j += 8
-                                    }
-                                    while j < h.values {
-                                        if mask[decoded + j] != 0u8 {
-                                            let orig_id: u64 = int.widen(tmp_ids[j])
-                                            let w: u64 = list.word_le(dict_bytes, orig_id * 8)
-                                            let nid = list.len(dict)
-                                            list.push(mut dict, w)
-                                            out_ids[base_out + j] = int.narrow(nid)
-                                        }
-                                        j += 1
-                                    }
-                                } else {
-                                    let mut next = 0u64
-                                    for j in 0u64 .. h.values {
-                                        if present[j] == 1 {
-                                            let orig_id: u64 = int.widen(tmp_ids[next])
-                                            next += 1
-                                            if mask[decoded + j] != 0u8 {
-                                                let w: u64 = list.word_le(dict_bytes, orig_id * 8)
-                                                let nid = list.len(dict)
-                                                list.push(mut dict, w)
-                                                out_ids[base_out + j] = int.narrow(nid)
-                                            }
-                                        }
-                                    }
+                                for id in tmp_ids {
+                                    let w: u64 = list.word_le(dict_bytes, int.widen(id) * 8)
+                                    list.push(mut dict, w)
                                 }
-                            } else {
-                                decode_ids(
-                                    body,
-                                    start,
-                                    set,
-                                    orig_dict_len,
-                                    present,
-                                    decoded,
-                                    dict_match,
-                                    null_ok,
-                                    use_mask,
-                                    mut mask,
-                                    mut kept,
-                                    materialize_col,
-                                    mut out_ids,
-                                )?
                             }
                         },
                         0 => {
