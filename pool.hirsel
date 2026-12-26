@@ -491,6 +491,7 @@ fn write_columns_serial_shared_stream(
                 w.flushed,
                 w.columns[i],
                 cols[i],
+                mut w.table,
                 row_lo,
                 row_hi,
                 nulls[i],
@@ -821,6 +822,7 @@ fn write_columns_serial_shared_list_stream(
                 w.flushed,
                 w.columns[i],
                 cols[i],
+                mut w.table,
                 row_lo,
                 row_hi,
                 nulls[i],
@@ -919,6 +921,7 @@ fn parquet_pool_worker(take init: PoolInit) waits {
     let mut page_buf: Bytes = list.new()
     let mut zstd_buf: Bytes = list.new()
     let mut out: Bytes = list.new()
+    let mut table = small_table()
     let mut prev_out_len = 0u64
     loop {
         let req = match conn.receive(rx) {
@@ -977,6 +980,7 @@ fn parquet_pool_worker(take init: PoolInit) waits {
                         0u64,
                         columns[col_lo + k],
                         slice_cols[k],
+                        mut table,
                         row_lo,
                         row_hi,
                         nulls[k],

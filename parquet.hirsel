@@ -99,6 +99,7 @@ pub opaque type Writer {
     out: Bytes,
     page_buf: Bytes,
     zstd_buf: Bytes,
+    table: SmallTable,
     groups: List[Group],
     notes: List[Note],
 }
@@ -265,6 +266,7 @@ pub fn writer(
         out: b"PAR1",
         page_buf: list.new(),
         zstd_buf: list.new(),
+        table: small_table(),
         groups: list.new(),
         notes: list.new(),
     ))
@@ -903,6 +905,7 @@ pub fn push_column_group(mut w: Writer, cols: List[ColumnInput]) -> Result[(), F
             w.flushed,
             w.columns[i],
             cols[i],
+            mut w.table,
             0,
             group_rows,
             nulls[i],
@@ -944,6 +947,7 @@ pub fn write_columns(
                 w.flushed,
                 w.columns[i],
                 cols[i],
+                mut w.table,
                 row_lo,
                 row_hi,
                 nulls[i],
