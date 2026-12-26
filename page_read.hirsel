@@ -16,6 +16,7 @@ type Header {
     rep_bytes: u64,
     compressed: bool,
     raw_stats: Option[RawStats],
+    ready: Option[(Shared[FrameBundle], u64)],
 }
 
 fn parse_page_header(b: Bytes, mut at: u64) -> Result[Header, Fault] {
@@ -32,6 +33,7 @@ fn parse_page_header(b: Bytes, mut at: u64) -> Result[Header, Fault] {
         rep_bytes: 0,
         compressed: true,
         raw_stats: None,
+        ready: None,
     )
     let mut seen_type = false
     loop {
@@ -202,10 +204,22 @@ type ZstdReuse {
     dec: Option[std.zstd.Decoder],
     max_window: u64,
     max_output: u64,
+    indexed: List[Option[(Header, u64)]],
+    cursor: u64,
 }
 
 fn new_zstd_reuse() -> ZstdReuse {
-    ZstdReuse(dec: None, max_window: 0u64, max_output: 0u64)
+    ZstdReuse(dec: None, max_window: 0u64, max_output: 0u64, indexed: list.new(), cursor: 0)
+}
+
+fn next_page_header(chunk: Bytes, mut at: u64, mut zr: ZstdReuse) -> Result[Header, Fault] {
+    if zr.cursor == list.len(zr.indexed) {
+        return parse_page_header(chunk, mut at)
+    }
+    let (take header, pos) = option.unwrap(replace(mut zr.indexed[zr.cursor], None))
+    zr.cursor += 1
+    at = pos
+    Ok(take header)
 }
 
 fn zstd_decode_reused(
@@ -2510,22 +2524,19 @@ fn apply_dict_match_ids(
         kept -= dropped
     } else {
         let mut j = 0u64
-        while j + 8 <= count {
-            let mw: u64 = list.word_le(mask, decoded + j)
-            if mw == 0u64 {
-                j += 8
-                continue
-            }
-            let mut active = mw
+        let ones: Simd[u8, 32] = simd.splat(1u8)
+        while j + 32 <= count {
+            let lanes: Simd[u8, 32] = list.lanes(mask, decoded + j)
+            let mut active = simd.bitmask(simd.eq(lanes, ones))
             while active != 0u64 {
-                let k: u64 = int.widen(int.trailing_zeros(active)) >> 3
+                let k: u64 = int.widen(int.trailing_zeros(active))
                 let r = decoded + j + k
                 let m = dict_match[int.widen(ids[id_base + j + k])]
                 mask[r] = m
                 kept -= int.widen(1u8 - m)
                 active &= active - 1
             }
-            j += 8
+            j += 32
         }
         while j < count {
             let r = decoded + j
@@ -2587,7 +2598,7 @@ fn decode_chunk_raw32(
         if at >= end {
             return Error(Truncated)
         }
-        let h = parse_page_header(chunk, mut at)?
+        let h = next_page_header(chunk, mut at, mut zr)?
         if h.plain > l.page_bytes {
             return Error(Over("page_bytes"))
         }
@@ -2736,6 +2747,7 @@ fn decode_chunk_raw32(
                 let need_decomp = info.codec != 0 && (h.kind == DataV1 || h.compressed)
                 // Direct decompress into `raw` for non-nullable PLAIN pages when no dictionary!
                 if !has_dict
+                    && option.is_none(h.ready)
                     && materialize_col
                     && !field.nullable
                     && h.encoding == 0
@@ -2771,7 +2783,9 @@ fn decode_chunk_raw32(
                 }
                 let levels_view = list.slice(stored, levels, lead)
                 let rest_view = list.slice(stored, lead, h.stored)
-                let body = if need_decomp {
+                let body = if let Some((bundle, part)) = h.ready {
+                    list.slice(bundle.data, bundle.offsets[part], bundle.offsets[part + 1])
+                } else if need_decomp {
                     list.clear(mut page_buf)
                     decompress_into(info.codec, rest_view, data_plain, mut page_buf, mut zr)?
                     list.slice(page_buf, 0, list.len(page_buf))
@@ -3144,7 +3158,7 @@ fn decode_chunk_raw64(
         if at >= end {
             return Error(Truncated)
         }
-        let h = parse_page_header(chunk, mut at)?
+        let h = next_page_header(chunk, mut at, mut zr)?
         if h.plain > l.page_bytes {
             return Error(Over("page_bytes"))
         }
@@ -3277,6 +3291,7 @@ fn decode_chunk_raw64(
                 let need_decomp = info.codec != 0 && (h.kind == DataV1 || h.compressed)
                 // Direct decompress into `raw` for non-nullable PLAIN pages when no dictionary!
                 if !has_dict
+                    && option.is_none(h.ready)
                     && materialize_col
                     && !field.nullable
                     && h.encoding == 0
@@ -3310,7 +3325,9 @@ fn decode_chunk_raw64(
                 }
                 let levels_view = list.slice(stored, levels, lead)
                 let rest_view = list.slice(stored, lead, h.stored)
-                let body = if need_decomp {
+                let body = if let Some((bundle, part)) = h.ready {
+                    list.slice(bundle.data, bundle.offsets[part], bundle.offsets[part + 1])
+                } else if need_decomp {
                     list.clear(mut page_buf)
                     decompress_into(info.codec, rest_view, data_plain, mut page_buf, mut zr)?
                     list.slice(page_buf, 0, list.len(page_buf))
@@ -3673,7 +3690,7 @@ fn decode_chunk_bool(
         if at >= end {
             return Error(Truncated)
         }
-        let h = parse_page_header(chunk, mut at)?
+        let h = next_page_header(chunk, mut at, mut zr)?
         if h.plain > l.page_bytes {
             return Error(Over("page_bytes"))
         }
@@ -3764,7 +3781,9 @@ fn decode_chunk_bool(
                 let need_decomp = info.codec != 0 && (h.kind == DataV1 || h.compressed)
                 let levels_view = list.slice(stored, levels, lead)
                 let rest_view = list.slice(stored, lead, h.stored)
-                let body = if need_decomp {
+                let body = if let Some((bundle, part)) = h.ready {
+                    list.slice(bundle.data, bundle.offsets[part], bundle.offsets[part + 1])
+                } else if need_decomp {
                     list.clear(mut page_buf)
                     decompress_into(info.codec, rest_view, data_plain, mut page_buf, mut zr)?
                     list.slice(page_buf, 0, list.len(page_buf))
@@ -3903,7 +3922,7 @@ fn decode_chunk_var(
         if at >= end {
             return Error(Truncated)
         }
-        let h = parse_page_header(chunk, mut at)?
+        let h = next_page_header(chunk, mut at, mut zr)?
         if h.plain > l.page_bytes {
             return Error(Over("page_bytes"))
         }
@@ -4019,7 +4038,9 @@ fn decode_chunk_var(
                 let need_decomp = info.codec != 0 && (h.kind == DataV1 || h.compressed)
                 let levels_view = list.slice(stored, levels, lead)
                 let rest_view = list.slice(stored, lead, h.stored)
-                let body = if need_decomp {
+                let body = if let Some((bundle, part)) = h.ready {
+                    list.slice(bundle.data, bundle.offsets[part], bundle.offsets[part + 1])
+                } else if need_decomp {
                     list.clear(mut page_buf)
                     decompress_into(info.codec, rest_view, data_plain, mut page_buf, mut zr)?
                     list.slice(page_buf, 0, list.len(page_buf))
@@ -4133,7 +4154,7 @@ fn decode_chunk_var(
                                         mut dict_offsets,
                                     )?
                                     segment_bytes += stop - start
-                                    if need_decomp {
+                                    if need_decomp && option.is_none(h.ready) {
                                         list.push(
                                             mut segments,
                                             VarSegment(

@@ -2399,7 +2399,7 @@ fn checked_runs_sparse_sums_and_compressed_mixed_pages() -> Result[(), String] {
                 true,
                 [0u64],
                 [],
-                [BufDict64(clone(words), clone(want_ids), Uint(64))],
+                [BufDict64(clone(list.slice(words, 0, dlen)), clone(want_ids), Uint(64))],
                 row_selection(
                     take mask,
                     if dense {
@@ -2475,6 +2475,220 @@ fn checked_runs_sparse_sums_and_compressed_mixed_pages() -> Result[(), String] {
         if !same_cell(batch.columns[0][i], expect[i]) {
             return Error("compressed mixed row \(i)")
         }
+    }
+    Ok(())
+}
+
+@test
+fn batch_boundaries_dictionary_reuse_and_ordered_emission(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut table = small_table()
+    let stamp = next_generation(mut table)
+    table.slots[65535] = stamp | 123u32
+    table.generation = 0xffff0000u32
+    if next_generation(mut table) != stamp || table.slots[65535] != 0u32 {
+        return Error("stale dictionary slot after wrap")
+    }
+    let costs: List[u64] = [PAR_WRITE_WINDOW_BYTES + 1, 16, 8, 24]
+    if write_slots(costs, 0, 4, 4, 0, true) != 1
+        || write_slots(costs, 0, 4, 4, 1, false) != 0
+        || write_slots(costs, 1, 3, 4, PAR_WRITE_WINDOW_BYTES - 24, false) != 2 {
+        return Error("window accounting")
+    }
+    let schema: List[
+        Column,
+    ] = [
+        Column(name: "price", kind: Int(16), nullable: true),
+        Column(name: "key", kind: Uint(16), nullable: false),
+        Column(name: "label", kind: Blob, nullable: false),
+    ]
+    let mut batches: List[List[ColumnInput]] = list.new()
+    let mut flat: List[i16] = list.new()
+    let mut keys: List[u16] = list.new()
+    let mut valid: Bytes = list.new()
+    let mut data: Bytes = list.new()
+    let mut offs: List[u64] = [0]
+    for n in [32768u64, 16384u64, 173u64] {
+        let start = list.len(flat)
+        let mut payload: Bytes = list.new()
+        let mut offsets: List[u64] = [0]
+        for j in 0u64 .. n {
+            let r = start + j
+            list.push(mut flat, int.truncate(0xfff0u64 + (r / 17) % 29))
+            list.push(mut keys, int.truncate(65535u64 - r % 199))
+            list.push(
+                mut valid,
+                if r % 13 == 0 {
+                    0u8
+                } else {
+                    1u8
+                },
+            )
+            list.put_word_le(mut payload, r)
+            list.put_word_le(mut data, r)
+            list.push(mut offs, list.len(data))
+            list.push(mut offsets, list.len(payload))
+        }
+        list.push(
+            mut batches,
+            [
+                Int16Col(
+                    clone(list.slice(flat, start, start + n)),
+                    clone(list.slice(valid, start, start + n)),
+                ),
+                Uint16Col(clone(list.slice(keys, start, start + n)), []),
+                BlobCol(take payload, take offsets, []),
+            ],
+        )
+    }
+    let expected = write_columns(
+        clone(schema),
+        Zstd(3),
+        16384,
+        [],
+        [
+            Int16Col(take flat, take valid),
+            Uint16Col(take keys, []),
+            BlobCol(take data, take offs, []),
+        ],
+    )
+        ?=> |_| "flat write"
+    let batch = share_column_batches(take schema, take batches) ?=> |_| "share batches"
+    for workers in [1u64, 4u64] {
+        let mut pool = open_parquet_pool_parallel(tasks, workers) ?=> |_| "pool"
+        let mut actual: Bytes = list.new()
+        let result = pool_write_columns_stream_parallel(
+            mut pool,
+            batch,
+            Zstd(3),
+            16384,
+            [],
+            scoped fn(take payload: Shared[Bytes]) -> Result[(), Fault] waits {
+                list.append(mut actual, payload)
+                Ok(())
+            },
+        )
+        close_parquet_pool_parallel(take pool)
+        let rows = result ?=> |_| "batch write"
+        let f = open(actual, limits()) ?=> |_| "reopen"
+        if rows != 49325 || f.rows != rows || list.len(f.groups) != 4 || actual != expected {
+            return Error("batch order or data mismatch at \(workers) workers, returned \(rows)")
+        }
+    }
+    Ok(())
+}
+
+fn skewed_payload_sum(g: ColumnGroup, _ctx: u64) -> (u64, u64) {
+    let ids = col_dict_ids(g, 0)
+    let mut sum = 0u64
+    for i in 0u64 .. list.len(ids) {
+        if ids[i] != NULL_ID {
+            let b = col_var_bytes(g, 0, int.widen(ids[i]))
+            sum = int.wrapping_add(int.wrapping_mul(sum, 17u64), list.len(b) + int.widen(b[0]))
+        }
+    }
+    (group_surviving_rows(g), sum)
+}
+
+@test
+fn skewed_compressed_frames_preserve_order_and_limits(tasks: Tasks) -> Result[(), String] waits {
+    let schema = Column(name: "payload", kind: Blob, nullable: true)
+    let mut w = writer([clone(schema)], Zstd(3), 65536) ?=> |_| "writer"
+    let mut buf: Bytes = list.new()
+    let mut chunk: Bytes = list.new()
+    let mut dict: Bytes = list.new()
+    fz_push_plain_bytes(mut dict, b"slot")
+    let _ = write_page_buf(mut chunk, dict, 1, true, 2, mut w.compression, mut buf)
+    let offset = list.len(chunk)
+    let mut total = list.len(dict)
+    let mut expected = 0u64
+    let mut seed = 41u64
+    let mut rows = 0u64
+    for size in [0u64, 190000u64, 32u64, 36000u64, 0u64, 46789u64, 97000u64] {
+        let mut body: Bytes = [2u8, 0, 0, 0, 3, 5]
+        for _ in 0u64 .. 2 {
+            let value = if size == 0 {
+                4u64 + 115u64
+            } else {
+                let b = fz_bytes(mut seed, size)
+                fz_push_plain_bytes(mut body, b)
+                size + int.widen(b[0])
+            }
+            expected = int.wrapping_add(int.wrapping_mul(expected, 17u64), value)
+        }
+        if size == 0 {
+            body = [2u8, 0, 0, 0, 3, 5, 0, 4]
+        }
+        let _ = write_page_buf(
+            mut chunk,
+            body,
+            3,
+            false,
+            if size == 0 {
+                8
+            } else {
+                0
+            },
+            mut w.compression,
+            mut buf,
+        )
+        total += list.len(body)
+        rows += 3
+    }
+    let raw = fz_single_col_file(schema, 6, rows, rows, chunk, offset, Some(0))
+    let f = open(raw, limits()) ?=> |_| "open"
+    let p = plan(f, everything()) ?=> |_| "plan"
+    let Some(
+        index,
+    ) = index_frames(chunk, 4, rows, f.fields[0], limits(), limits().work_bytes) else {
+        return Error("frame plan")
+    }
+    if list.len(index.frames) != 7 || list.len(split_weighted_ranges(index.weights, 4)) < 2 {
+        return Error("unsplit skew")
+    }
+    let data = shared.new(take raw)
+    let mut pool = open_fold_pool_parallel::[u64, (u64, u64)](tasks, 4) ?=> |_| "pool"
+    let mut l = limits()
+    l.group_bytes = total - 1
+    let rejected = pool_fold_morsels_shared_parallel(
+        mut pool,
+        f,
+        p,
+        data,
+        [],
+        l,
+        0u64,
+        skewed_payload_sum,
+    )
+    l.group_bytes = total
+    let accepted = pool_fold_morsels_shared_parallel(
+        mut pool,
+        f,
+        p,
+        data,
+        [],
+        l,
+        0u64,
+        skewed_payload_sum,
+    )
+    let io = pool_fold_morsels_batch_io_parallel(
+        mut pool,
+        f,
+        p,
+        l,
+        0u64,
+        scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
+            k5_load_batch_from_bytes(data, batches)
+        },
+        skewed_payload_sum,
+    )
+    close_fold_pool_parallel(take pool)
+    fz_expect_over(rejected, "one byte below group limit")?
+    let got = accepted ?=> |_| "shared read"
+    let streamed = io ?=> |_| "io read"
+    if list.len(got) != 1 || got[0] != (rows, expected) || got != streamed {
+        return Error("skewed payload order")
     }
     Ok(())
 }

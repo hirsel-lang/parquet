@@ -1631,6 +1631,25 @@ fn row_selection(take mask: Bytes, kept: u64) -> Shared[RowSelection] {
     shared.new(RowSelection(mask: take mask, kept, sparse: take sparse))
 }
 
+fn next_selected(selection: RowSelection, mut cursor: u64) -> Option[u64] noalloc {
+    if list.len(selection.sparse) != 0 {
+        if cursor == selection.kept {
+            return None
+        }
+        let r = selection.sparse[cursor]
+        cursor += 1
+        return Some(r)
+    }
+    while cursor < list.len(selection.mask) {
+        let r = cursor
+        cursor += 1
+        if selection.mask[r] != 0u8 {
+            return Some(r)
+        }
+    }
+    None
+}
+
 /// One decoded row group (or intra-row-group column morsel) in native columnar
 /// layout with zero-copy access.
 pub opaque type ColumnGroup {
@@ -1800,7 +1819,24 @@ pub fn col_dict_counts(g: ColumnGroup, col: u64, mut counts: List[u64]) -> bool 
             let rows = g.rows
             if g.all_pass {
                 let mut r = 0u64
-                if dlen <= 512 && rows >= 1024 {
+                if dlen == 1 || dlen == 2 {
+                    let zeros: Simd[u32, 8] = simd.splat(0u32)
+                    let ones: Simd[u32, 8] = simd.splat(1u32)
+                    let mut n0 = 0u64
+                    let mut n1 = 0u64
+                    while rows - r >= 8 {
+                        let lanes: Simd[u32, 8] = list.lanes(ids, r)
+                        n0 += int.widen(int.count_ones(simd.bitmask(simd.eq(lanes, zeros))))
+                        if dlen == 2 {
+                            n1 += int.widen(int.count_ones(simd.bitmask(simd.eq(lanes, ones))))
+                        }
+                        r += 8
+                    }
+                    counts[0] = n0
+                    if dlen == 2 {
+                        counts[1] = n1
+                    }
+                } else if dlen <= 512 && rows >= 1024 {
                     list.fill(mut counts, dlen * 3, 0u64)
                     while rows - r >= 4 {
                         let id0 = ids[r]
@@ -1809,7 +1845,7 @@ pub fn col_dict_counts(g: ColumnGroup, col: u64, mut counts: List[u64]) -> bool 
                         }
                         let id1 = ids[r + 1]
                         if id1 != NULL_ID {
-                            counts[dlen * 1 + int.widen(id1)] += 1
+                            counts[dlen + int.widen(id1)] += 1
                         }
                         let id2 = ids[r + 2]
                         if id2 != NULL_ID {
@@ -1885,7 +1921,6 @@ pub fn col_dict_counts(g: ColumnGroup, col: u64, mut counts: List[u64]) -> bool 
 pub fn col_gather_u32(g: ColumnGroup, col: u64, mut out_vals: List[u32], mut out_valid: Bytes) {
     let rows = g.rows
     let all = g.all_pass
-    let mask = group_row_mask(g)
     match g.cols[col] {
         BufRaw32(raw, valid, _) => {
             let hv = list.len(valid) > 0
@@ -1902,38 +1937,15 @@ pub fn col_gather_u32(g: ColumnGroup, col: u64, mut out_vals: List[u32], mut out
                     }
                 }
             } else {
-                let mut r = 0u64
-                while r + 8 <= rows {
-                    let mw: u64 = list.word_le(mask, r)
-                    if mw == 0u64 {
-                        r += 8
-                        continue
+                let mut cursor = 0u64
+                while let Some(r) = next_selected(g.selection, mut cursor) {
+                    if !hv || valid[r] != 0u8 {
+                        list.push(mut out_vals, list.word_le(raw, r * 4))
+                        list.push(mut out_valid, 1u8)
+                    } else {
+                        list.push(mut out_vals, 0u32)
+                        list.push(mut out_valid, 0u8)
                     }
-                    for k in 0u64 .. 8 {
-                        let rr = r + k
-                        if mask[rr] != 0u8 {
-                            if !hv || valid[rr] != 0u8 {
-                                list.push(mut out_vals, list.word_le(raw, rr * 4))
-                                list.push(mut out_valid, 1u8)
-                            } else {
-                                list.push(mut out_vals, 0u32)
-                                list.push(mut out_valid, 0u8)
-                            }
-                        }
-                    }
-                    r += 8
-                }
-                while r < rows {
-                    if mask[r] != 0u8 {
-                        if !hv || valid[r] != 0u8 {
-                            list.push(mut out_vals, list.word_le(raw, r * 4))
-                            list.push(mut out_valid, 1u8)
-                        } else {
-                            list.push(mut out_vals, 0u32)
-                            list.push(mut out_valid, 0u8)
-                        }
-                    }
-                    r += 1
                 }
             }
         },
@@ -1951,40 +1963,16 @@ pub fn col_gather_u32(g: ColumnGroup, col: u64, mut out_vals: List[u32], mut out
                 }
             }
         } else {
-            let mut r = 0u64
-            while r + 8 <= rows {
-                let mw: u64 = list.word_le(mask, r)
-                if mw == 0u64 {
-                    r += 8
-                    continue
+            let mut cursor = 0u64
+            while let Some(r) = next_selected(g.selection, mut cursor) {
+                let id = ids[r]
+                if id != NULL_ID {
+                    list.push(mut out_vals, dict[int.widen(id)])
+                    list.push(mut out_valid, 1u8)
+                } else {
+                    list.push(mut out_vals, 0u32)
+                    list.push(mut out_valid, 0u8)
                 }
-                for k in 0u64 .. 8 {
-                    let rr = r + k
-                    if mask[rr] != 0u8 {
-                        let id = ids[rr]
-                        if id != NULL_ID {
-                            list.push(mut out_vals, dict[int.widen(id)])
-                            list.push(mut out_valid, 1u8)
-                        } else {
-                            list.push(mut out_vals, 0u32)
-                            list.push(mut out_valid, 0u8)
-                        }
-                    }
-                }
-                r += 8
-            }
-            while r < rows {
-                if mask[r] != 0u8 {
-                    let id = ids[r]
-                    if id != NULL_ID {
-                        list.push(mut out_vals, dict[int.widen(id)])
-                        list.push(mut out_valid, 1u8)
-                    } else {
-                        list.push(mut out_vals, 0u32)
-                        list.push(mut out_valid, 0u8)
-                    }
-                }
-                r += 1
             }
         },
         _ => (),
@@ -1996,7 +1984,6 @@ pub fn col_gather_u32(g: ColumnGroup, col: u64, mut out_vals: List[u32], mut out
 pub fn col_gather_u64(g: ColumnGroup, col: u64, mut out_vals: List[u64], mut out_valid: Bytes) {
     let rows = g.rows
     let all = g.all_pass
-    let mask = group_row_mask(g)
     match g.cols[col] {
         BufRaw64(raw, valid, _) => {
             let hv = list.len(valid) > 0
@@ -2013,38 +2000,15 @@ pub fn col_gather_u64(g: ColumnGroup, col: u64, mut out_vals: List[u64], mut out
                     }
                 }
             } else {
-                let mut r = 0u64
-                while r + 8 <= rows {
-                    let mw: u64 = list.word_le(mask, r)
-                    if mw == 0u64 {
-                        r += 8
-                        continue
+                let mut cursor = 0u64
+                while let Some(r) = next_selected(g.selection, mut cursor) {
+                    if !hv || valid[r] != 0u8 {
+                        list.push(mut out_vals, list.word_le(raw, r * 8))
+                        list.push(mut out_valid, 1u8)
+                    } else {
+                        list.push(mut out_vals, 0u64)
+                        list.push(mut out_valid, 0u8)
                     }
-                    for k in 0u64 .. 8 {
-                        let rr = r + k
-                        if mask[rr] != 0u8 {
-                            if !hv || valid[rr] != 0u8 {
-                                list.push(mut out_vals, list.word_le(raw, rr * 8))
-                                list.push(mut out_valid, 1u8)
-                            } else {
-                                list.push(mut out_vals, 0u64)
-                                list.push(mut out_valid, 0u8)
-                            }
-                        }
-                    }
-                    r += 8
-                }
-                while r < rows {
-                    if mask[r] != 0u8 {
-                        if !hv || valid[r] != 0u8 {
-                            list.push(mut out_vals, list.word_le(raw, r * 8))
-                            list.push(mut out_valid, 1u8)
-                        } else {
-                            list.push(mut out_vals, 0u64)
-                            list.push(mut out_valid, 0u8)
-                        }
-                    }
-                    r += 1
                 }
             }
         },
@@ -2062,40 +2026,16 @@ pub fn col_gather_u64(g: ColumnGroup, col: u64, mut out_vals: List[u64], mut out
                 }
             }
         } else {
-            let mut r = 0u64
-            while r + 8 <= rows {
-                let mw: u64 = list.word_le(mask, r)
-                if mw == 0u64 {
-                    r += 8
-                    continue
+            let mut cursor = 0u64
+            while let Some(r) = next_selected(g.selection, mut cursor) {
+                let id = ids[r]
+                if id != NULL_ID {
+                    list.push(mut out_vals, dict[int.widen(id)])
+                    list.push(mut out_valid, 1u8)
+                } else {
+                    list.push(mut out_vals, 0u64)
+                    list.push(mut out_valid, 0u8)
                 }
-                for k in 0u64 .. 8 {
-                    let rr = r + k
-                    if mask[rr] != 0u8 {
-                        let id = ids[rr]
-                        if id != NULL_ID {
-                            list.push(mut out_vals, dict[int.widen(id)])
-                            list.push(mut out_valid, 1u8)
-                        } else {
-                            list.push(mut out_vals, 0u64)
-                            list.push(mut out_valid, 0u8)
-                        }
-                    }
-                }
-                r += 8
-            }
-            while r < rows {
-                if mask[r] != 0u8 {
-                    let id = ids[r]
-                    if id != NULL_ID {
-                        list.push(mut out_vals, dict[int.widen(id)])
-                        list.push(mut out_valid, 1u8)
-                    } else {
-                        list.push(mut out_vals, 0u64)
-                        list.push(mut out_valid, 0u8)
-                    }
-                }
-                r += 1
             }
         },
         _ => (),
@@ -2107,7 +2047,6 @@ pub fn col_gather_u64(g: ColumnGroup, col: u64, mut out_vals: List[u64], mut out
 pub fn col_fold_u32[A](g: ColumnGroup, col: u64, take init: A, step: scoped fn(A, u32) -> A) -> A {
     let rows = g.rows
     let all = g.all_pass
-    let mask = group_row_mask(g)
     let mut acc = take init
     match g.cols[col] {
         BufRaw32(raw, valid, _) => {
@@ -2127,28 +2066,12 @@ pub fn col_fold_u32[A](g: ColumnGroup, col: u64, take init: A, step: scoped fn(A
                     }
                 }
             } else {
-                let mut r = 0u64
-                while r + 8 <= rows {
-                    let mw: u64 = list.word_le(mask, r)
-                    if mw == 0u64 {
-                        r += 8
-                        continue
-                    }
-                    for k in 0u64 .. 8 {
-                        let rr = r + k
-                        if mask[rr] != 0u8 && (!hv || valid[rr] != 0u8) {
-                            let w: u32 = list.word_le(raw, rr * 4)
-                            acc = step(acc, w)
-                        }
-                    }
-                    r += 8
-                }
-                while r < rows {
-                    if mask[r] != 0u8 && (!hv || valid[r] != 0u8) {
+                let mut cursor = 0u64
+                while let Some(r) = next_selected(g.selection, mut cursor) {
+                    if !hv || valid[r] != 0u8 {
                         let w: u32 = list.word_le(raw, r * 4)
                         acc = step(acc, w)
                     }
-                    r += 1
                 }
             }
         },
@@ -2160,32 +2083,12 @@ pub fn col_fold_u32[A](g: ColumnGroup, col: u64, take init: A, step: scoped fn(A
                 }
             }
         } else {
-            let mut r = 0u64
-            while r + 8 <= rows {
-                let mw: u64 = list.word_le(mask, r)
-                if mw == 0u64 {
-                    r += 8
-                    continue
+            let mut cursor = 0u64
+            while let Some(r) = next_selected(g.selection, mut cursor) {
+                let id = ids[r]
+                if id != NULL_ID {
+                    acc = step(acc, dict[int.widen(id)])
                 }
-                for k in 0u64 .. 8 {
-                    let rr = r + k
-                    if mask[rr] != 0u8 {
-                        let id = ids[rr]
-                        if id != NULL_ID {
-                            acc = step(acc, dict[int.widen(id)])
-                        }
-                    }
-                }
-                r += 8
-            }
-            while r < rows {
-                if mask[r] != 0u8 {
-                    let id = ids[r]
-                    if id != NULL_ID {
-                        acc = step(acc, dict[int.widen(id)])
-                    }
-                }
-                r += 1
             }
         },
         _ => (),
@@ -2198,7 +2101,6 @@ pub fn col_fold_u32[A](g: ColumnGroup, col: u64, take init: A, step: scoped fn(A
 pub fn col_fold_u64[A](g: ColumnGroup, col: u64, take init: A, step: scoped fn(A, u64) -> A) -> A {
     let rows = g.rows
     let all = g.all_pass
-    let mask = group_row_mask(g)
     let mut acc = take init
     match g.cols[col] {
         BufRaw64(raw, valid, _) => {
@@ -2218,28 +2120,12 @@ pub fn col_fold_u64[A](g: ColumnGroup, col: u64, take init: A, step: scoped fn(A
                     }
                 }
             } else {
-                let mut r = 0u64
-                while r + 8 <= rows {
-                    let mw: u64 = list.word_le(mask, r)
-                    if mw == 0u64 {
-                        r += 8
-                        continue
-                    }
-                    for k in 0u64 .. 8 {
-                        let rr = r + k
-                        if mask[rr] != 0u8 && (!hv || valid[rr] != 0u8) {
-                            let w: u64 = list.word_le(raw, rr * 8)
-                            acc = step(acc, w)
-                        }
-                    }
-                    r += 8
-                }
-                while r < rows {
-                    if mask[r] != 0u8 && (!hv || valid[r] != 0u8) {
+                let mut cursor = 0u64
+                while let Some(r) = next_selected(g.selection, mut cursor) {
+                    if !hv || valid[r] != 0u8 {
                         let w: u64 = list.word_le(raw, r * 8)
                         acc = step(acc, w)
                     }
-                    r += 1
                 }
             }
         },
@@ -2251,32 +2137,12 @@ pub fn col_fold_u64[A](g: ColumnGroup, col: u64, take init: A, step: scoped fn(A
                 }
             }
         } else {
-            let mut r = 0u64
-            while r + 8 <= rows {
-                let mw: u64 = list.word_le(mask, r)
-                if mw == 0u64 {
-                    r += 8
-                    continue
+            let mut cursor = 0u64
+            while let Some(r) = next_selected(g.selection, mut cursor) {
+                let id = ids[r]
+                if id != NULL_ID {
+                    acc = step(acc, dict[int.widen(id)])
                 }
-                for k in 0u64 .. 8 {
-                    let rr = r + k
-                    if mask[rr] != 0u8 {
-                        let id = ids[rr]
-                        if id != NULL_ID {
-                            acc = step(acc, dict[int.widen(id)])
-                        }
-                    }
-                }
-                r += 8
-            }
-            while r < rows {
-                if mask[r] != 0u8 {
-                    let id = ids[r]
-                    if id != NULL_ID {
-                        acc = step(acc, dict[int.widen(id)])
-                    }
-                }
-                r += 1
             }
         },
         _ => (),
@@ -2294,7 +2160,6 @@ pub fn col_fold_var[A](
 ) -> A {
     let rows = g.rows
     let all = g.all_pass
-    let mask = group_row_mask(g)
     let mut acc = take init
     match g.cols[col] {
         BufVar(data, offsets, valid, _) => {
@@ -2313,30 +2178,9 @@ pub fn col_fold_var[A](
                     }
                 }
             } else {
-                let mut r = 0u64
-                while r + 8 <= rows {
-                    let mw: u64 = list.word_le(mask, r)
-                    if mw == 0u64 {
-                        r += 8
-                        continue
-                    }
-                    for k in 0u64 .. 8 {
-                        let rr = r + k
-                        if mask[rr] != 0u8 && (!hv || valid[rr] != 0u8) {
-                            let lo = offsets[rr]
-                            let hi = offsets[rr + 1]
-                            let s = if hi - lo <= 4 {
-                                list.slice(data, lo, lo)
-                            } else {
-                                list.slice(data, lo + 4, hi)
-                            }
-                            acc = step(acc, s)
-                        }
-                    }
-                    r += 8
-                }
-                while r < rows {
-                    if mask[r] != 0u8 && (!hv || valid[r] != 0u8) {
+                let mut cursor = 0u64
+                while let Some(r) = next_selected(g.selection, mut cursor) {
+                    if !hv || valid[r] != 0u8 {
                         let lo = offsets[r]
                         let hi = offsets[r + 1]
                         let s = if hi - lo <= 4 {
@@ -2346,7 +2190,6 @@ pub fn col_fold_var[A](
                         }
                         acc = step(acc, s)
                     }
-                    r += 1
                 }
             }
         },
@@ -2366,48 +2209,20 @@ pub fn col_fold_var[A](
                 }
             }
         } else {
-            let mut r = 0u64
-            while r + 8 <= rows {
-                let mw: u64 = list.word_le(mask, r)
-                if mw == 0u64 {
-                    r += 8
-                    continue
-                }
-                for k in 0u64 .. 8 {
-                    let rr = r + k
-                    if mask[rr] != 0u8 {
-                        let id = ids[rr]
-                        if id != NULL_ID {
-                            let idx: u64 = int.widen(id)
-                            let lo = offsets[idx]
-                            let hi = offsets[idx + 1]
-                            let s = if hi - lo <= 4 {
-                                list.slice(data, lo, lo)
-                            } else {
-                                list.slice(data, lo + 4, hi)
-                            }
-                            acc = step(acc, s)
-                        }
+            let mut cursor = 0u64
+            while let Some(r) = next_selected(g.selection, mut cursor) {
+                let id = ids[r]
+                if id != NULL_ID {
+                    let idx: u64 = int.widen(id)
+                    let lo = offsets[idx]
+                    let hi = offsets[idx + 1]
+                    let s = if hi - lo <= 4 {
+                        list.slice(data, lo, lo)
+                    } else {
+                        list.slice(data, lo + 4, hi)
                     }
+                    acc = step(acc, s)
                 }
-                r += 8
-            }
-            while r < rows {
-                if mask[r] != 0u8 {
-                    let id = ids[r]
-                    if id != NULL_ID {
-                        let idx: u64 = int.widen(id)
-                        let lo = offsets[idx]
-                        let hi = offsets[idx + 1]
-                        let s = if hi - lo <= 4 {
-                            list.slice(data, lo, lo)
-                        } else {
-                            list.slice(data, lo + 4, hi)
-                        }
-                        acc = step(acc, s)
-                    }
-                }
-                r += 1
             }
         },
         _ => (),
