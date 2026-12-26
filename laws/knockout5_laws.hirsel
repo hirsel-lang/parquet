@@ -149,7 +149,7 @@ fn knockout5_bitunpack_and_hybrid_u8_oracle_all_widths_0_to_32() -> Result[(), S
     let mut rng = 0x51a7c9e3d2b4f601u64
     let lengths: List[u64] = [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129, 257]
 
-    // 1. Direct unpack_bitpacked_run across widths 1..=32 and SIMD/scalar tail boundaries.
+    // 1. Direct unpack_checked_literals across widths 1..=32 and SIMD/scalar tail boundaries.
     for w in 1u64 .. 33u64 {
         let mask = k5_width_mask(w)
         for n in lengths {
@@ -180,10 +180,11 @@ fn knockout5_bitunpack_and_hybrid_u8_oracle_all_widths_0_to_32() -> Result[(), S
                 list.push(mut framed, 0x5au8)
             }
             let mut got: List[u32] = list.new()
-            unpack_bitpacked_run(framed, 5u64, w, mask, n, mut got)
+            unpack_checked_literals(framed, 5u64, w, mask, n, 1u64 << 32, mut got)
+                ?=> |_| "valid literals rejected"
             let want = k5_ref_unpack_bits(framed, 5u64, w, n)
             if got != want {
-                return Error("unpack_bitpacked_run mismatch at width=\(w) len=\(n)")
+                return Error("unpack_checked_literals mismatch at width=\(w) len=\(n)")
             }
         }
     }
@@ -2295,6 +2296,184 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
         close_fold_pool_parallel(take fpool)
         if r_after != ref_a_full {
             return Error("FoldPool reuse after error mismatch at w=\(w)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn checked_runs_sparse_sums_and_compressed_mixed_pages() -> Result[(), String] {
+    for width in [0u64, 1u64, 2u64, 8u64, 17u64, 32u64] {
+        let dlen = order.min(3u64, 1u64 << width)
+        let mut literals: List[u32] = list.new()
+        for i in 0u64 .. 1040 {
+            list.push(mut literals, int.narrow(i % dlen))
+        }
+        let (
+            encoded,
+            expected,
+        ) = spec_encode([Repeat(0, 1701), Packed(take literals), Repeat(0, 19)], width)
+        let mut present: Bytes = list.new()
+        let mut initial: Bytes = list.new()
+        let mut want: Bytes = list.new()
+        let mut want_ids: List[u32] = list.new()
+        let mut kept = 0u64
+        let mut survivors = 0u64
+        let mut sum = 0u64
+        let mut nonnull = 0u64
+        let words: List[u64] = [0xffffffffffffffffu64, 0x8000000000000000u64, 7u64]
+        let mut i = 0u64
+        for r in 0u64 .. list.len(expected) + 1 {
+            let id = if r == list.len(expected) || r % 11 == 0 {
+                list.push(mut present, 0u8)
+                NULL_ID
+            } else {
+                list.push(mut present, 1u8)
+                let v = expected[i]
+                i += 1
+                v
+            }
+            list.push(mut want_ids, id)
+            let live = r % 7 == 0
+            list.push(
+                mut initial,
+                if live {
+                    1u8
+                } else {
+                    0u8
+                },
+            )
+            if live {
+                kept += 1
+            }
+            if live && id != 1u32 {
+                survivors += 1
+                if id != NULL_ID {
+                    nonnull += 1
+                    sum = int.wrapping_add(sum, words[int.widen(id)])
+                }
+                list.push(mut want, 1u8)
+            } else {
+                list.push(mut want, 0u8)
+            }
+        }
+        for store_ids in [true, false] {
+            let mut ids: List[u32] = list.new()
+            let mut mask = clone(initial)
+            let mut n = kept
+            consume_hybrid(
+                encoded,
+                0,
+                list.len(encoded),
+                width,
+                i,
+                dlen,
+                present,
+                0,
+                [1u8, 0, 1],
+                true,
+                true,
+                mut mask,
+                mut n,
+                store_ids,
+                mut ids,
+            )
+                ?=> |_| "hybrid selection"
+            if n != survivors
+                || mask != want
+                || (store_ids && ids != want_ids)
+                || (!store_ids && list.len(ids) != 0) {
+                return Error("nullable selection at width \(width)")
+            }
+        }
+        for dense in [true, false] {
+            let mask = if dense {
+                list.new()
+            } else {
+                clone(want)
+            }
+            let g = make_column_morsel(
+                0,
+                list.len(want_ids),
+                dense,
+                true,
+                [0u64],
+                [],
+                [BufDict64(clone(words), clone(want_ids), Uint(64))],
+                row_selection(
+                    take mask,
+                    if dense {
+                        list.len(want_ids)
+                    } else {
+                        survivors
+                    },
+                ),
+            )
+            let agg = col_agg_u64(g, 0)
+            if dense {
+                let mut whole = 0u64
+                for j in 0u64 .. i {
+                    whole = int.wrapping_add(whole, words[int.widen(expected[j])])
+                }
+                if agg.sum != whole || agg.count != i {
+                    return Error("dense dictionary modular sum")
+                }
+            } else if agg.sum != sum
+                || agg.count != nonnull
+                || group_surviving_rows(g) != survivors {
+                return Error("sparse dictionary modular sum")
+            }
+        }
+    }
+    let schema = Column(name: "label", kind: Text, nullable: true)
+    let mut w = writer([clone(schema)], Zstd(3), 65536) ?=> |_| "compression"
+    let mut buf: Bytes = list.new()
+    let mut chunk: Bytes = list.new()
+    let mut dict: Bytes = list.new()
+    fz_push_plain_bytes(mut dict, b"start")
+    fz_push_plain_bytes(mut dict, b"end")
+    let _ = write_page_buf(mut chunk, dict, 2, true, 2, mut w.compression, mut buf)
+    let offset = list.len(chunk)
+    let mut expect: List[Cell] = list.new()
+    for page in 0u64 .. 11 {
+        let mut body: Bytes = [2u8, 0, 0, 0, 3, 5]
+        if page % 3 == 0 {
+            fz_push_rle_u32(mut body, 1, [1u32, 0])
+            list.push(mut expect, Chars("end"))
+            list.push(mut expect, Missing)
+            list.push(mut expect, Chars("start"))
+        } else {
+            let label = "page \(page)"
+            fz_push_plain_bytes(mut body, string.as_bytes(label))
+            fz_push_plain_bytes(mut body, b"")
+            list.push(mut expect, Chars(take label))
+            list.push(mut expect, Missing)
+            list.push(mut expect, Chars(""))
+        }
+        let _ = write_page_buf(
+            mut chunk,
+            body,
+            3,
+            false,
+            if page % 3 == 0 {
+                8
+            } else {
+                0
+            },
+            mut w.compression,
+            mut buf,
+        )
+    }
+    let data = fz_single_col_file(schema, 6, 33, 33, chunk, offset, Some(0))
+    let f = open(data, limits()) ?=> |_| "open compressed mixed pages"
+    let p = plan(f, everything()) ?=> |_| "plan mixed"
+    let batch = read_group(f, p, 0, data, [], limits()) ?=> |_| "read mixed"
+    if list.len(f.groups) != 1 || batch.rows != 33 {
+        return Error("mixed row/group count")
+    }
+    for i in 0u64 .. batch.rows {
+        if !same_cell(batch.columns[0][i], expect[i]) {
+            return Error("compressed mixed row \(i)")
         }
     }
     Ok(())

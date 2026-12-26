@@ -1298,7 +1298,7 @@ fn decode_morsel_stage2(
     l: Limits,
     work_init: u64,
     mut zr: ZstdReuse,
-) -> Result[(List[ColBuf], Bytes, u64, u64), Fault] {
+) -> Result[(List[ColBuf], u64, u64), Fault] {
     let mut budget = l.group_bytes
     let mut work = work_init
     let use_mask = kept < rows
@@ -1333,7 +1333,7 @@ fn decode_morsel_stage2(
         )?
         list.push(mut cols, take cb)
     }
-    Ok((take cols, take local_mask, l.group_bytes - budget, work_init - work))
+    Ok((take cols, l.group_bytes - budget, work_init - work))
 }
 
 fn decode_staged_with_index(
@@ -1599,6 +1599,38 @@ pub type ColumnLayout: key =
     | VarLayout
     | DictVarLayout
 
+type RowSelection: shareable + cross {
+    mask: Bytes,
+    kept: u64,
+    sparse: List[u64],
+}
+
+fn row_selection(take mask: Bytes, kept: u64) -> Shared[RowSelection] {
+    let n = list.len(mask)
+    let mut sparse: List[u64] = list.new()
+    if kept > 0 && kept <= n / 4 {
+        list.reserve(mut sparse, kept)
+        let mut r = 0u64
+        let ones: Simd[u8, 32] = simd.splat(1u8)
+        while n - r >= 32 {
+            let lanes: Simd[u8, 32] = list.lanes(mask, r)
+            let mut active = simd.bitmask(simd.eq(lanes, ones))
+            while active != 0u64 {
+                list.push(mut sparse, r + int.widen(int.trailing_zeros(active)))
+                active &= active - 1
+            }
+            r += 32
+        }
+        while r < n {
+            if mask[r] != 0u8 {
+                list.push(mut sparse, r)
+            }
+            r += 1
+        }
+    }
+    shared.new(RowSelection(mask: take mask, kept, sparse: take sparse))
+}
+
 /// One decoded row group (or intra-row-group column morsel) in native columnar
 /// layout with zero-copy access.
 pub opaque type ColumnGroup {
@@ -1607,7 +1639,7 @@ pub opaque type ColumnGroup {
     all_pass: bool,
     is_first_morsel: bool,
     col_indices: List[u64],
-    row_mask: Bytes,
+    selection: Shared[RowSelection],
     fields: List[Field],
     cols: List[ColBuf],
     empty_bytes: Bytes,
@@ -1646,32 +1678,13 @@ pub fn group_col_indices(g: ColumnGroup) -> View[List[u64]] in g {
 
 /// Number of surviving rows in `g` after row-level filtering.
 pub fn group_surviving_rows(g: ColumnGroup) -> u64 {
-    if g.all_pass {
-        return g.rows
-    }
-    let mask = group_row_mask(g)
-    let n = list.len(mask)
-    let mut total = 0u64
-    let mut r = 0u64
-    while r + 8 <= n {
-        let w: u64 = list.word_le(mask, r)
-        if w != 0u64 {
-            // Mask bytes are 0u8 or 1u8; sum all 8 bytes via SWAR multiply.
-            total += int.wrapping_mul(w, 0x0101010101010101u64) >> 56
-        }
-        r += 8
-    }
-    while r < n {
-        total += int.widen(mask[r])
-        r += 1
-    }
-    total
+    g.selection.kept
 }
 
 /// Row-level filter mask: empty when `group_all_pass(g)` is true, otherwise
 /// `group_rows(g)` bytes (`1u8` surviving, `0u8` filtered out).
 pub fn group_row_mask(g: ColumnGroup) -> View[Bytes] in g {
-    list.slice(g.row_mask, 0, list.len(g.row_mask))
+    list.slice(g.selection.mask, 0, list.len(g.selection.mask))
 }
 
 /// Projected column fields of `g` in `Plan.columns` order.
@@ -1716,7 +1729,7 @@ pub fn col_raw_bytes(g: ColumnGroup, col: u64) -> View[Bytes] in g {
     }
 }
 
-/// Validity mask of column `col`: empty for required columns (or dictionary
+/// Validity mask of column `col`: empty for all-valid columns (or dictionary
 /// layouts `Dict32Layout`, `Dict64Layout`, `DictVarLayout`, where
 /// `0xffffffffu32` in `col_dict_ids` marks NULL), otherwise `rows` bytes
 /// (`1u8` valid, `0u8` NULL).
@@ -1786,11 +1799,46 @@ pub fn col_dict_counts(g: ColumnGroup, col: u64, mut counts: List[u64]) -> bool 
             list.fill(mut counts, dlen, 0u64)
             let rows = g.rows
             if g.all_pass {
-                for r in 0u64 .. rows {
+                let mut r = 0u64
+                if dlen <= 512 && rows >= 1024 {
+                    list.fill(mut counts, dlen * 3, 0u64)
+                    while rows - r >= 4 {
+                        let id0 = ids[r]
+                        if id0 != NULL_ID {
+                            counts[int.widen(id0)] += 1
+                        }
+                        let id1 = ids[r + 1]
+                        if id1 != NULL_ID {
+                            counts[dlen * 1 + int.widen(id1)] += 1
+                        }
+                        let id2 = ids[r + 2]
+                        if id2 != NULL_ID {
+                            counts[dlen * 2 + int.widen(id2)] += 1
+                        }
+                        let id3 = ids[r + 3]
+                        if id3 != NULL_ID {
+                            counts[dlen * 3 + int.widen(id3)] += 1
+                        }
+                        r += 4
+                    }
+                    for id in 0u64 .. dlen {
+                        let n = counts[id + dlen] + counts[id + 2 * dlen] + counts[id + 3 * dlen]
+                        counts[id] += n
+                    }
+                    list.truncate(mut counts, dlen)
+                }
+                while r < rows {
                     let id = ids[r]
                     if id != NULL_ID {
-                        let idx: u64 = int.widen(id)
-                        counts[idx] += 1
+                        counts[int.widen(id)] += 1
+                    }
+                    r += 1
+                }
+            } else if list.len(g.selection.sparse) != 0 {
+                for r in g.selection.sparse {
+                    let id = ids[r]
+                    if id != NULL_ID {
+                        counts[int.widen(id)] += 1
                     }
                 }
             } else {
@@ -2441,6 +2489,21 @@ pub fn col_agg_i64(g: ColumnGroup, col: u64) -> IntAgg {
                         }
                     }
                 }
+            } else if list.len(g.selection.sparse) > 0 {
+                for r in g.selection.sparse {
+                    if (!hv || valid[r] != 0u8) {
+                        count += 1
+                        let w: u32 = list.word_le(raw, r * 4)
+                        let v = signed32(w)
+                        sum = int.wrapping_add(sum, v)
+                        if v < mn {
+                            mn = v
+                        }
+                        if v > mx {
+                            mx = v
+                        }
+                    }
+                }
             } else {
                 let mut r = 0u64
                 while r + 8 <= rows {
@@ -2485,7 +2548,7 @@ pub fn col_agg_i64(g: ColumnGroup, col: u64) -> IntAgg {
         },
         BufDict32(dict, ids, _) => {
             let dlen = list.len(dict)
-            if dlen <= 8192 && dlen * 4 <= rows {
+            if dlen <= 8192 && dlen * 4 <= g.selection.kept {
                 let mut counts: List[u64] = list.with_capacity(dlen)
                 let _ = col_dict_counts(g, col, mut counts)
                 for id in 0u64 .. dlen {
@@ -2505,6 +2568,21 @@ pub fn col_agg_i64(g: ColumnGroup, col: u64) -> IntAgg {
                 }
             } else if all {
                 for r in 0u64 .. rows {
+                    let id = ids[r]
+                    if id != NULL_ID {
+                        count += 1
+                        let v = signed32(dict[int.widen(id)])
+                        sum = int.wrapping_add(sum, v)
+                        if v < mn {
+                            mn = v
+                        }
+                        if v > mx {
+                            mx = v
+                        }
+                    }
+                }
+            } else if list.len(g.selection.sparse) > 0 {
+                for r in g.selection.sparse {
                     let id = ids[r]
                     if id != NULL_ID {
                         count += 1
@@ -2594,6 +2672,21 @@ pub fn col_agg_i64(g: ColumnGroup, col: u64) -> IntAgg {
                         }
                     }
                 }
+            } else if list.len(g.selection.sparse) > 0 {
+                for r in g.selection.sparse {
+                    if (!hv || valid[r] != 0u8) {
+                        count += 1
+                        let w: u64 = list.word_le(raw, r * 8)
+                        let v: i64 = int.truncate(w)
+                        sum = int.wrapping_add(sum, v)
+                        if v < mn {
+                            mn = v
+                        }
+                        if v > mx {
+                            mx = v
+                        }
+                    }
+                }
             } else {
                 let mut r = 0u64
                 while r + 8 <= rows {
@@ -2638,7 +2731,7 @@ pub fn col_agg_i64(g: ColumnGroup, col: u64) -> IntAgg {
         },
         BufDict64(dict, ids, _) => {
             let dlen = list.len(dict)
-            if dlen <= 8192 && dlen * 4 <= rows {
+            if dlen <= 8192 && dlen * 4 <= g.selection.kept {
                 let mut counts: List[u64] = list.with_capacity(dlen)
                 let _ = col_dict_counts(g, col, mut counts)
                 for id in 0u64 .. dlen {
@@ -2658,6 +2751,21 @@ pub fn col_agg_i64(g: ColumnGroup, col: u64) -> IntAgg {
                 }
             } else if all {
                 for r in 0u64 .. rows {
+                    let id = ids[r]
+                    if id != NULL_ID {
+                        count += 1
+                        let v: i64 = int.truncate(dict[int.widen(id)])
+                        sum = int.wrapping_add(sum, v)
+                        if v < mn {
+                            mn = v
+                        }
+                        if v > mx {
+                            mx = v
+                        }
+                    }
+                }
+            } else if list.len(g.selection.sparse) > 0 {
+                for r in g.selection.sparse {
                     let id = ids[r]
                     if id != NULL_ID {
                         count += 1
@@ -2783,6 +2891,21 @@ pub fn col_agg_u64(g: ColumnGroup, col: u64) -> UintAgg {
                         }
                     }
                 }
+            } else if list.len(g.selection.sparse) > 0 {
+                for r in g.selection.sparse {
+                    if (!hv || valid[r] != 0u8) {
+                        count += 1
+                        let w: u32 = list.word_le(raw, r * 4)
+                        let v: u64 = int.widen(w)
+                        sum = int.wrapping_add(sum, v)
+                        if v < mn {
+                            mn = v
+                        }
+                        if v > mx {
+                            mx = v
+                        }
+                    }
+                }
             } else {
                 let mut r = 0u64
                 while r + 8 <= rows {
@@ -2827,7 +2950,7 @@ pub fn col_agg_u64(g: ColumnGroup, col: u64) -> UintAgg {
         },
         BufDict32(dict, ids, _) => {
             let dlen = list.len(dict)
-            if dlen <= 8192 && dlen * 4 <= rows {
+            if dlen <= 8192 && dlen * 4 <= g.selection.kept {
                 let mut counts: List[u64] = list.with_capacity(dlen)
                 let _ = col_dict_counts(g, col, mut counts)
                 for id in 0u64 .. dlen {
@@ -2846,6 +2969,21 @@ pub fn col_agg_u64(g: ColumnGroup, col: u64) -> UintAgg {
                 }
             } else if all {
                 for r in 0u64 .. rows {
+                    let id = ids[r]
+                    if id != NULL_ID {
+                        count += 1
+                        let v: u64 = int.widen(dict[int.widen(id)])
+                        sum = int.wrapping_add(sum, v)
+                        if v < mn {
+                            mn = v
+                        }
+                        if v > mx {
+                            mx = v
+                        }
+                    }
+                }
+            } else if list.len(g.selection.sparse) > 0 {
+                for r in g.selection.sparse {
                     let id = ids[r]
                     if id != NULL_ID {
                         count += 1
@@ -2933,6 +3071,20 @@ pub fn col_agg_u64(g: ColumnGroup, col: u64) -> UintAgg {
                         }
                     }
                 }
+            } else if list.len(g.selection.sparse) > 0 {
+                for r in g.selection.sparse {
+                    if (!hv || valid[r] != 0u8) {
+                        count += 1
+                        let v: u64 = list.word_le(raw, r * 8)
+                        sum = int.wrapping_add(sum, v)
+                        if v < mn {
+                            mn = v
+                        }
+                        if v > mx {
+                            mx = v
+                        }
+                    }
+                }
             } else {
                 let mut r = 0u64
                 while r + 8 <= rows {
@@ -2975,7 +3127,7 @@ pub fn col_agg_u64(g: ColumnGroup, col: u64) -> UintAgg {
         },
         BufDict64(dict, ids, _) => {
             let dlen = list.len(dict)
-            if dlen <= 8192 && dlen * 4 <= rows {
+            if dlen <= 8192 && dlen * 4 <= g.selection.kept {
                 let mut counts: List[u64] = list.with_capacity(dlen)
                 let _ = col_dict_counts(g, col, mut counts)
                 for id in 0u64 .. dlen {
@@ -2994,6 +3146,21 @@ pub fn col_agg_u64(g: ColumnGroup, col: u64) -> UintAgg {
                 }
             } else if all {
                 for r in 0u64 .. rows {
+                    let id = ids[r]
+                    if id != NULL_ID {
+                        count += 1
+                        let v = dict[int.widen(id)]
+                        sum = int.wrapping_add(sum, v)
+                        if v < mn {
+                            mn = v
+                        }
+                        if v > mx {
+                            mx = v
+                        }
+                    }
+                }
+            } else if list.len(g.selection.sparse) > 0 {
+                for r in g.selection.sparse {
                     let id = ids[r]
                     if id != NULL_ID {
                         count += 1
@@ -3241,7 +3408,7 @@ pub fn col_agg_var(g: ColumnGroup, col: u64) -> VarAgg {
             } else {
                 0u64
             }
-            if dlen <= 8192 && dlen * 4 <= rows {
+            if dlen <= 8192 && dlen * 4 <= g.selection.kept {
                 let mut counts: List[u64] = list.with_capacity(dlen)
                 let _ = col_dict_counts(g, col, mut counts)
                 for id in 0u64 .. dlen {
@@ -4474,13 +4641,18 @@ fn make_column_group(
         list.push(mut proj_fields, clone(fields[k]))
         list.push(mut col_indices, k)
     }
+    let kept = if all_pass {
+        rows
+    } else {
+        list.count_byte(row_mask, 0, rows, 1u8)
+    }
     Ok(ColumnGroup(
         group,
         rows,
         all_pass,
         is_first_morsel: true,
         col_indices: take col_indices,
-        row_mask: take row_mask,
+        selection: row_selection(take row_mask, kept),
         fields: take proj_fields,
         cols: take cols,
         empty_bytes: list.new(),
@@ -4497,7 +4669,7 @@ fn make_column_morsel(
     take col_indices: List[u64],
     take fields: List[Field],
     take cols: List[ColBuf],
-    take row_mask: Bytes,
+    take selection: Shared[RowSelection],
 ) -> ColumnGroup {
     ColumnGroup(
         group,
@@ -4505,7 +4677,7 @@ fn make_column_morsel(
         all_pass,
         is_first_morsel,
         col_indices: take col_indices,
-        row_mask: take row_mask,
+        selection: take selection,
         fields: take fields,
         cols: take cols,
         empty_bytes: list.new(),

@@ -2395,7 +2395,7 @@ type FoldPoolReq[
         Shared[C],
         fn(ColumnGroup, C) -> A,
         Shared[List[u64]],
-        Shared[Bytes],
+        Shared[RowSelection],
         u64,
     )
 
@@ -2405,7 +2405,7 @@ type FoldPoolRes[
 ]: cross =
     FoldPoolReady(u64, Client[FoldPoolReq[C, A]])
     | FoldPoolMorselOk(u64, u64, u64, A, u64, u64)
-    | FoldPoolStage1Ok(u64, u64, A, u64, u64, u64, Shared[Bytes], Shared[Bytes])
+    | FoldPoolStage1Ok(u64, u64, A, u64, u64, u64, Shared[RowSelection], Shared[Bytes])
     | FoldPoolErr(u64, u64, FaultMsg)
     | FoldPoolDown(u64, Option[FaultMsg])
 
@@ -2550,7 +2550,7 @@ fn fold_pool_worker[C: shareable + cross, A: cross](take init: FoldPoolInit[C, A
                             take col_indices,
                             take mfields,
                             take cols,
-                            list.new(),
+                            row_selection(list.new(), grp_sh.rows),
                         )
                         let acc = fold_fn(cg, ctx_sh)
                         if let Error(
@@ -2610,7 +2610,7 @@ fn fold_pool_worker[C: shareable + cross, A: cross](take init: FoldPoolInit[C, A
                                     grp_sh.rows,
                                     0u64,
                                     0u64,
-                                    shared.new(take empty_mask),
+                                    row_selection(take empty_mask, grp_sh.rows),
                                     shared.new(take all_done),
                                 ),
                             )
@@ -2646,21 +2646,6 @@ fn fold_pool_worker[C: shareable + cross, A: cross](take init: FoldPoolInit[C, A
                     ) => {
                         let used_budget = umeta.limits.group_bytes - rem_budget
                         let used_work = grp_sh.work - rem_work
-                        let mut has_rem = false
-                        if kept > 0 {
-                            for b in decoded_flags {
-                                if b == 0u8 {
-                                    has_rem = true
-                                    break
-                                }
-                            }
-                        }
-                        let mask_sh = if has_rem && kept < grp_sh.rows {
-                            shared.new(clone(row_mask))
-                        } else {
-                            let empty_mask: Bytes = list.new()
-                            shared.new(take empty_mask)
-                        }
                         let mut mfields: List[Field] = list.with_capacity(list.len(proj_slots))
                         for c in proj_slots {
                             list.push(mut mfields, clone(umeta.fields[c]))
@@ -2671,6 +2656,7 @@ fn fold_pool_worker[C: shareable + cross, A: cross](take init: FoldPoolInit[C, A
                         } else {
                             take row_mask
                         }
+                        let mask_sh = row_selection(take cg_mask, kept)
                         let cg = make_column_morsel(
                             grp_sh.group_idx,
                             grp_sh.rows,
@@ -2679,7 +2665,7 @@ fn fold_pool_worker[C: shareable + cross, A: cross](take init: FoldPoolInit[C, A
                             take proj_slots,
                             take mfields,
                             take proj_cols,
-                            take cg_mask,
+                            shared.share(mask_sh),
                         )
                         let acc = fold_fn(cg, ctx_sh)
                         if let Error(
@@ -2736,13 +2722,13 @@ fn fold_pool_worker[C: shareable + cross, A: cross](take init: FoldPoolInit[C, A
                     umeta.kinds,
                     slots_sh,
                     grp_sh.rows,
-                    mask_sh,
+                    mask_sh.mask,
                     kept,
                     umeta.limits,
                     grp_sh.work,
                     mut zr,
                 ) {
-                    Ok((take cols, take local_mask, used_budget, used_work)) => {
+                    Ok((take cols, used_budget, used_work)) => {
                         let nc = list.len(slots_sh)
                         let mut col_indices: List[u64] = list.with_capacity(nc)
                         let mut mfields: List[Field] = list.with_capacity(nc)
@@ -2759,7 +2745,7 @@ fn fold_pool_worker[C: shareable + cross, A: cross](take init: FoldPoolInit[C, A
                             take col_indices,
                             take mfields,
                             take cols,
-                            take local_mask,
+                            take mask_sh,
                         )
                         let acc = fold_fn(cg, ctx_sh)
                         if let Error(
@@ -2960,7 +2946,7 @@ type FoldStage2Job {
     pidx: u64,
     sidx: u64,
     slots: Shared[List[u64]],
-    mask: Shared[Bytes],
+    mask: Shared[RowSelection],
     kept: u64,
 }
 
