@@ -425,7 +425,12 @@ fn group_texts(g: ColumnGroup, _ctx: u64) -> List[String] {
                 match kind {
                     Float => Real(float.widen(float.from_bits32(w))),
                     Uint(_) => Unsigned(int.widen(w)),
-                    _ => {
+                    parquet.Bool
+                        | parquet.Int(..)
+                        | parquet.Double
+                        | parquet.Text
+                        | parquet.Blob
+                        | parquet.Micros => {
                         let s: i32 = int.truncate(w)
                         Signed(int.widen(s))
                     },
@@ -438,7 +443,12 @@ fn group_texts(g: ColumnGroup, _ctx: u64) -> List[String] {
                 match kind {
                     Float => Real(float.widen(float.from_bits32(w))),
                     Uint(_) => Unsigned(int.widen(w)),
-                    _ => {
+                    parquet.Bool
+                        | parquet.Int(..)
+                        | parquet.Double
+                        | parquet.Text
+                        | parquet.Blob
+                        | parquet.Micros => {
                         let s: i32 = int.truncate(w)
                         Signed(int.widen(s))
                     },
@@ -449,7 +459,12 @@ fn group_texts(g: ColumnGroup, _ctx: u64) -> List[String] {
                 match kind {
                     Double => Real(float.from_bits64(w)),
                     Uint(_) => Unsigned(w),
-                    _ => Signed(int.truncate(w)),
+                    parquet.Bool
+                        | parquet.Int(..)
+                        | parquet.Float
+                        | parquet.Text
+                        | parquet.Blob
+                        | parquet.Micros => Signed(int.truncate(w)),
                 }
             },
             Dict64Layout => if ids[r] == 0xffffffff {
@@ -459,7 +474,12 @@ fn group_texts(g: ColumnGroup, _ctx: u64) -> List[String] {
                 match kind {
                     Double => Real(float.from_bits64(w)),
                     Uint(_) => Unsigned(w),
-                    _ => Signed(int.truncate(w)),
+                    parquet.Bool
+                        | parquet.Int(..)
+                        | parquet.Float
+                        | parquet.Text
+                        | parquet.Blob
+                        | parquet.Micros => Signed(int.truncate(w)),
                 }
             },
             VarLayout => var_cell(g, r),
@@ -492,7 +512,19 @@ fn reason(f: Fault) -> String {
         Truncated => "truncated",
         Over(w) => "over \(w)",
         NoColumn(w) => "no column \(w)",
-        _ => "another fault",
+        parquet.NotParquet
+            | parquet.MissingRange(..)
+            | parquet.MissingColumn(..)
+            | parquet.Incompatible(..)
+            | parquet.Nullability(..)
+            | parquet.Narrowing(..)
+            | parquet.UnexpectedNull(..)
+            | parquet.OutOfRange(..)
+            | parquet.Partial(..)
+            | parquet.Predicate(..)
+            | parquet.Shape(..)
+            | parquet.Rejected(..)
+            | parquet.Decode => "another fault",
     }
 }
 

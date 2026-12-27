@@ -86,7 +86,29 @@ fn read_mapped_cells(data: Bytes, skip: Option[String]) -> Result[List[List[Cell
             list.push(mut one, string.from(c))
             match plan(f, Query(columns: Some(one), groups: None, filter: None)) {
                 Error(Unsupported(_)) => {},
-                _ => return Error(Corrupt(string.from("the shielded column was not Unsupported"))),
+                Ok(..)
+                    | Error(
+                        parquet.NotParquet
+                            | parquet.Truncated
+                            | parquet.Corrupt(..)
+                            | parquet.Unsupported(..)
+                            | parquet.Over(..)
+                            | parquet.MissingRange(..)
+                            | parquet.NoColumn(..)
+                            | parquet.MissingColumn(..)
+                            | parquet.Incompatible(..)
+                            | parquet.Nullability(..)
+                            | parquet.Narrowing(..)
+                            | parquet.UnexpectedNull(..)
+                            | parquet.OutOfRange(..)
+                            | parquet.Partial(..)
+                            | parquet.Predicate(..)
+                            | parquet.Shape(..)
+                            | parquet.Rejected(..)
+                            | parquet.Decode,
+                    ) => return Error(Corrupt(string.from(
+                    "the shielded column was not Unsupported",
+                ))),
             }
         },
         None => {},
@@ -149,7 +171,13 @@ fn check_bad_row(d: Dir, r: BadRow) -> Result[(), String] waits {
                     match cell {
                         Unsigned(0) => {},
                         Signed(0) => {},
-                        _ => {
+                        parquet.Missing
+                            | parquet.Flag(..)
+                            | parquet.Signed(..)
+                            | parquet.Unsigned(..)
+                            | parquet.Real(..)
+                            | parquet.Chars(..)
+                            | parquet.Octets(..) => {
                             string.push(mut what, "a value is not 0")
                             return Error(what)
                         },
@@ -174,7 +202,22 @@ fn check_bad_row(d: Dir, r: BadRow) -> Result[(), String] waits {
                             && list.len(v) == len
                             && std.crc32.hash(v) == crc
                     },
-                    _ => false,
+                    (
+                        parquet.Missing
+                            | parquet.Flag(..)
+                            | parquet.Signed(..)
+                            | parquet.Unsigned(..)
+                            | parquet.Real(..)
+                            | parquet.Chars(..)
+                            | parquet.Octets(..),
+                        parquet.Missing
+                            | parquet.Flag(..)
+                            | parquet.Signed(..)
+                            | parquet.Unsigned(..)
+                            | parquet.Real(..)
+                            | parquet.Chars(..)
+                            | parquet.Octets(..)
+                    ) => false,
                 }
                 if ok {
                     Ok(())

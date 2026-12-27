@@ -585,7 +585,7 @@ fn drain_gen_write_down(rx: Inbox[GenWriteRes], target_w: u64) -> Fault waits {
                     return worker_down_fault(take opt)
                 }
             },
-            Ok(_) => (),
+            Ok(parquet.GenWriteReady(..) | parquet.GenWriteOk(..) | parquet.GenWriteErr(..)) => (),
             Error(e) => return inbox_err_fault(e),
         }
     }
@@ -812,7 +812,7 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
                     startup_seen[w] = true
                     startup_done += 1
                 },
-                Ok(_) => (),
+                Ok(parquet.GenWriteOk(..) | parquet.GenWriteErr(..)) => (),
                 Error(e) => {
                     failed = Some(inbox_err_fault(e))
                     break
@@ -917,7 +917,7 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
                             failed = Some(inbox_err_fault(Capacity(k)))
                             break
                         },
-                        Error(_) => break,
+                        Error(Empty | Closed) => break,
                     }
                 }
                 if option.is_some(failed) {
@@ -1373,7 +1373,14 @@ pub fn writer_parallel(
         match col.kind {
             Int(bits) if !valid_width(bits) => return Error(Width(clone(col.name))),
             Uint(bits) if !valid_width(bits) => return Error(Width(clone(col.name))),
-            _ => (),
+            parquet.Bool
+                | parquet.Int(..)
+                | parquet.Uint(..)
+                | parquet.Float
+                | parquet.Double
+                | parquet.Text
+                | parquet.Blob
+                | parquet.Micros => (),
         }
         let _ = map.insert(mut names, clone(col.name), true)
         list.push(mut cols, new_col_data(col.kind))
@@ -1501,7 +1508,7 @@ pub fn writer_parallel(
                         startup_seen[w] = true
                         startup_done += 1
                     },
-                    Ok(_) => (),
+                    Ok(parquet.ColWriteDone(..)) => (),
                     Error(_) => {
                         startup_err = true
                         break
@@ -1613,7 +1620,7 @@ fn poll_parallel_writer(mut w: ParallelWriter) {
                         err_msg = Some(string.from("parallel writer coordinator memory exceeded"))
                         break
                     },
-                    Error(_) => break,
+                    Error(Empty | Closed) => break,
                 }
             }
         }
@@ -1780,7 +1787,12 @@ pub fn push_i64_parallel(mut w: ParallelWriter, v: i64) waits {
                     col_push_64(mut w.cols[idx], nullable, bits_val)
                     8u64
                 },
-                _ => fail("push_i64 requires a signed integer column"),
+                parquet.Bool
+                    | parquet.Uint(..)
+                    | parquet.Float
+                    | parquet.Double
+                    | parquet.Text
+                    | parquet.Blob => fail("push_i64 requires a signed integer column"),
             }
             advance_cursor_parallel(mut w, size)
         },
@@ -1807,7 +1819,13 @@ pub fn push_u64_parallel(mut w: ParallelWriter, v: u64) waits {
                         8u64
                     }
                 },
-                _ => fail("push_u64 requires an unsigned integer column"),
+                parquet.Bool
+                    | parquet.Int(..)
+                    | parquet.Float
+                    | parquet.Double
+                    | parquet.Text
+                    | parquet.Blob
+                    | parquet.Micros => fail("push_u64 requires an unsigned integer column"),
             }
             advance_cursor_parallel(mut w, size)
         },
@@ -1910,7 +1928,13 @@ pub fn push_cells_parallel(mut w: ParallelWriter, cells: List[Cell]) waits {
             Unsigned(x) => push_u64_parallel(mut w, x),
             Real(x) => match w.columns[w.cursor].kind {
                 Float => push_f32_parallel(mut w, float.narrow(x)),
-                _ => push_f64_parallel(mut w, x),
+                parquet.Bool
+                    | parquet.Int(..)
+                    | parquet.Uint(..)
+                    | parquet.Double
+                    | parquet.Text
+                    | parquet.Blob
+                    | parquet.Micros => push_f64_parallel(mut w, x),
             },
             Chars(x) => push_text_parallel(mut w, x),
             Octets(x) => push_bytes_parallel(mut w, x),
@@ -2901,7 +2925,7 @@ fn drain_fold_down[A: cross](rx: Inbox[FoldRes[A]], target_w: u64) -> Fault wait
                     return worker_down_fault(take opt)
                 }
             },
-            Ok(_) => (),
+            Ok(parquet.FoldReady(..) | parquet.FoldOk(..) | parquet.FoldErr(..)) => (),
             Error(e) => return inbox_err_fault(e),
         }
     }
@@ -3259,7 +3283,7 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
                     startup_seen[w] = true
                     startup_done += 1
                 },
-                Ok(_) => (),
+                Ok(parquet.FoldOk(..) | parquet.FoldErr(..)) => (),
                 Error(e) => {
                     fatal_err = Some(inbox_err_fault(e))
                     break
@@ -3369,7 +3393,7 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
                             fatal_err = Some(inbox_err_fault(Capacity(k)))
                             break
                         },
-                        Error(_) => break,
+                        Error(Empty | Closed) => break,
                     }
                 }
             }
@@ -3421,7 +3445,7 @@ fn drain_wire_down(rx: Inbox[WireRes], target_w: u64) -> Fault waits {
                     return worker_down_fault(take opt)
                 }
             },
-            Ok(_) => (),
+            Ok(parquet.WireReady(..) | parquet.WireOk(..) | parquet.WireErr(..)) => (),
             Error(e) => return inbox_err_fault(e),
         }
     }
@@ -3713,7 +3737,7 @@ pub fn read_rows_parallel[T: codec](
                     startup_seen[w] = true
                     startup_done += 1
                 },
-                Ok(_) => (),
+                Ok(parquet.WireOk(..) | parquet.WireErr(..)) => (),
                 Error(e) => {
                     failed = Some(inbox_err_fault(e))
                     break
@@ -3836,7 +3860,7 @@ pub fn read_rows_parallel[T: codec](
                             failed = Some(inbox_err_fault(Capacity(k)))
                             break
                         },
-                        Error(_) => break,
+                        Error(Empty | Closed) => break,
                     }
                 }
                 if option.is_some(failed) {
@@ -3935,7 +3959,7 @@ fn drain_batch_down(rx: Inbox[BatchRes], target_w: u64) -> Fault waits {
                     return worker_down_fault(take opt)
                 }
             },
-            Ok(_) => (),
+            Ok(parquet.BatchReady(..) | parquet.BatchOk(..) | parquet.BatchErr(..)) => (),
             Error(e) => return inbox_err_fault(e),
         }
     }
@@ -4136,7 +4160,7 @@ pub fn read_groups_parallel(
                     startup_seen[w] = true
                     startup_done += 1
                 },
-                Ok(_) => (),
+                Ok(parquet.BatchOk(..) | parquet.BatchErr(..)) => (),
                 Error(e) => {
                     failed = Some(inbox_err_fault(e))
                     break
@@ -4259,7 +4283,7 @@ pub fn read_groups_parallel(
                             failed = Some(inbox_err_fault(Capacity(k)))
                             break
                         },
-                        Error(_) => break,
+                        Error(Empty | Closed) => break,
                     }
                 }
                 if option.is_some(failed) {
@@ -4440,7 +4464,14 @@ pub fn write_column_groups_parallel[C: shareable + cross](
         match col.kind {
             Int(bits) if !valid_width(bits) => return Error(Rejected(Width(clone(col.name)))),
             Uint(bits) if !valid_width(bits) => return Error(Rejected(Width(clone(col.name)))),
-            _ => (),
+            parquet.Bool
+                | parquet.Int(..)
+                | parquet.Uint(..)
+                | parquet.Float
+                | parquet.Double
+                | parquet.Text
+                | parquet.Blob
+                | parquet.Micros => (),
         }
         let _ = map.insert(mut names, clone(col.name), true)
     }
@@ -4527,7 +4558,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                     startup_seen[w] = true
                     startup_done += 1
                 },
-                Ok(_) => (),
+                Ok(parquet.GenWriteOk(..) | parquet.GenWriteErr(..)) => (),
                 Error(e) => {
                     failed = Some(inbox_err_fault(e))
                     break
@@ -4632,7 +4663,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                             failed = Some(inbox_err_fault(Capacity(k)))
                             break
                         },
-                        Error(_) => break,
+                        Error(Empty | Closed) => break,
                     }
                 }
                 if option.is_some(failed) {
@@ -5008,7 +5039,7 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
                     startup_seen[w] = true
                     startup_done += 1
                 },
-                Ok(_) => (),
+                Ok(parquet.FoldOk(..) | parquet.FoldErr(..)) => (),
                 Error(e) => {
                     fatal_err = Some(inbox_err_fault(e))
                     break
@@ -5118,7 +5149,7 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
                             fatal_err = Some(inbox_err_fault(Capacity(k)))
                             break
                         },
-                        Error(_) => break,
+                        Error(Empty | Closed) => break,
                     }
                 }
             }

@@ -520,7 +520,27 @@ pub fn columnar_validation_and_error_propagation(tasks: Tasks) -> Result[(), Str
     // 1. Column count mismatch
     match write_columns(schema2, Uncompressed, 64, list.new(), [Int32Col([1i32], list.new())]) {
         Error(Shape(_)) => (),
-        _ => return Error("expected Shape for column count mismatch"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Shape for column count mismatch"),
     }
     // 2. Kind mismatch
     match write_columns(
@@ -531,7 +551,27 @@ pub fn columnar_validation_and_error_propagation(tasks: Tasks) -> Result[(), Str
         [Int64Col([1i64], list.new()), BoolCol([1u8], list.new())],
     ) {
         Error(Shape(_)) => (),
-        _ => return Error("expected Shape for kind mismatch"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Shape for kind mismatch"),
     }
     // 3. Row count mismatch across columns
     match write_columns(
@@ -542,7 +582,27 @@ pub fn columnar_validation_and_error_propagation(tasks: Tasks) -> Result[(), Str
         [Int32Col([1i32, 2i32], list.new()), BoolCol([1u8], list.new())],
     ) {
         Error(Shape(_)) => (),
-        _ => return Error("expected Shape for row count mismatch"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Shape for row count mismatch"),
     }
     // 4. Invalid valid length
     match write_columns(
@@ -553,7 +613,27 @@ pub fn columnar_validation_and_error_propagation(tasks: Tasks) -> Result[(), Str
         [Int32Col([1i32, 2i32], list.new()), BoolCol([1u8, 0u8], [1u8])],
     ) {
         Error(Shape(_)) => (),
-        _ => return Error("expected Shape for valid length mismatch"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Shape for valid length mismatch"),
     }
     // 5. Invalid valid byte (2u8)
     match write_columns(
@@ -564,7 +644,27 @@ pub fn columnar_validation_and_error_propagation(tasks: Tasks) -> Result[(), Str
         [Int32Col([1i32], list.new()), BoolCol([1u8], [2u8])],
     ) {
         Error(Shape(_)) => (),
-        _ => return Error("expected Shape for invalid valid byte"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Shape for invalid valid byte"),
     }
     // 6. Null on non-nullable column
     match write_columns(
@@ -575,7 +675,27 @@ pub fn columnar_validation_and_error_propagation(tasks: Tasks) -> Result[(), Str
         [Int32Col([1i32], [0u8]), BoolCol([1u8], [1u8])],
     ) {
         Error(Shape(_)) => (),
-        _ => return Error("expected Shape for null on non-nullable column"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Shape for null on non-nullable column"),
     }
     // 7. Invalid bool byte (2u8)
     match write_columns(
@@ -586,7 +706,27 @@ pub fn columnar_validation_and_error_propagation(tasks: Tasks) -> Result[(), Str
         [Int32Col([1i32], list.new()), BoolCol([2u8], [1u8])],
     ) {
         Error(Shape(_)) => (),
-        _ => return Error("expected Shape for invalid bool byte"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Shape for invalid bool byte"),
     }
     // 8. TextCol non-monotonic offsets and UTF-8 boundary split
     let tschema: List[Column] = [Column(name: "t", kind: Text, nullable: false)]
@@ -598,7 +738,27 @@ pub fn columnar_validation_and_error_propagation(tasks: Tasks) -> Result[(), Str
         [TextCol(string.from("abcd"), [0u64, 3u64, 2u64], list.new())],
     ) {
         Error(Shape(_)) => (),
-        _ => return Error("expected Shape for non-monotonic TextCol offsets"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Shape for non-monotonic TextCol offsets"),
     }
     // "é" is 2 UTF-8 bytes (0xc3, 0xa9); offset 1 splits the sequence.
     match write_columns(
@@ -609,14 +769,54 @@ pub fn columnar_validation_and_error_propagation(tasks: Tasks) -> Result[(), Str
         [TextCol(string.from("é"), [0u64, 1u64, 2u64], list.new())],
     ) {
         Error(Shape(_)) => (),
-        _ => return Error("expected Shape for UTF-8 split offset"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Shape for UTF-8 split offset"),
     }
     // 9. push_column_group inside an open row fails with Shape.
     let mut w = writer(clone(schema2), Uncompressed, 64) ?=> |_| "rowopen writer"
     push_i64(mut w, 42i64)
     match push_column_group(mut w, [Int32Col([1i32], list.new()), BoolCol([1u8], list.new())]) {
         Error(Shape(reason)) if reason == "push_column_group inside a row" => (),
-        _ => return Error("expected Shape from push_column_group inside open row"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Shape from push_column_group inside open row"),
     }
     // 10. Worker failure in write_column_groups_parallel propagates earliest group error.
     let mut junk: Bytes = list.new()
@@ -635,7 +835,27 @@ pub fn columnar_validation_and_error_propagation(tasks: Tasks) -> Result[(), Str
         },
     ) {
         Error(Shape(msg)) if msg == "col-boom-2" => (),
-        _ => return Error("expected Shape(col-boom-2) from write_column_groups_parallel"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Shape(col-boom-2) from write_column_groups_parallel"),
     }
     Ok(())
 }
@@ -918,7 +1138,27 @@ pub fn columnar_fold_reads_match_row_reads_full_proj_and_pred(
         col_fold_full_step,
     ) {
         Error(MissingRange(..)) => Ok(()),
-        _ => Error("expected MissingRange error from fold_column_groups_parallel"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => Error("expected MissingRange error from fold_column_groups_parallel"),
     }
 }
 
@@ -1297,7 +1537,11 @@ fn fold_big_plain_sum(cg: ColumnGroup, _ctx: u64) -> (u64, u64) {
                     sum = int.wrapping_add(sum, first)
                     sum = int.wrapping_add(sum, last)
                 },
-                _ => (),
+                parquet.BoolLayout
+                    | parquet.Fixed32Layout
+                    | parquet.Dict32Layout
+                    | parquet.VarLayout
+                    | parquet.DictVarLayout => (),
             }
         }
         c += 1
@@ -1530,7 +1774,27 @@ pub fn parallel_worker_death_never_deadlocks_and_reports_cause(
             return Error("unexpected Shape message on col worker crash: \(msg)")
         },
         Error(Decode) => return Error("col worker crash misreported as Fault::Decode"),
-        _ => return Error("expected Shape fault on col worker crash"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Shape fault on col worker crash"),
     }
 
     // 2. Worker Capacity OOM in write_column_groups_parallel (w=4, 8 groups, group 2 OOMs):
@@ -1554,7 +1818,27 @@ pub fn parallel_worker_death_never_deadlocks_and_reports_cause(
             return Error("unexpected Over message on worker OOM: \(msg)")
         },
         Error(Decode) => return Error("worker OOM misreported as Fault::Decode"),
-        _ => return Error("expected Over fault on worker OOM"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Over fault on worker OOM"),
     }
 
     // 3. Worker panic in write_groups_parallel (w=4, 8 groups, group 2 fails).
@@ -1577,7 +1861,27 @@ pub fn parallel_worker_death_never_deadlocks_and_reports_cause(
             return Error("unexpected Shape message on row worker crash: \(msg)")
         },
         Error(Decode) => return Error("row worker crash misreported as Fault::Decode"),
-        _ => return Error("expected Shape fault on row worker crash"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Shape fault on row worker crash"),
     }
 
     // 4. Worker panic in fold_column_groups_parallel and fold_rows_parallel (w=4, 6 groups).
@@ -1599,7 +1903,27 @@ pub fn parallel_worker_death_never_deadlocks_and_reports_cause(
             return Error("unexpected Shape message on col fold crash: \(msg)")
         },
         Error(Decode) => return Error("col fold crash misreported as Fault::Decode"),
-        _ => return Error("expected Shape fault on col fold crash"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Shape fault on col fold crash"),
     }
     let rd: Reader[ParRow] = reader(f, Exact) ?=> |_| "reader"
     let p_typed = plan(f, typed_query(rd, None, None)) ?=> |_| "plan typed"
@@ -1620,7 +1944,27 @@ pub fn parallel_worker_death_never_deadlocks_and_reports_cause(
             return Error("unexpected Shape message on row fold crash: \(msg)")
         },
         Error(Decode) => return Error("row fold crash misreported as Fault::Decode"),
-        _ => return Error("expected Shape fault on row fold crash"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Shape fault on row fold crash"),
     }
     Ok(())
 }

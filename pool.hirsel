@@ -22,7 +22,14 @@ fn validate_columns_schema(columns: List[Column]) -> Result[(), Fault] {
         match col.kind {
             Int(bits) if !valid_width(bits) => return Error(Rejected(Width(clone(col.name)))),
             Uint(bits) if !valid_width(bits) => return Error(Rejected(Width(clone(col.name)))),
-            _ => (),
+            parquet.Bool
+                | parquet.Int(..)
+                | parquet.Uint(..)
+                | parquet.Float
+                | parquet.Double
+                | parquet.Text
+                | parquet.Blob
+                | parquet.Micros => (),
         }
         let _ = map.insert(mut names, clone(col.name), true)
     }
@@ -921,7 +928,7 @@ fn drain_pool_down(rx: Inbox[PoolRes], target_w: u64) -> Fault waits {
                     return worker_down_fault(take opt)
                 }
             },
-            Ok(_) => (),
+            Ok(parquet.PoolReady(..) | parquet.PoolShardOk(..) | parquet.PoolErr(..)) => (),
             Error(e) => return inbox_err_fault(e),
         }
     }
@@ -1323,7 +1330,7 @@ pub fn open_parquet_pool_parallel(tasks: Tasks, workers: u64) -> Result[ParquetP
                 startup_seen[w] = true
                 startup_done += 1
             },
-            Ok(_) => (),
+            Ok(parquet.PoolShardOk(..) | parquet.PoolErr(..)) => (),
             Error(e) => {
                 failed = Some(inbox_err_fault(e))
                 break
@@ -1611,7 +1618,7 @@ fn pool_execute_write_tasks(
                     fatal_err = Some(inbox_err_fault(Capacity(k)))
                     break
                 },
-                Error(_) => break,
+                Error(Empty | Closed) => break,
             }
         }
         if option.is_some(fatal_err) {
@@ -2573,7 +2580,13 @@ fn drain_fold_pool_down[C: shareable + cross, A: cross](
                     return worker_down_fault(take opt)
                 }
             },
-            Ok(_) => (),
+            Ok(
+                parquet.FoldPoolReady(..)
+                    | parquet.FoldInflated(..)
+                    | parquet.FoldPoolMorselOk(..)
+                    | parquet.FoldPoolStage1Ok(..)
+                    | parquet.FoldPoolErr(..),
+            ) => (),
             Error(e) => return inbox_err_fault(e),
         }
     }
@@ -3048,7 +3061,12 @@ pub fn open_fold_pool_parallel[C: shareable + cross, A: cross](
                 startup_seen[w] = true
                 startup_done += 1
             },
-            Ok(_) => (),
+            Ok(
+                parquet.FoldInflated(..)
+                    | parquet.FoldPoolMorselOk(..)
+                    | parquet.FoldPoolStage1Ok(..)
+                    | parquet.FoldPoolErr(..),
+            ) => (),
             Error(e) => {
                 failed = Some(inbox_err_fault(e))
                 break
@@ -3280,7 +3298,15 @@ fn inflate_ranges[C: shareable + cross, A: cross](
                 pool.broken = true
                 return Error(inbox_err_fault(e))
             },
-            _ => {
+            Ok(
+                parquet.FoldPoolReady(..)
+                    | parquet.FoldInflated(..)
+                    | parquet.FoldPoolMorselOk(..)
+                    | parquet.FoldPoolStage1Ok(..)
+                    | parquet.FoldPoolErr(..)
+                    | parquet.FoldPoolDown(..),
+            )
+                | Error(..) => {
                 pool.broken = true
                 return Error(Decode)
             },
@@ -3844,7 +3870,7 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
                         fatal_err = Some(inbox_err_fault(Capacity(k)))
                         None
                     },
-                    Error(_) => None,
+                    Error(Empty | Closed) => None,
                 }
             }
             let Some(take m) = take msg else {

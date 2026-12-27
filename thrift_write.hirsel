@@ -163,7 +163,7 @@ fn logical(mut out: Bytes, mut parent: u8, k: Kind) {
         Uint(b) => (int_converted(b, false), 10, b, false),
         Text => (0, 1, 0, false),
         Micros => (10, 8, 0, false),
-        _ => {
+        parquet.Bool | parquet.Float | parquet.Double | parquet.Blob => {
             return
         },
     }

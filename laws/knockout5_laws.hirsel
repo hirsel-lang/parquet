@@ -1200,7 +1200,13 @@ fn k5_write_batches_via_writer(
                     Unsigned(v) => push_u64(mut w, v),
                     Real(v) => match k {
                         Float => push_f32(mut w, float.narrow(v)),
-                        _ => push_f64(mut w, v),
+                        parquet.Bool
+                            | parquet.Int(..)
+                            | parquet.Uint(..)
+                            | parquet.Double
+                            | parquet.Text
+                            | parquet.Blob
+                            | parquet.Micros => push_f64(mut w, v),
                     },
                     Chars(s) => push_text(mut w, s),
                     Octets(bs) => push_bytes(mut w, bs),
@@ -1541,7 +1547,27 @@ fn knockout5_direct_colbuf_transcode_oracle_and_exact_stats() -> Result[(), Stri
         ?=> |_| "fold narrow failed"
     match got_narrow[0] {
         Error(UnexpectedNull(_)) => (),
-        _ => return Error("push_decoded_group did not reject UnexpectedNull"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("push_decoded_group did not reject UnexpectedNull"),
     }
     let _ = narrow_cols
     Ok(())
@@ -1592,7 +1618,17 @@ fn k5_fold_morsel_step(g: ColumnGroup, _ctx: u64) -> K5MorselAcc {
                 let a = col_agg_var(g, k)
                 txt_bytes += a.total_bytes
             },
-            _ => (),
+            None
+                | Some(
+                    parquet.Bool
+                        | parquet.Int(..)
+                        | parquet.Uint(..)
+                        | parquet.Float
+                        | parquet.Double
+                        | parquet.Text
+                        | parquet.Blob
+                        | parquet.Micros,
+                ) => (),
         }
     }
     K5MorselAcc(
@@ -2093,7 +2129,27 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             },
         ) {
             Error(Shape(_)) => (),
-            _ => {
+            Ok(..)
+                | Error(
+                    parquet.NotParquet
+                        | parquet.Truncated
+                        | parquet.Corrupt(..)
+                        | parquet.Unsupported(..)
+                        | parquet.Over(..)
+                        | parquet.MissingRange(..)
+                        | parquet.NoColumn(..)
+                        | parquet.MissingColumn(..)
+                        | parquet.Incompatible(..)
+                        | parquet.Nullability(..)
+                        | parquet.Narrowing(..)
+                        | parquet.UnexpectedNull(..)
+                        | parquet.OutOfRange(..)
+                        | parquet.Partial(..)
+                        | parquet.Predicate(..)
+                        | parquet.Shape(..)
+                        | parquet.Rejected(..)
+                        | parquet.Decode,
+                ) => {
                 close_parquet_pool_parallel(take wpool)
                 return Error("ParquetPool batch_io did not reject short batch at w=\(w)")
             },
@@ -2135,7 +2191,27 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             },
         ) {
             Error(Over(_)) => (),
-            _ => {
+            Ok(..)
+                | Error(
+                    parquet.NotParquet
+                        | parquet.Truncated
+                        | parquet.Corrupt(..)
+                        | parquet.Unsupported(..)
+                        | parquet.Over(..)
+                        | parquet.MissingRange(..)
+                        | parquet.NoColumn(..)
+                        | parquet.MissingColumn(..)
+                        | parquet.Incompatible(..)
+                        | parquet.Nullability(..)
+                        | parquet.Narrowing(..)
+                        | parquet.UnexpectedNull(..)
+                        | parquet.OutOfRange(..)
+                        | parquet.Partial(..)
+                        | parquet.Predicate(..)
+                        | parquet.Shape(..)
+                        | parquet.Rejected(..)
+                        | parquet.Decode,
+                ) => {
                 close_parquet_pool_parallel(take wpool)
                 return Error("ParquetPool failed to enforce group_bytes limit at w=\(w)")
             },
@@ -2347,7 +2423,27 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             k5_fold_morsel_step,
         ) {
             Error(Shape(_)) => (),
-            _ => {
+            Ok(..)
+                | Error(
+                    parquet.NotParquet
+                        | parquet.Truncated
+                        | parquet.Corrupt(..)
+                        | parquet.Unsupported(..)
+                        | parquet.Over(..)
+                        | parquet.MissingRange(..)
+                        | parquet.NoColumn(..)
+                        | parquet.MissingColumn(..)
+                        | parquet.Incompatible(..)
+                        | parquet.Nullability(..)
+                        | parquet.Narrowing(..)
+                        | parquet.UnexpectedNull(..)
+                        | parquet.OutOfRange(..)
+                        | parquet.Partial(..)
+                        | parquet.Predicate(..)
+                        | parquet.Shape(..)
+                        | parquet.Rejected(..)
+                        | parquet.Decode,
+                ) => {
                 close_fold_pool_parallel(take fpool)
                 return Error("FoldPool batch_io did not reject short batch at w=\(w)")
             },
@@ -2365,7 +2461,27 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             k5_fold_morsel_step,
         ) {
             Error(Over(_)) => (),
-            _ => {
+            Ok(..)
+                | Error(
+                    parquet.NotParquet
+                        | parquet.Truncated
+                        | parquet.Corrupt(..)
+                        | parquet.Unsupported(..)
+                        | parquet.Over(..)
+                        | parquet.MissingRange(..)
+                        | parquet.NoColumn(..)
+                        | parquet.MissingColumn(..)
+                        | parquet.Incompatible(..)
+                        | parquet.Nullability(..)
+                        | parquet.Narrowing(..)
+                        | parquet.UnexpectedNull(..)
+                        | parquet.OutOfRange(..)
+                        | parquet.Partial(..)
+                        | parquet.Predicate(..)
+                        | parquet.Shape(..)
+                        | parquet.Rejected(..)
+                        | parquet.Decode,
+                ) => {
                 close_fold_pool_parallel(take fpool)
                 return Error("FoldPool failed to enforce group_bytes limit at w=\(w)")
             },

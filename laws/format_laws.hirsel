@@ -36,7 +36,27 @@ pub fn snappy_streams_decode_by_the_format() -> Result[(), String] {
     for plain in [11u64, 13u64] {
         match decompress_into(1, [12u8, 8], plain, mut out, mut zr) {
             Error(Corrupt(reason)) if reason == "snappy length differs from its page header" => (),
-            _ => return Error("page length must be checked before decoding the body"),
+            Ok(..)
+                | Error(
+                    parquet.NotParquet
+                        | parquet.Truncated
+                        | parquet.Corrupt(..)
+                        | parquet.Unsupported(..)
+                        | parquet.Over(..)
+                        | parquet.MissingRange(..)
+                        | parquet.NoColumn(..)
+                        | parquet.MissingColumn(..)
+                        | parquet.Incompatible(..)
+                        | parquet.Nullability(..)
+                        | parquet.Narrowing(..)
+                        | parquet.UnexpectedNull(..)
+                        | parquet.OutOfRange(..)
+                        | parquet.Partial(..)
+                        | parquet.Predicate(..)
+                        | parquet.Shape(..)
+                        | parquet.Rejected(..)
+                        | parquet.Decode,
+                ) => return Error("page length must be checked before decoding the body"),
         }
         if out != [17u8] {
             return Error("a refused page changed the output")
@@ -48,7 +68,27 @@ pub fn snappy_streams_decode_by_the_format() -> Result[(), String] {
     }
     match decompress_into(1, [4u8, 0, 0x61, 0x0a, 2, 0], 4, mut out, mut zr) {
         Error(Corrupt(reason)) if reason == "snappy copy offset" => (),
-        _ => return Error("copy reached into the preceding page"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("copy reached into the preceding page"),
     }
     // An offset past the output, an offset of zero, a declared length other
     // than the page's and a literal past the input are all refused.
@@ -117,7 +157,27 @@ pub fn compact_varints_preserve_bytes_and_cursor() -> Result[(), String] {
                 let mut at = 1u64
                 match read_varint(list.slice(wire, 0, cut), mut at) {
                     Error(Truncated) if at == cut => (),
-                    _ => return Error("width \(width) prefix at \(cut)"),
+                    Ok(..)
+                        | Error(
+                            parquet.NotParquet
+                                | parquet.Truncated
+                                | parquet.Corrupt(..)
+                                | parquet.Unsupported(..)
+                                | parquet.Over(..)
+                                | parquet.MissingRange(..)
+                                | parquet.NoColumn(..)
+                                | parquet.MissingColumn(..)
+                                | parquet.Incompatible(..)
+                                | parquet.Nullability(..)
+                                | parquet.Narrowing(..)
+                                | parquet.UnexpectedNull(..)
+                                | parquet.OutOfRange(..)
+                                | parquet.Partial(..)
+                                | parquet.Predicate(..)
+                                | parquet.Shape(..)
+                                | parquet.Rejected(..)
+                                | parquet.Decode,
+                        ) => return Error("width \(width) prefix at \(cut)"),
                 }
             }
             list.push(mut wire, 99)
@@ -135,7 +195,27 @@ pub fn compact_varints_preserve_bytes_and_cursor() -> Result[(), String] {
         match read_varint(wire, mut at) {
             Ok(v) if last <= 1 && v == (last << 63) && at == 10 => (),
             Error(Corrupt(reason)) if last > 1 && reason == "varint overflow" && at == 10 => (),
-            _ => return Error("tenth varint byte \(last)"),
+            Ok(..)
+                | Error(
+                    parquet.NotParquet
+                        | parquet.Truncated
+                        | parquet.Corrupt(..)
+                        | parquet.Unsupported(..)
+                        | parquet.Over(..)
+                        | parquet.MissingRange(..)
+                        | parquet.NoColumn(..)
+                        | parquet.MissingColumn(..)
+                        | parquet.Incompatible(..)
+                        | parquet.Nullability(..)
+                        | parquet.Narrowing(..)
+                        | parquet.UnexpectedNull(..)
+                        | parquet.OutOfRange(..)
+                        | parquet.Partial(..)
+                        | parquet.Predicate(..)
+                        | parquet.Shape(..)
+                        | parquet.Rejected(..)
+                        | parquet.Decode,
+                ) => return Error("tenth varint byte \(last)"),
         }
     }
     Ok(())
@@ -151,12 +231,52 @@ pub fn compact_text_distinguishes_invalid_and_missing_bytes() -> Result[(), Stri
     at = 0
     match read_text([1u8, 0xc3, 0xa9], mut at) {
         Error(Corrupt(reason)) if reason == "metadata string is not UTF-8" && at == 2 => (),
-        _ => return Error("invalid UTF-8 metadata"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("invalid UTF-8 metadata"),
     }
     at = 0
     match read_text([2u8, 0xff], mut at) {
         Error(Truncated) if at == 1 => Ok(()),
-        _ => Error("truncated metadata text"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => Error("truncated metadata text"),
     }
 }
 
@@ -201,13 +321,53 @@ pub fn limits_refuse_before_the_bytes_are_fetched() -> Result[(), String] {
     l.file_bytes = size - 1
     match open_staged(size, [], [], l) {
         Error(Over(what)) if what == "file_bytes" => (),
-        _ => return Error("file_bytes"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("file_bytes"),
     }
     let mut l = limits()
     l.footer_bytes = footer_length(data) - 1
     match open_staged(size, list.slice(data, size - 8, size), [(size - 8, 8u64)], l) {
         Error(Over(what)) if what == "footer_bytes" => (),
-        _ => return Error("footer_bytes"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("footer_bytes"),
     }
     let f = whole(data) ?=> |_| "open"
     let p = plan(f, everything()) ?=> |_| "plan"
@@ -215,24 +375,104 @@ pub fn limits_refuse_before_the_bytes_are_fetched() -> Result[(), String] {
     l.chunk_bytes = f.groups[0].chunks[0].length - 1
     match group_ranges(f, p, 0, l) {
         Error(Over(what)) if what == "chunk_bytes" => (),
-        _ => return Error("chunk_bytes"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("chunk_bytes"),
     }
     match group_ranges(f, p, list.len(p.groups), limits()) {
         Error(Shape(_)) => (),
-        _ => return Error("invalid group"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("invalid group"),
     }
     // 300 rows of an 8-byte column decompress to more than 2000 bytes.
     let mut l = limits()
     l.page_bytes = 2000
     match read_group(f, p, 0, data, [], l) {
         Error(Over(what)) if what == "page_bytes" => (),
-        _ => return Error("page_bytes"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("page_bytes"),
     }
     let mut l = limits()
     l.group_bytes = 4000
     match read_group(f, p, 0, data, [], l) {
         Error(Over(what)) if what == "group_bytes" => Ok(()),
-        _ => Error("group_bytes"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => Error("group_bytes"),
     }
 }
 
@@ -245,7 +485,27 @@ pub fn corrupt_framing_is_refused() -> Result[(), String] {
     head[3] = 0x30
     match whole(head) {
         Error(NotParquet) => (),
-        _ => return Error("leading magic"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("leading magic"),
     }
     // A footer length reaching before the file's start.
     let mut long = clone(data)
@@ -257,7 +517,27 @@ pub fn corrupt_framing_is_refused() -> Result[(), String] {
     long[at + 3] = int.narrow(past / 16777216)
     match whole(long) {
         Error(Truncated) | Error(Corrupt(_)) => (),
-        _ => return Error("footer length"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("footer length"),
     }
     // 0x1d opens a page header field of compact type 13, which Thrift lacks.
     let f = whole(data) ?=> |_| "open"
@@ -266,7 +546,27 @@ pub fn corrupt_framing_is_refused() -> Result[(), String] {
     let p = plan(f, Query(columns: Some(["id"]), groups: None, filter: None)) ?=> |_| "plan"
     match read_group(f, p, 0, page, [], limits()) {
         Error(Corrupt(_)) => Ok(()),
-        _ => Error("page header"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => Error("page header"),
     }
 }
 
@@ -275,14 +575,24 @@ type Pick = scoped fn(List[Cell]) -> bool
 fn signed_cell(c: Cell) -> Option[i64] {
     match c {
         Signed(x) => Some(x),
-        _ => None,
+        parquet.Missing
+            | parquet.Flag(..)
+            | parquet.Unsigned(..)
+            | parquet.Real(..)
+            | parquet.Chars(..)
+            | parquet.Octets(..) => None,
     }
 }
 
 fn unsigned_cell(c: Cell) -> Option[u64] {
     match c {
         Unsigned(x) => Some(x),
-        _ => None,
+        parquet.Missing
+            | parquet.Flag(..)
+            | parquet.Signed(..)
+            | parquet.Real(..)
+            | parquet.Chars(..)
+            | parquet.Octets(..) => None,
     }
 }
 
@@ -350,7 +660,12 @@ pub fn pruning_keeps_every_matching_row() -> Result[(), String] {
         scoped fn(c: List[Cell]) -> bool {
             match c[5] {
                 Chars(s) => s == "name-5",
-                _ => false,
+                parquet.Missing
+                    | parquet.Flag(..)
+                    | parquet.Signed(..)
+                    | parquet.Unsigned(..)
+                    | parquet.Real(..)
+                    | parquet.Octets(..) => false,
             }
         },
     )
@@ -363,7 +678,12 @@ pub fn pruning_keeps_every_matching_row() -> Result[(), String] {
         scoped fn(c: List[Cell]) -> bool {
             match c[7] {
                 Missing => true,
-                _ => false,
+                parquet.Flag(..)
+                    | parquet.Signed(..)
+                    | parquet.Unsigned(..)
+                    | parquet.Real(..)
+                    | parquet.Chars(..)
+                    | parquet.Octets(..) => false,
             }
         },
     )
@@ -395,7 +715,12 @@ pub fn pruning_keeps_every_matching_row() -> Result[(), String] {
             let id = option.unwrap(unsigned_cell(c[0]))
             let present = match c[3] {
                 Missing => false,
-                _ => true,
+                parquet.Flag(..)
+                    | parquet.Signed(..)
+                    | parquet.Unsigned(..)
+                    | parquet.Real(..)
+                    | parquet.Chars(..)
+                    | parquet.Octets(..) => true,
             }
             id >= 1000 * 1000003 && id <= 1100 * 1000003 && present
         },
@@ -498,7 +823,27 @@ pub fn runtime_versions_share_one_widened_layout() -> Result[(), String] {
     // A version the layout was not built from cannot shred.
     match shred(l, 3, encoded(first)) {
         Error(Shape(_)) => Ok(()),
-        _ => Error("an unknown version shredded"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => Error("an unknown version shredded"),
     }
 }
 
@@ -521,7 +866,27 @@ pub fn offsets_bodies_and_dictionary_ids_fail_independently() -> Result[(), Stri
     body[at + 4] = 0xff
     match read_group(f, p, 0, body, [], limits()) {
         Error(Corrupt(reason)) if reason == "invalid UTF-8 in label" => (),
-        _ => return Error("invalid dictionary body"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("invalid dictionary body"),
     }
     at += d.stored
     let h = parse_page_header(raw, mut at) ?=> |_| "data header"
@@ -532,7 +897,27 @@ pub fn offsets_bodies_and_dictionary_ids_fail_independently() -> Result[(), Stri
     ids[at + 2] |= 3
     match read_group(f, p, 0, ids, [], limits()) {
         Error(Corrupt(reason)) if reason == "dictionary index" => (),
-        _ => return Error("invalid dictionary id"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("invalid dictionary id"),
     }
     let mut bad = clone(raw)
     let start = list.len(raw) - 8 - footer_length(raw)
@@ -544,7 +929,27 @@ pub fn offsets_bodies_and_dictionary_ids_fail_independently() -> Result[(), Stri
     }
     match whole(bad) {
         Error(Corrupt(reason)) if reason == "dictionary offset" => Ok(()),
-        _ => Error("invalid footer offset"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => Error("invalid footer offset"),
     }
 }
 

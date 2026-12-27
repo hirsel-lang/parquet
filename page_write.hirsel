@@ -19,7 +19,7 @@ fn fixed_size(kind: Kind) -> u64 {
             8
         },
         Float => 4,
-        _ => 8,
+        parquet.Double | parquet.Text | parquet.Blob | parquet.Micros => 8,
     }
 }
 
@@ -762,7 +762,7 @@ fn ordered_bits(kind: Kind, n: u64) -> u64 {
         } else {
             n ^ 0x80000000
         },
-        _ => n,
+        parquet.Bool | parquet.Uint(..) | parquet.Text | parquet.Blob => n,
     }
 }
 
@@ -1691,7 +1691,11 @@ fn extrema_fixed32(kind: Kind, words: List[u32]) -> (Option[Bytes], Option[Bytes
             }
             (Some(bound32(min_w)), Some(bound32(max_w)))
         },
-        _ => (None, None),
+        parquet.Bool
+            | parquet.Double
+            | parquet.Text
+            | parquet.Blob
+            | parquet.Micros => (None, None),
     }
 }
 
@@ -1772,7 +1776,7 @@ fn extrema_fixed64(kind: Kind, words: List[u64]) -> (Option[Bytes], Option[Bytes
             }
             (Some(bound64(min_w)), Some(bound64(max_w)))
         },
-        _ => (None, None),
+        parquet.Bool | parquet.Float | parquet.Text | parquet.Blob => (None, None),
     }
 }
 
@@ -2217,11 +2221,23 @@ fn write_chunk_fixed32(
     let mut hi_o = 0u64
     let is_uint = match column.kind {
         Uint(_) => true,
-        _ => false,
+        parquet.Bool
+            | parquet.Int(..)
+            | parquet.Float
+            | parquet.Double
+            | parquet.Text
+            | parquet.Blob
+            | parquet.Micros => false,
     }
     let is_int = match column.kind {
         Int(_) => true,
-        _ => false,
+        parquet.Bool
+            | parquet.Uint(..)
+            | parquet.Float
+            | parquet.Double
+            | parquet.Text
+            | parquet.Blob
+            | parquet.Micros => false,
     }
     let is_float = column.kind == Float
     while row_lo < rows {
@@ -2436,11 +2452,22 @@ fn write_chunk_fixed64(
     let mut hi_o = 0u64
     let is_uint = match column.kind {
         Uint(_) => true,
-        _ => false,
+        parquet.Bool
+            | parquet.Int(..)
+            | parquet.Float
+            | parquet.Double
+            | parquet.Text
+            | parquet.Blob
+            | parquet.Micros => false,
     }
     let is_int = match column.kind {
         Int(_) | Micros => true,
-        _ => false,
+        parquet.Bool
+            | parquet.Uint(..)
+            | parquet.Float
+            | parquet.Double
+            | parquet.Text
+            | parquet.Blob => false,
     }
     let is_double = column.kind == Double
     while row_lo < rows {
@@ -7469,7 +7496,11 @@ fn extrema_dict32_used(
                 (used_count, has_nan, Some(bound32(min_w)), Some(bound32(max_w)))
             }
         },
-        _ => (used_count, false, None, None),
+        parquet.Bool
+            | parquet.Double
+            | parquet.Text
+            | parquet.Blob
+            | parquet.Micros => (used_count, false, None, None),
     }
 }
 
@@ -7592,7 +7623,10 @@ fn extrema_dict64_used(
                 (used_count, has_nan, Some(bound64(min_w)), Some(bound64(max_w)))
             }
         },
-        _ => (used_count, false, None, None),
+        parquet.Bool
+            | parquet.Float
+            | parquet.Text
+            | parquet.Blob => (used_count, false, None, None),
     }
 }
 
@@ -7721,11 +7755,23 @@ fn write_chunk_colbuf_raw32(
     let mut hi_o = 0u64
     let is_uint = match column.kind {
         Uint(_) => true,
-        _ => false,
+        parquet.Bool
+            | parquet.Int(..)
+            | parquet.Float
+            | parquet.Double
+            | parquet.Text
+            | parquet.Blob
+            | parquet.Micros => false,
     }
     let is_int = match column.kind {
         Int(_) => true,
-        _ => false,
+        parquet.Bool
+            | parquet.Uint(..)
+            | parquet.Float
+            | parquet.Double
+            | parquet.Text
+            | parquet.Blob
+            | parquet.Micros => false,
     }
     let is_float = column.kind == Float
     // Single tight extrema/NaN pass over raw words (zero copies).
@@ -8042,11 +8088,22 @@ fn write_chunk_colbuf_raw64(
     let mut hi_o = 0u64
     let is_uint = match column.kind {
         Uint(_) => true,
-        _ => false,
+        parquet.Bool
+            | parquet.Int(..)
+            | parquet.Float
+            | parquet.Double
+            | parquet.Text
+            | parquet.Blob
+            | parquet.Micros => false,
     }
     let is_int = match column.kind {
         Int(_) | Micros => true,
-        _ => false,
+        parquet.Bool
+            | parquet.Uint(..)
+            | parquet.Float
+            | parquet.Double
+            | parquet.Text
+            | parquet.Blob => false,
     }
     let is_double = column.kind == Double
     if nulls == 0 {

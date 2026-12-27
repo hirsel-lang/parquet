@@ -115,7 +115,7 @@ fn new_col_data(kind: Kind) -> ColData {
             list.push(mut offsets, 0u64)
             ColVar(list.new(), take offsets, list.new(), 0, 0)
         },
-        _ => ColFixed64(list.new(), list.new(), 0, 0),
+        Int(..) | Uint(..) | Double | Micros => ColFixed64(list.new(), list.new(), 0, 0),
     }
 }
 
@@ -248,7 +248,7 @@ pub fn writer(
         match col.kind {
             Int(bits) if !valid_width(bits) => return Error(Width(clone(col.name))),
             Uint(bits) if !valid_width(bits) => return Error(Width(clone(col.name))),
-            _ => (),
+            Bool | Int(..) | Uint(..) | Float | Double | Text | Blob | Micros => (),
         }
         let _ = map.insert(mut names, clone(col.name), true)
         list.push(mut cols, new_col_data(col.kind))
@@ -337,7 +337,7 @@ fn col_push_bool(mut c: ColData, nullable: bool, v: bool) {
             )
             rows += 1
         },
-        _ => fail("column kind mismatch"),
+        ColFixed32(..) | ColFixed64(..) | ColVar(..) => fail("column kind mismatch"),
     }
 }
 
@@ -350,7 +350,7 @@ fn col_push_32(mut c: ColData, nullable: bool, word: u32) {
             list.push(mut words, word)
             rows += 1
         },
-        _ => fail("column kind mismatch"),
+        ColBool(..) | ColFixed64(..) | ColVar(..) => fail("column kind mismatch"),
     }
 }
 
@@ -363,7 +363,7 @@ fn col_push_64(mut c: ColData, nullable: bool, word: u64) {
             list.push(mut words, word)
             rows += 1
         },
-        _ => fail("column kind mismatch"),
+        ColBool(..) | ColFixed32(..) | ColVar(..) => fail("column kind mismatch"),
     }
 }
 
@@ -377,7 +377,7 @@ fn col_push_var(mut c: ColData, nullable: bool, v: Bytes) {
             list.push(mut offsets, list.len(data))
             rows += 1
         },
-        _ => fail("column kind mismatch"),
+        ColBool(..) | ColFixed32(..) | ColFixed64(..) => fail("column kind mismatch"),
     }
 }
 
@@ -459,7 +459,12 @@ pub fn push_i64(mut w: Writer, v: i64) {
             col_push_64(mut w.cols[idx], nullable, bits_val)
             8u64
         },
-        _ => fail("push_i64 requires a signed integer column"),
+        Bool
+            | Uint(..)
+            | Float
+            | Double
+            | Text
+            | Blob => fail("push_i64 requires a signed integer column"),
     }
     advance_cursor(mut w, size)
 }
@@ -483,7 +488,13 @@ pub fn push_u64(mut w: Writer, v: u64) {
                 8u64
             }
         },
-        _ => fail("push_u64 requires an unsigned integer column"),
+        Bool
+            | Int(..)
+            | Float
+            | Double
+            | Text
+            | Blob
+            | Micros => fail("push_u64 requires an unsigned integer column"),
     }
     advance_cursor(mut w, size)
 }
@@ -653,7 +664,13 @@ fn validate_column_input_shape(column: Column, input: ColumnInput) -> Result[u64
         Int64Col(vals, valid) => {
             match column.kind {
                 Int(64) | Micros => (),
-                _ => return Error(Shape(
+                Bool
+                    | Int(..)
+                    | Uint(..)
+                    | Float
+                    | Double
+                    | Text
+                    | Blob => return Error(Shape(
                     "\(column.name): Int64Col requires Int(64) or Micros column",
                 )),
             }
@@ -994,7 +1011,7 @@ pub fn push_decoded_group(mut w: Writer, g: ColumnGroup) -> Result[(), Fault] {
         let field = g.fields[i]
         match field.kind {
             Some(k) if k == col.kind => (),
-            _ => return Error(Incompatible(clone(col.name))),
+            None | Some(..) => return Error(Incompatible(clone(col.name))),
         }
     }
     let out_rows = if g.all_pass {
@@ -1283,7 +1300,10 @@ fn cell_charge(col: Column, c: Cell) -> Result[u64, Fault] {
         (Float, Real(_)) => 4u64,
         (Text, Chars(x)) => 12 + list.len(string.as_bytes(x)),
         (Blob, Octets(x)) => 12 + list.len(x),
-        _ => return Error(Shape(clone(col.name))),
+        (
+            Bool | Int(..) | Uint(..) | Float | Double | Text | Blob | Micros,
+            Missing | Flag(..) | Signed(..) | Unsigned(..) | Real(..) | Chars(..) | Octets(..)
+        ) => return Error(Shape(clone(col.name))),
     }
     Ok(charge + 1)
 }

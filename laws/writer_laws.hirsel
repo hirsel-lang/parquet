@@ -26,7 +26,15 @@ pub fn zstd_levels_outside_the_encoder_domain_refuse_the_writer() -> Result[(), 
     for level in [0u8, 20u8, 21u8, 22u8, 23u8] {
         match writer(one_column(), Zstd(level), 1) {
             Error(Level(refused)) if refused == level => (),
-            _ => return Error("a Zstd level outside 1..=19 must return Level"),
+            Ok(..)
+                | Error(
+                    parquet.NoColumns
+                        | parquet.DuplicateName(..)
+                        | parquet.Width(..)
+                        | parquet.Level(..)
+                        | parquet.GroupRows
+                        | parquet.EncoderCapacity,
+                ) => return Error("a Zstd level outside 1..=19 must return Level"),
         }
     }
     Ok(())
@@ -278,7 +286,27 @@ pub fn bounded_parts_preserve_every_row_and_footer() -> Result[(), String] {
         [Chars("this value is deliberately larger than one indivisible row budget")],
     ) {
         Error(Over(what)) if what == "row_bytes" => (),
-        _ => return Error("oversized row"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("oversized row"),
     }
     let empty = finish_part(take p)
     let ef = whole(empty) ?=> |_| "empty"
@@ -1494,7 +1522,12 @@ pub fn compact_var_preserves_selected_bytes_offsets_and_validity() -> Result[(),
                         v,
                         text,
                     ) => d == expected && o == ends && v == flags && text == nullable,
-                    _ => false,
+                    parquet.BufRaw32(..)
+                        | parquet.BufDict32(..)
+                        | parquet.BufRaw64(..)
+                        | parquet.BufDict64(..)
+                        | parquet.BufBool(..)
+                        | parquet.BufDictVar(..) => false,
                 }
                 if !same {
                     return Error(

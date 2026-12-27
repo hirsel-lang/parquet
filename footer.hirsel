@@ -424,7 +424,10 @@ fn leaf_kind(e: Element) -> Result[Kind, String] {
                         Error("annotated integer type")
                     }
                 },
-                _ => Error("annotated integer type"),
+                parquet.LString
+                    | parquet.LJson
+                    | parquet.LEnum
+                    | parquet.LOther => Error("annotated integer type"),
             }
         },
         4 => if converted == 0xffff && e.logical == NoLogical {
@@ -448,7 +451,9 @@ fn leaf_kind(e: Element) -> Result[Kind, String] {
             } else {
                 Error("annotated BYTE_ARRAY")
             },
-            _ => Error("annotated BYTE_ARRAY"),
+            parquet.LInteger(..)
+                | parquet.LTimestamp(..)
+                | parquet.LOther => Error("annotated BYTE_ARRAY"),
         },
         3 => Error("INT96"),
         7 => Error("FIXED_LEN_BYTE_ARRAY"),
@@ -832,7 +837,7 @@ fn legacy_ordered(kind: Kind) -> bool {
         Micros => true,
         Float => true,
         Double => true,
-        _ => false,
+        parquet.Uint(..) | parquet.Text | parquet.Blob => false,
     }
 }
 
@@ -1007,7 +1012,7 @@ fn parse_footer(size: u64, footer_at: u64, meta: Bytes, l: Limits) -> Result[Fil
     let width = list.len(fields)
     let ordered: List[bool] = match clone(raw.ordered) {
         Some(take o) if list.len(o) == width => take o,
-        _ => {
+        None | Some(..) => {
             let mut none: List[bool] = list.with_capacity(width)
             list.fill(mut none, width, false)
             take none
@@ -1073,7 +1078,7 @@ fn parse_footer(size: u64, footer_at: u64, meta: Bytes, l: Limits) -> Result[Fil
                     && ilen > 0
                     && ilen <= l.footer_bytes
                     && ilen <= footer_at - ioff => Some((ioff, ilen)),
-                _ => None,
+                (None | Some(..), None | Some(..)) => None,
             }
             let column_index = match (c.column_index_offset, c.column_index_length) {
                 (
@@ -1084,7 +1089,7 @@ fn parse_footer(size: u64, footer_at: u64, meta: Bytes, l: Limits) -> Result[Fil
                     && ilen > 0
                     && ilen <= l.footer_bytes
                     && ilen <= footer_at - ioff => Some((ioff, ilen)),
-                _ => None,
+                (None | Some(..), None | Some(..)) => None,
             }
             list.push(
                 mut chunks,
@@ -1379,7 +1384,7 @@ fn parse_page_index(
         } else {
             match (stat_cell(kind, cidx.min_values[p]), stat_cell(kind, cidx.max_values[p])) {
                 (Some(take lo), Some(take hi)) => (Some(take lo), Some(take hi)),
-                _ => (None, None),
+                (None | Some(..), None | Some(..)) => (None, None),
             }
         }
         list.push(

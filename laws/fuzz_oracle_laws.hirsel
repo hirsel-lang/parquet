@@ -174,7 +174,25 @@ fn fz_expect_corrupt[T](r: Result[T, Fault], what: String) -> Result[(), String]
     match r {
         Error(Corrupt(_)) => Ok(()),
         Ok(_) => Error("expected Corrupt for \(what), got Ok"),
-        Error(_) => Error("expected Corrupt for \(what), got other Fault"),
+        Error(
+            parquet.NotParquet
+                | parquet.Truncated
+                | parquet.Unsupported(..)
+                | parquet.Over(..)
+                | parquet.MissingRange(..)
+                | parquet.NoColumn(..)
+                | parquet.MissingColumn(..)
+                | parquet.Incompatible(..)
+                | parquet.Nullability(..)
+                | parquet.Narrowing(..)
+                | parquet.UnexpectedNull(..)
+                | parquet.OutOfRange(..)
+                | parquet.Partial(..)
+                | parquet.Predicate(..)
+                | parquet.Shape(..)
+                | parquet.Rejected(..)
+                | parquet.Decode,
+        ) => Error("expected Corrupt for \(what), got other Fault"),
     }
 }
 
@@ -182,7 +200,25 @@ fn fz_expect_over[T](r: Result[T, Fault], what: String) -> Result[(), String] {
     match r {
         Error(Over(_)) => Ok(()),
         Ok(_) => Error("expected Over for \(what), got Ok"),
-        Error(_) => Error("expected Over for \(what), got other Fault"),
+        Error(
+            parquet.NotParquet
+                | parquet.Truncated
+                | parquet.Corrupt(..)
+                | parquet.Unsupported(..)
+                | parquet.MissingRange(..)
+                | parquet.NoColumn(..)
+                | parquet.MissingColumn(..)
+                | parquet.Incompatible(..)
+                | parquet.Nullability(..)
+                | parquet.Narrowing(..)
+                | parquet.UnexpectedNull(..)
+                | parquet.OutOfRange(..)
+                | parquet.Partial(..)
+                | parquet.Predicate(..)
+                | parquet.Shape(..)
+                | parquet.Rejected(..)
+                | parquet.Decode,
+        ) => Error("expected Over for \(what), got other Fault"),
     }
 }
 
@@ -190,7 +226,25 @@ fn fz_expect_unsupported[T](r: Result[T, Fault], what: String) -> Result[(), Str
     match r {
         Error(Unsupported(_)) => Ok(()),
         Ok(_) => Error("expected Unsupported for \(what), got Ok"),
-        Error(_) => Error("expected Unsupported for \(what), got other Fault"),
+        Error(
+            parquet.NotParquet
+                | parquet.Truncated
+                | parquet.Corrupt(..)
+                | parquet.Over(..)
+                | parquet.MissingRange(..)
+                | parquet.NoColumn(..)
+                | parquet.MissingColumn(..)
+                | parquet.Incompatible(..)
+                | parquet.Nullability(..)
+                | parquet.Narrowing(..)
+                | parquet.UnexpectedNull(..)
+                | parquet.OutOfRange(..)
+                | parquet.Partial(..)
+                | parquet.Predicate(..)
+                | parquet.Shape(..)
+                | parquet.Rejected(..)
+                | parquet.Decode,
+        ) => Error("expected Unsupported for \(what), got other Fault"),
     }
 }
 
@@ -1598,7 +1652,12 @@ fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
                             list.push(mut valid, 1u8)
                         }
                     },
-                    _ => {
+                    parquet.Missing
+                        | parquet.Signed(..)
+                        | parquet.Unsigned(..)
+                        | parquet.Real(..)
+                        | parquet.Chars(..)
+                        | parquet.Octets(..) => {
                         list.push(mut vals, 0u8)
                         list.push(mut valid, 0u8)
                     },
@@ -1616,7 +1675,12 @@ fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
                             list.push(mut valid, 1u8)
                         }
                     },
-                    _ => {
+                    parquet.Missing
+                        | parquet.Flag(..)
+                        | parquet.Unsigned(..)
+                        | parquet.Real(..)
+                        | parquet.Chars(..)
+                        | parquet.Octets(..) => {
                         list.push(mut vals, 0i8)
                         list.push(mut valid, 0u8)
                     },
@@ -1634,7 +1698,12 @@ fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
                             list.push(mut valid, 1u8)
                         }
                     },
-                    _ => {
+                    parquet.Missing
+                        | parquet.Flag(..)
+                        | parquet.Unsigned(..)
+                        | parquet.Real(..)
+                        | parquet.Chars(..)
+                        | parquet.Octets(..) => {
                         list.push(mut vals, 0i16)
                         list.push(mut valid, 0u8)
                     },
@@ -1652,7 +1721,12 @@ fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
                             list.push(mut valid, 1u8)
                         }
                     },
-                    _ => {
+                    parquet.Missing
+                        | parquet.Flag(..)
+                        | parquet.Unsigned(..)
+                        | parquet.Real(..)
+                        | parquet.Chars(..)
+                        | parquet.Octets(..) => {
                         list.push(mut vals, 0i32)
                         list.push(mut valid, 0u8)
                     },
@@ -1670,7 +1744,12 @@ fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
                             list.push(mut valid, 1u8)
                         }
                     },
-                    _ => {
+                    parquet.Missing
+                        | parquet.Flag(..)
+                        | parquet.Unsigned(..)
+                        | parquet.Real(..)
+                        | parquet.Chars(..)
+                        | parquet.Octets(..) => {
                         list.push(mut vals, 0i64)
                         list.push(mut valid, 0u8)
                     },
@@ -1688,7 +1767,7 @@ fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
                             list.push(mut valid, 1u8)
                         }
                     },
-                    _ => {
+                    parquet.Missing | parquet.Flag(..) | parquet.Signed(..) | parquet.Real(..) | parquet.Chars(..) | parquet.Octets(..) => {
                         list.push(mut vals, 0u8)
                         list.push(mut valid, 0u8)
                     },
@@ -1706,7 +1785,7 @@ fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
                             list.push(mut valid, 1u8)
                         }
                     },
-                    _ => {
+                    parquet.Missing | parquet.Flag(..) | parquet.Signed(..) | parquet.Real(..) | parquet.Chars(..) | parquet.Octets(..) => {
                         list.push(mut vals, 0u16)
                         list.push(mut valid, 0u8)
                     },
@@ -1724,7 +1803,7 @@ fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
                             list.push(mut valid, 1u8)
                         }
                     },
-                    _ => {
+                    parquet.Missing | parquet.Flag(..) | parquet.Signed(..) | parquet.Real(..) | parquet.Chars(..) | parquet.Octets(..) => {
                         list.push(mut vals, 0u32)
                         list.push(mut valid, 0u8)
                     },
@@ -1742,7 +1821,7 @@ fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
                             list.push(mut valid, 1u8)
                         }
                     },
-                    _ => {
+                    parquet.Missing | parquet.Flag(..) | parquet.Signed(..) | parquet.Real(..) | parquet.Chars(..) | parquet.Octets(..) => {
                         list.push(mut vals, 0u64)
                         list.push(mut valid, 0u8)
                     },
@@ -1760,7 +1839,7 @@ fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
                             list.push(mut valid, 1u8)
                         }
                     },
-                    _ => {
+                    parquet.Missing | parquet.Flag(..) | parquet.Signed(..) | parquet.Unsigned(..) | parquet.Chars(..) | parquet.Octets(..) => {
                         list.push(mut vals, 0.0f32)
                         list.push(mut valid, 0u8)
                     },
@@ -1778,7 +1857,7 @@ fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
                             list.push(mut valid, 1u8)
                         }
                     },
-                    _ => {
+                    parquet.Missing | parquet.Flag(..) | parquet.Signed(..) | parquet.Unsigned(..) | parquet.Chars(..) | parquet.Octets(..) => {
                         list.push(mut vals, 0.0f64)
                         list.push(mut valid, 0u8)
                     },
@@ -1798,7 +1877,7 @@ fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
                             list.push(mut valid, 1u8)
                         }
                     },
-                    _ => {
+                    parquet.Missing | parquet.Flag(..) | parquet.Signed(..) | parquet.Unsigned(..) | parquet.Real(..) | parquet.Octets(..) => {
                         list.push(mut valid, 0u8)
                     },
                 }
@@ -1818,7 +1897,7 @@ fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
                             list.push(mut valid, 1u8)
                         }
                     },
-                    _ => {
+                    parquet.Missing | parquet.Flag(..) | parquet.Signed(..) | parquet.Unsigned(..) | parquet.Real(..) | parquet.Chars(..) => {
                         list.push(mut valid, 0u8)
                     },
                 }
@@ -1847,7 +1926,10 @@ fn fz_extract_cg_rows(g: ColumnGroup, _ctx: u64) -> List[List[Cell]] {
             let val_mask = col_valid(g, c)
             let is_null = match layout {
                 Dict32Layout | Dict64Layout | DictVarLayout => col_dict_ids(g, c)[r] == NULL_ID,
-                _ => list.len(val_mask) != 0 && val_mask[r] == 0u8,
+                parquet.BoolLayout
+                    | parquet.Fixed32Layout
+                    | parquet.Fixed64Layout
+                    | parquet.VarLayout => list.len(val_mask) != 0 && val_mask[r] == 0u8,
             }
             if is_null {
                 list.push(mut row, Missing)
@@ -1864,7 +1946,12 @@ fn fz_extract_cg_rows(g: ColumnGroup, _ctx: u64) -> List[List[Cell]] {
                     match kind {
                         Float => list.push(mut row, Real(float.widen(float.from_bits32(w)))),
                         Uint(_) => list.push(mut row, Unsigned(int.widen(w))),
-                        _ => list.push(mut row, Signed(signed32(w))),
+                        parquet.Bool
+                            | parquet.Int(..)
+                            | parquet.Double
+                            | parquet.Text
+                            | parquet.Blob
+                            | parquet.Micros => list.push(mut row, Signed(signed32(w))),
                     }
                 },
                 Dict32Layout => {
@@ -1873,7 +1960,12 @@ fn fz_extract_cg_rows(g: ColumnGroup, _ctx: u64) -> List[List[Cell]] {
                     match kind {
                         Float => list.push(mut row, Real(float.widen(float.from_bits32(w)))),
                         Uint(_) => list.push(mut row, Unsigned(int.widen(w))),
-                        _ => list.push(mut row, Signed(signed32(w))),
+                        parquet.Bool
+                            | parquet.Int(..)
+                            | parquet.Double
+                            | parquet.Text
+                            | parquet.Blob
+                            | parquet.Micros => list.push(mut row, Signed(signed32(w))),
                     }
                 },
                 Fixed64Layout => {
@@ -1882,7 +1974,12 @@ fn fz_extract_cg_rows(g: ColumnGroup, _ctx: u64) -> List[List[Cell]] {
                     match kind {
                         Double => list.push(mut row, Real(float.from_bits64(w))),
                         Uint(_) => list.push(mut row, Unsigned(w)),
-                        _ => list.push(mut row, Signed(int.truncate(w))),
+                        parquet.Bool
+                            | parquet.Int(..)
+                            | parquet.Float
+                            | parquet.Text
+                            | parquet.Blob
+                            | parquet.Micros => list.push(mut row, Signed(int.truncate(w))),
                     }
                 },
                 Dict64Layout => {
@@ -1891,7 +1988,12 @@ fn fz_extract_cg_rows(g: ColumnGroup, _ctx: u64) -> List[List[Cell]] {
                     match kind {
                         Double => list.push(mut row, Real(float.from_bits64(w))),
                         Uint(_) => list.push(mut row, Unsigned(w)),
-                        _ => list.push(mut row, Signed(int.truncate(w))),
+                        parquet.Bool
+                            | parquet.Int(..)
+                            | parquet.Float
+                            | parquet.Text
+                            | parquet.Blob
+                            | parquet.Micros => list.push(mut row, Signed(int.truncate(w))),
                     }
                 },
                 VarLayout => {

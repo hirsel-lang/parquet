@@ -105,7 +105,7 @@ pub fn table_finish[T](take t: Table[T]) -> Bytes {
 fn integer(k: Kind) -> bool {
     match k {
         Int(_) | Uint(_) | Micros => true,
-        _ => false,
+        parquet.Bool | parquet.Float | parquet.Double | parquet.Text | parquet.Blob => false,
     }
 }
 
@@ -117,7 +117,24 @@ fn widens(from: Kind, to: Kind) -> bool {
         (Float, Double) => true,
         (Micros, Int(64)) => true,
         (Text, Blob) => true,
-        _ => false,
+        (
+            parquet.Bool
+                | parquet.Int(..)
+                | parquet.Uint(..)
+                | parquet.Float
+                | parquet.Double
+                | parquet.Text
+                | parquet.Blob
+                | parquet.Micros,
+            parquet.Bool
+                | parquet.Int(..)
+                | parquet.Uint(..)
+                | parquet.Float
+                | parquet.Double
+                | parquet.Text
+                | parquet.Blob
+                | parquet.Micros
+        ) => false,
     }
 }
 
@@ -125,7 +142,24 @@ fn narrows(from: Kind, to: Kind) -> bool {
     match (from, to) {
         (Double, Float) => true,
         (Blob, Text) => true,
-        _ => integer(from) && integer(to),
+        (
+            parquet.Bool
+                | parquet.Int(..)
+                | parquet.Uint(..)
+                | parquet.Float
+                | parquet.Double
+                | parquet.Text
+                | parquet.Blob
+                | parquet.Micros,
+            parquet.Bool
+                | parquet.Int(..)
+                | parquet.Uint(..)
+                | parquet.Float
+                | parquet.Double
+                | parquet.Text
+                | parquet.Blob
+                | parquet.Micros
+        ) => integer(from) && integer(to),
     }
 }
 

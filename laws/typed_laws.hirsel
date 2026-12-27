@@ -330,7 +330,27 @@ pub fn a_smaller_declared_type_reads_only_its_columns() -> Result[(), String] {
     let b = read_group(f, partial, 0, data, [], limits()) ?=> |_| "partial read"
     match decode_batch(r, b) {
         Error(Partial(name)) if name == "note" => Ok(()),
-        _ => Error("a batch without note decoded as Slim"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => Error("a batch without note decoded as Slim"),
     }
 }
 
@@ -450,7 +470,23 @@ pub fn evolution_widens_and_refuses_by_rule() -> Result[(), String] {
         scoped fn(e: Fault) -> bool {
             match e {
                 Incompatible(_) => true,
-                _ => false,
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode => false,
             }
         },
     )
@@ -461,7 +497,23 @@ pub fn evolution_widens_and_refuses_by_rule() -> Result[(), String] {
         scoped fn(e: Fault) -> bool {
             match e {
                 Narrowing(_) => true,
-                _ => false,
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode => false,
             }
         },
     )
@@ -472,7 +524,23 @@ pub fn evolution_widens_and_refuses_by_rule() -> Result[(), String] {
         scoped fn(e: Fault) -> bool {
             match e {
                 MissingColumn(n) => n == "gone",
-                _ => false,
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode => false,
             }
         },
     )
@@ -483,7 +551,23 @@ pub fn evolution_widens_and_refuses_by_rule() -> Result[(), String] {
         scoped fn(e: Fault) -> bool {
             match e {
                 Incompatible(_) => true,
-                _ => false,
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode => false,
             }
         },
     )
@@ -494,7 +578,23 @@ pub fn evolution_widens_and_refuses_by_rule() -> Result[(), String] {
         scoped fn(e: Fault) -> bool {
             match e {
                 Nullability(_) => true,
-                _ => false,
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode => false,
             }
         },
     )
@@ -505,7 +605,23 @@ pub fn evolution_widens_and_refuses_by_rule() -> Result[(), String] {
         scoped fn(e: Fault) -> bool {
             match e {
                 Nullability(_) => true,
-                _ => false,
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode => false,
             }
         },
     )
@@ -532,13 +648,53 @@ pub fn evolution_widens_and_refuses_by_rule() -> Result[(), String] {
     let past: Result[List[NarrowId], Fault] = read_typed(wide_data, Checked)
     match past {
         Error(OutOfRange(n)) if n == "id" => (),
-        _ => return Error("an id past u16 read as u16"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("an id past u16 read as u16"),
     }
     // A nullable column read as required fails on the first null.
     let nulls: Result[List[RequiredMaybe], Fault] = read_typed(data, Checked)
     match nulls {
         Error(UnexpectedNull(n)) if n == "maybe" => Ok(()),
-        _ => Error("a null read as a required u16"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => Error("a null read as a required u16"),
     }
 }
 
@@ -737,6 +893,26 @@ pub fn variant_arguments_keep_their_names_and_tag_numbers() -> Result[(), String
     unknown[44] = 4
     match variant_cells(s, unknown, mut l, None) {
         Error(Unsupported(msg)) if msg == "codec entry marker 4" => Ok(()),
-        _ => Error("unknown marker"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => Error("unknown marker"),
     }
 }

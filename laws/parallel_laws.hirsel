@@ -512,7 +512,27 @@ pub fn parallel_reads_handle_complex_wide_and_evolution(tasks: Tasks) -> Result[
     let p_req = plan(pf, typed_query(r_req, None, None)) ?=> |_| "plan req note"
     match read_all_rows_parallel(tasks, 4, r_req, pf, p_req, pdata, [], limits()) {
         Error(UnexpectedNull(col)) if col == "note" => (),
-        _ => return Error("expected UnexpectedNull(note) in parallel Checked read"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected UnexpectedNull(note) in parallel Checked read"),
     }
 
     // Make a file where group 3 has id >= 65536 to trigger OutOfRange in Checked narrowing.
@@ -542,7 +562,27 @@ pub fn parallel_reads_handle_complex_wide_and_evolution(tasks: Tasks) -> Result[
         wide_narrow_step,
     ) {
         Error(OutOfRange(col)) if col == "id" => Ok(()),
-        _ => Error("expected OutOfRange(id) in parallel Checked fold"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => Error("expected OutOfRange(id) in parallel Checked fold"),
     }
 }
 
@@ -662,7 +702,27 @@ pub fn parallel_edge_cases_and_error_propagation(tasks: Tasks) -> Result[(), Str
         },
     ) {
         Error(Shape(msg)) if msg == "boom-group-2" => (),
-        _ => return Error("expected Shape(boom-group-2) from write_groups_parallel"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Shape(boom-group-2) from write_groups_parallel"),
     }
 
     // 4. Corrupt chunk bytes and Over("chunk_bytes") limit refusal.
@@ -674,7 +734,27 @@ pub fn parallel_edge_cases_and_error_propagation(tasks: Tasks) -> Result[(), Str
     tight.chunk_bytes = 8
     match read_all_rows_parallel(tasks, 4, mr, mf, mp, multi, [], tight) {
         Error(Over(what)) if what == "chunk_bytes" => (),
-        _ => return Error("expected Over(chunk_bytes) from read_all_rows_parallel"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("expected Over(chunk_bytes) from read_all_rows_parallel"),
     }
     // Corrupt group 3's first chunk header and payload to trigger Corrupt/Truncated.
     let c3 = mf.groups[3].chunks[0]
@@ -683,6 +763,26 @@ pub fn parallel_edge_cases_and_error_propagation(tasks: Tasks) -> Result[(), Str
     multi[pos] = multi[pos] ^ 0xffu8
     match read_all_rows_parallel(tasks, 4, mr, mf, mp, multi, [], limits()) {
         Error(Corrupt(_)) | Error(Truncated) | Error(Decode) => Ok(()),
-        _ => Error("expected corruption fault from parallel read on damaged group 3"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => Error("expected corruption fault from parallel read on damaged group 3"),
     }
 }

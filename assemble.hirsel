@@ -41,7 +41,10 @@ fn unsigned_of(c: Cell, path: String) -> Result[u64, Fault] {
             Ok(int.truncate(x))
         },
         Missing => Error(null_at(path)),
-        _ => Error(Incompatible(leaf_name(path))),
+        parquet.Flag(..)
+            | parquet.Real(..)
+            | parquet.Chars(..)
+            | parquet.Octets(..) => Error(Incompatible(leaf_name(path))),
     }
 }
 
@@ -54,7 +57,10 @@ fn signed_of(c: Cell, path: String) -> Result[i64, Fault] {
             Ok(int.truncate(x))
         },
         Missing => Error(null_at(path)),
-        _ => Error(Incompatible(leaf_name(path))),
+        parquet.Flag(..)
+            | parquet.Real(..)
+            | parquet.Chars(..)
+            | parquet.Octets(..) => Error(Incompatible(leaf_name(path))),
     }
 }
 
@@ -67,11 +73,21 @@ fn put_scalar(op: u8, c: Cell, path: String, mut out: Bytes) -> Result[(), Fault
             Chars(t) => if t != "null" {
                 return Error(Incompatible(leaf_name(path)))
             },
-            _ => return Error(Incompatible(leaf_name(path))),
+            parquet.Missing
+                | parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Real(..)
+                | parquet.Octets(..) => return Error(Incompatible(leaf_name(path))),
         },
         1 => match c {
             Flag(x) => std.codec.put_bool(mut out, x),
-            _ => return Error(Incompatible(leaf_name(path))),
+            parquet.Missing
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Real(..)
+                | parquet.Chars(..)
+                | parquet.Octets(..) => return Error(Incompatible(leaf_name(path))),
         },
         2 => match c {
             Chars(t) => {
@@ -83,7 +99,12 @@ fn put_scalar(op: u8, c: Cell, path: String, mut out: Bytes) -> Result[(), Fault
                 }
                 std.codec.put_char(mut out, ch)
             },
-            _ => return Error(Incompatible(leaf_name(path))),
+            parquet.Missing
+                | parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Real(..)
+                | parquet.Octets(..) => return Error(Incompatible(leaf_name(path))),
         },
         3 | 4 | 5 | 6 => {
             let x = unsigned_of(c, path)?
@@ -132,11 +153,21 @@ fn put_scalar(op: u8, c: Cell, path: String, mut out: Bytes) -> Result[(), Fault
                 }
                 std.codec.put_f32(mut out, y)
             },
-            _ => return Error(Incompatible(leaf_name(path))),
+            parquet.Missing
+                | parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Chars(..)
+                | parquet.Octets(..) => return Error(Incompatible(leaf_name(path))),
         },
         12 => match c {
             Real(x) => std.codec.put_f64(mut out, x),
-            _ => return Error(Incompatible(leaf_name(path))),
+            parquet.Missing
+                | parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Chars(..)
+                | parquet.Octets(..) => return Error(Incompatible(leaf_name(path))),
         },
         _ => match c {
             Chars(t) => std.codec.put_string(mut out, t) ?=> |_| range_at(path),
@@ -144,7 +175,7 @@ fn put_scalar(op: u8, c: Cell, path: String, mut out: Bytes) -> Result[(), Fault
                 Some(t) => std.codec.put_string(mut out, t) ?=> |_| range_at(path),
                 None => return Error(range_at(path)),
             },
-            _ => return Error(Incompatible(leaf_name(path))),
+            parquet.Missing | parquet.Flag(..) | parquet.Signed(..) | parquet.Unsigned(..) | parquet.Real(..) => return Error(Incompatible(leaf_name(path))),
         },
     }
     Ok(())
@@ -188,7 +219,10 @@ fn build_nested(
             Octets(b) => std.codec.put_bytes(mut out, b) ?=> |_| range_at(path),
             Chars(t) => std.codec.put_bytes(mut out, string.as_bytes(t)) ?=> |_| range_at(path),
             Missing => return Error(null_at(path)),
-            _ => return Error(Incompatible(leaf_name(path))),
+            parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Real(..) => return Error(Incompatible(leaf_name(path))),
         }
         return Ok(())
     }
@@ -207,12 +241,21 @@ fn build_nested(
                         has_bound_under(row, path)
                     }
                 },
-                _ => return Error(Incompatible(child(path, "$present"))),
+                parquet.Signed(..)
+                    | parquet.Unsigned(..)
+                    | parquet.Real(..)
+                    | parquet.Chars(..)
+                    | parquet.Octets(..) => return Error(Incompatible(child(path, "$present"))),
             }
         } else {
             match row_cell(l, row, path)? {
                 Missing => false,
-                _ => true,
+                parquet.Flag(..)
+                    | parquet.Signed(..)
+                    | parquet.Unsigned(..)
+                    | parquet.Real(..)
+                    | parquet.Chars(..)
+                    | parquet.Octets(..) => true,
             }
         }
         if !present {
@@ -249,7 +292,11 @@ fn build_nested(
                 Error(Incompatible(tag))
             },
             Missing => Error(UnexpectedNull(tag)),
-            _ => Error(Incompatible(tag)),
+            parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Real(..)
+                | parquet.Octets(..) => Error(Incompatible(tag)),
         }
     } else if op == 18 {
         let n = std.codec.schema_word(expr, next)
@@ -293,7 +340,7 @@ fn build_definition(
                 let p = child(path, entry.name)
                 match map.get(l.defaults, p) {
                     Some(d) if !has_bound_under(row, p) => list.append(mut out, d),
-                    _ => build_nested(l, s, def, field, row, p, mut active, mut out)?,
+                    None | Some(..) => build_nested(l, s, def, field, row, p, mut active, mut out)?,
                 }
             }
             field = std.codec.schema_next(def, field)
@@ -304,7 +351,11 @@ fn build_definition(
     let chosen = match row_cell(l, row, tag_path)? {
         Chars(t) => t,
         Missing => return Error(UnexpectedNull(tag_path)),
-        _ => return Error(Incompatible(tag_path)),
+        parquet.Flag(..)
+            | parquet.Signed(..)
+            | parquet.Unsigned(..)
+            | parquet.Real(..)
+            | parquet.Octets(..) => return Error(Incompatible(tag_path)),
     }
     let mut field = 5u64
     for i in 0u64 .. n {
@@ -346,7 +397,11 @@ fn json_cell(
     let text = match c {
         Chars(t) => t,
         Missing => return Error(null_at(path)),
-        _ => return Error(Incompatible(leaf_name(path))),
+        parquet.Flag(..)
+            | parquet.Signed(..)
+            | parquet.Unsigned(..)
+            | parquet.Real(..)
+            | parquet.Octets(..) => return Error(Incompatible(leaf_name(path))),
     }
     let mut failed: Option[Fault] = None
     let mark = list.len(out)
@@ -980,7 +1035,7 @@ fn compile_fast_assemble_expr(
                             ),
                         )
                     },
-                    _ => {
+                    None | Some(..) => {
                         if !compile_fast_assemble_expr(
                             l,
                             s,
@@ -1035,7 +1090,11 @@ fn colbuf_cell(col: ColBuf, r: u64) -> Cell {
                 Int(_) => Signed(signed32(w)),
                 Uint(_) => Unsigned(int.widen(w)),
                 Float => Real(float.widen(float.from_bits32(w))),
-                _ => Missing,
+                parquet.Bool
+                    | parquet.Double
+                    | parquet.Text
+                    | parquet.Blob
+                    | parquet.Micros => Missing,
             }
         },
         BufDict32(dict, ids, kind) => {
@@ -1048,7 +1107,11 @@ fn colbuf_cell(col: ColBuf, r: u64) -> Cell {
                 Int(_) => Signed(signed32(w)),
                 Uint(_) => Unsigned(int.widen(w)),
                 Float => Real(float.widen(float.from_bits32(w))),
-                _ => Missing,
+                parquet.Bool
+                    | parquet.Double
+                    | parquet.Text
+                    | parquet.Blob
+                    | parquet.Micros => Missing,
             }
         },
         BufRaw64(raw, valid, kind) => {
@@ -1060,7 +1123,7 @@ fn colbuf_cell(col: ColBuf, r: u64) -> Cell {
                 Int(_) | Micros => Signed(int.truncate(w)),
                 Uint(_) => Unsigned(w),
                 Double => Real(float.from_bits64(w)),
-                _ => Missing,
+                parquet.Bool | parquet.Float | parquet.Text | parquet.Blob => Missing,
             }
         },
         BufDict64(dict, ids, kind) => {
@@ -1073,7 +1136,7 @@ fn colbuf_cell(col: ColBuf, r: u64) -> Cell {
                 Int(_) | Micros => Signed(int.truncate(w)),
                 Uint(_) => Unsigned(w),
                 Double => Real(float.from_bits64(w)),
-                _ => Missing,
+                parquet.Bool | parquet.Float | parquet.Text | parquet.Blob => Missing,
             }
         },
         BufBool(raw, valid) => {
@@ -1239,7 +1302,13 @@ fn compile_group_plan(
                     list.push(mut opcodes, 6u8)
                     all_fixed = false
                 },
-                _ => {
+                parquet.BufRaw32(..)
+                    | parquet.BufDict32(..)
+                    | parquet.BufRaw64(..)
+                    | parquet.BufDict64(..)
+                    | parquet.BufBool(..)
+                    | parquet.BufVar(..)
+                    | parquet.BufDictVar(..) => {
                     list.push(mut opcodes, 12u8)
                     all_fixed = false
                     all_fast = false
@@ -1256,7 +1325,12 @@ fn compile_group_plan(
                     list.push(mut opcodes, 7u8)
                     fixed_base += 4
                 },
-                _ => {
+                parquet.BufRaw32(..)
+                    | parquet.BufDict32(..)
+                    | parquet.BufRaw64(..)
+                    | parquet.BufDict64(..)
+                    | parquet.BufBool(..)
+                    | parquet.BufVar(..) => {
                     list.push(mut opcodes, 12u8)
                     all_fast = false
                 },
@@ -1931,7 +2005,10 @@ fn assemble_op_general(
             Octets(b) => std.codec.put_bytes(mut out, b) ?=> |_| range_at(fop.path),
             Chars(t) => std.codec.put_bytes(mut out, string.as_bytes(t)) ?=> |_| range_at(fop.path),
             Missing => return Error(null_at(fop.path)),
-            _ => return Error(Incompatible(leaf_name(fop.path))),
+            parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Real(..) => return Error(Incompatible(leaf_name(fop.path))),
         }
     } else {
         put_scalar(fop.op, c, fop.path, mut out)?
@@ -2074,7 +2151,10 @@ fn assemble_row_from_batch(
                     t,
                 ) => std.codec.put_bytes(mut out, string.as_bytes(t)) ?=> |_| range_at(fop.path),
                 Missing => return Error(null_at(fop.path)),
-                _ => return Error(Incompatible(leaf_name(fop.path))),
+                parquet.Flag(..)
+                    | parquet.Signed(..)
+                    | parquet.Unsigned(..)
+                    | parquet.Real(..) => return Error(Incompatible(leaf_name(fop.path))),
             }
         } else {
             put_scalar(fop.op, c, fop.path, mut out)?

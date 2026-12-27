@@ -69,13 +69,13 @@ fn comparable(kind: Kind, value: Cell) -> bool {
             Int(_) => true,
             Uint(_) => true,
             Micros => true,
-            _ => false,
+            parquet.Bool | parquet.Float | parquet.Double | parquet.Text | parquet.Blob => false,
         },
         Unsigned(_) => match kind {
             Int(_) => true,
             Uint(_) => true,
             Micros => true,
-            _ => false,
+            parquet.Bool | parquet.Float | parquet.Double | parquet.Text | parquet.Blob => false,
         },
         Real(_) => kind == Float || kind == Double,
         Chars(_) => kind == Text,
@@ -189,7 +189,12 @@ fn compare(a: Cell, b: Cell) -> Option[i8] {
     match a {
         Flag(x) => match b {
             Flag(y) => Some(order_u64(bit(x), bit(y))),
-            _ => None,
+            parquet.Missing
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Real(..)
+                | parquet.Chars(..)
+                | parquet.Octets(..) => None,
         },
         Signed(x) => match b {
             Signed(y) => Some(order_i64(x, y)),
@@ -198,7 +203,11 @@ fn compare(a: Cell, b: Cell) -> Option[i8] {
             } else {
                 Some(order_u64(int.truncate(x), y))
             },
-            _ => None,
+            parquet.Missing
+                | parquet.Flag(..)
+                | parquet.Real(..)
+                | parquet.Chars(..)
+                | parquet.Octets(..) => None,
         },
         Unsigned(x) => match b {
             Unsigned(y) => Some(order_u64(x, y)),
@@ -207,7 +216,11 @@ fn compare(a: Cell, b: Cell) -> Option[i8] {
             } else {
                 Some(order_u64(x, int.truncate(y)))
             },
-            _ => None,
+            parquet.Missing
+                | parquet.Flag(..)
+                | parquet.Real(..)
+                | parquet.Chars(..)
+                | parquet.Octets(..) => None,
         },
         Real(x) => match b {
             Real(y) => if std.float.is_nan(x) || std.float.is_nan(y) {
@@ -219,17 +232,26 @@ fn compare(a: Cell, b: Cell) -> Option[i8] {
             } else {
                 Some(0)
             },
-            _ => None,
+            parquet.Missing
+                | parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Chars(..)
+                | parquet.Octets(..) => None,
         },
         Chars(x) => match b {
             Chars(y) => Some(order_bytes(string.as_bytes(x), string.as_bytes(y))),
             Octets(y) => Some(order_bytes(string.as_bytes(x), y)),
-            _ => None,
+            parquet.Missing
+                | parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Real(..) => None,
         },
         Octets(x) => match b {
             Chars(y) => Some(order_bytes(x, string.as_bytes(y))),
             Octets(y) => Some(order_bytes(x, y)),
-            _ => None,
+            parquet.Missing | parquet.Flag(..) | parquet.Signed(..) | parquet.Unsigned(..) | parquet.Real(..) => None,
         },
         Missing => None,
     }
@@ -429,7 +451,12 @@ pub fn plan(f: File, q: Query) -> Result[Plan, Fault] {
 fn is_missing(c: Cell) -> bool {
     match c {
         Missing => true,
-        _ => false,
+        parquet.Flag(..)
+            | parquet.Signed(..)
+            | parquet.Unsigned(..)
+            | parquet.Real(..)
+            | parquet.Chars(..)
+            | parquet.Octets(..) => false,
     }
 }
 
@@ -504,7 +531,11 @@ fn compare_signed_target(x: i64, target: Cell) -> Option[i8] {
         } else {
             Some(order_u64(int.truncate(x), y))
         },
-        _ => None,
+        parquet.Missing
+            | parquet.Flag(..)
+            | parquet.Real(..)
+            | parquet.Chars(..)
+            | parquet.Octets(..) => None,
     }
 }
 
@@ -516,7 +547,11 @@ fn compare_unsigned_target(x: u64, target: Cell) -> Option[i8] {
         } else {
             Some(order_u64(x, int.truncate(y)))
         },
-        _ => None,
+        parquet.Missing
+            | parquet.Flag(..)
+            | parquet.Real(..)
+            | parquet.Chars(..)
+            | parquet.Octets(..) => None,
     }
 }
 
@@ -531,7 +566,12 @@ fn compare_real_target(x: f64, target: Cell) -> Option[i8] {
         } else {
             Some(0)
         },
-        _ => None,
+        parquet.Missing
+            | parquet.Flag(..)
+            | parquet.Signed(..)
+            | parquet.Unsigned(..)
+            | parquet.Chars(..)
+            | parquet.Octets(..) => None,
     }
 }
 
@@ -539,7 +579,11 @@ fn compare_bytes_target(x: Bytes, target: Cell) -> Option[i8] {
     match target {
         Chars(y) => Some(order_bytes(x, string.as_bytes(y))),
         Octets(y) => Some(order_bytes(x, y)),
-        _ => None,
+        parquet.Missing
+            | parquet.Flag(..)
+            | parquet.Signed(..)
+            | parquet.Unsigned(..)
+            | parquet.Real(..) => None,
     }
 }
 
@@ -554,7 +598,11 @@ fn buf_compare(col: ColBuf, r: u64, target: Cell) -> Option[i8] {
                 Int(_) => compare_signed_target(signed32(w), target),
                 Uint(_) => compare_unsigned_target(int.widen(w), target),
                 Float => compare_real_target(float.widen(float.from_bits32(w)), target),
-                _ => None,
+                parquet.Bool
+                    | parquet.Double
+                    | parquet.Text
+                    | parquet.Blob
+                    | parquet.Micros => None,
             }
         },
         BufDict32(dict, ids, kind) => {
@@ -567,7 +615,11 @@ fn buf_compare(col: ColBuf, r: u64, target: Cell) -> Option[i8] {
                 Int(_) => compare_signed_target(signed32(w), target),
                 Uint(_) => compare_unsigned_target(int.widen(w), target),
                 Float => compare_real_target(float.widen(float.from_bits32(w)), target),
-                _ => None,
+                parquet.Bool
+                    | parquet.Double
+                    | parquet.Text
+                    | parquet.Blob
+                    | parquet.Micros => None,
             }
         },
         BufRaw64(raw, valid, kind) => {
@@ -579,7 +631,7 @@ fn buf_compare(col: ColBuf, r: u64, target: Cell) -> Option[i8] {
                 Int(_) | Micros => compare_signed_target(int.truncate(w), target),
                 Uint(_) => compare_unsigned_target(w, target),
                 Double => compare_real_target(float.from_bits64(w), target),
-                _ => None,
+                parquet.Bool | parquet.Float | parquet.Text | parquet.Blob => None,
             }
         },
         BufDict64(dict, ids, kind) => {
@@ -592,7 +644,7 @@ fn buf_compare(col: ColBuf, r: u64, target: Cell) -> Option[i8] {
                 Int(_) | Micros => compare_signed_target(int.truncate(w), target),
                 Uint(_) => compare_unsigned_target(w, target),
                 Double => compare_real_target(float.from_bits64(w), target),
-                _ => None,
+                parquet.Bool | parquet.Float | parquet.Text | parquet.Blob => None,
             }
         },
         BufBool(raw, valid) => {
@@ -601,7 +653,12 @@ fn buf_compare(col: ColBuf, r: u64, target: Cell) -> Option[i8] {
             }
             match target {
                 Flag(y) => Some(order_u64(int.widen(raw[r]), bit(y))),
-                _ => None,
+                parquet.Missing
+                    | parquet.Signed(..)
+                    | parquet.Unsigned(..)
+                    | parquet.Real(..)
+                    | parquet.Chars(..)
+                    | parquet.Octets(..) => None,
             }
         },
         BufVar(data, offsets, valid, _) => {
@@ -786,7 +843,12 @@ fn collect_top_and(
 fn col_filter_priority(terms: List[ColTerm], kind: Kind) -> u64 {
     let is_var = match kind {
         Text | Blob => true,
-        _ => false,
+        parquet.Bool
+            | parquet.Int(..)
+            | parquet.Uint(..)
+            | parquet.Float
+            | parquet.Double
+            | parquet.Micros => false,
     }
     let mut has_null = false
     let mut has_eq = false
@@ -1388,7 +1450,7 @@ fn decode_staged_with_index(
     }
     let pred = match p.filter {
         Some(q) if !must_match(f, index, q) => Some(compile_pred(q, names)),
-        _ => None,
+        None | Some(..) => None,
     }
     let all_pass = !option.is_some(pred)
     decode_group_two_stage(
@@ -1426,7 +1488,12 @@ fn variable_size(col: ColBuf, r: u64) -> u64 {
             let i: u64 = int.widen(ids[r])
             offsets[i + 1] - offsets[i]
         },
-        _ => 0u64,
+        parquet.BufRaw32(..)
+            | parquet.BufDict32(..)
+            | parquet.BufRaw64(..)
+            | parquet.BufDict64(..)
+            | parquet.BufBool(..)
+            | parquet.BufDictVar(..) => 0u64,
     }
 }
 
@@ -1492,7 +1559,12 @@ fn cell_at(col: ColBuf, r: u64) -> Cell {
             match kind {
                 Float => Real(float.widen(float.from_bits32(w))),
                 Uint(_) => Unsigned(int.widen(w)),
-                _ => Signed(signed32(w)),
+                parquet.Bool
+                    | parquet.Int(..)
+                    | parquet.Double
+                    | parquet.Text
+                    | parquet.Blob
+                    | parquet.Micros => Signed(signed32(w)),
             }
         },
         BufDict32(dict, ids, kind) => {
@@ -1500,7 +1572,12 @@ fn cell_at(col: ColBuf, r: u64) -> Cell {
             match kind {
                 Float => Real(float.widen(float.from_bits32(w))),
                 Uint(_) => Unsigned(int.widen(w)),
-                _ => Signed(signed32(w)),
+                parquet.Bool
+                    | parquet.Int(..)
+                    | parquet.Double
+                    | parquet.Text
+                    | parquet.Blob
+                    | parquet.Micros => Signed(signed32(w)),
             }
         },
         BufRaw64(raw, _, kind) => {
@@ -1508,7 +1585,12 @@ fn cell_at(col: ColBuf, r: u64) -> Cell {
             match kind {
                 Double => Real(float.from_bits64(w)),
                 Uint(_) => Unsigned(w),
-                _ => Signed(int.truncate(w)),
+                parquet.Bool
+                    | parquet.Int(..)
+                    | parquet.Float
+                    | parquet.Text
+                    | parquet.Blob
+                    | parquet.Micros => Signed(int.truncate(w)),
             }
         },
         BufDict64(dict, ids, kind) => {
@@ -1516,7 +1598,12 @@ fn cell_at(col: ColBuf, r: u64) -> Cell {
             match kind {
                 Double => Real(float.from_bits64(w)),
                 Uint(_) => Unsigned(w),
-                _ => Signed(int.truncate(w)),
+                parquet.Bool
+                    | parquet.Int(..)
+                    | parquet.Float
+                    | parquet.Text
+                    | parquet.Blob
+                    | parquet.Micros => Signed(int.truncate(w)),
             }
         },
         BufBool(raw, _) => Flag(raw[r] != 0),
@@ -1771,7 +1858,10 @@ pub fn col_dict_ids(g: ColumnGroup, col: u64) -> View[List[u32]] in g {
         BufDict32(_, ids, _) => list.slice(ids, 0, list.len(ids)),
         BufDict64(_, ids, _) => list.slice(ids, 0, list.len(ids)),
         BufDictVar(_, _, ids, _) => list.slice(ids, 0, list.len(ids)),
-        _ => list.slice(g.empty_u32, 0, 0),
+        parquet.BufRaw32(..)
+            | parquet.BufRaw64(..)
+            | parquet.BufBool(..)
+            | parquet.BufVar(..) => list.slice(g.empty_u32, 0, 0),
     }
 }
 
@@ -1779,7 +1869,12 @@ pub fn col_dict_ids(g: ColumnGroup, col: u64) -> View[List[u32]] in g {
 pub fn col_dict_u32(g: ColumnGroup, col: u64) -> View[List[u32]] in g {
     match g.cols[col] {
         BufDict32(dict, _, _) => list.slice(dict, 0, list.len(dict)),
-        _ => list.slice(g.empty_u32, 0, 0),
+        parquet.BufRaw32(..)
+            | parquet.BufRaw64(..)
+            | parquet.BufDict64(..)
+            | parquet.BufBool(..)
+            | parquet.BufVar(..)
+            | parquet.BufDictVar(..) => list.slice(g.empty_u32, 0, 0),
     }
 }
 
@@ -1787,7 +1882,12 @@ pub fn col_dict_u32(g: ColumnGroup, col: u64) -> View[List[u32]] in g {
 pub fn col_dict_u64(g: ColumnGroup, col: u64) -> View[List[u64]] in g {
     match g.cols[col] {
         BufDict64(dict, _, _) => list.slice(dict, 0, list.len(dict)),
-        _ => list.slice(g.empty_u64, 0, 0),
+        parquet.BufRaw32(..)
+            | parquet.BufDict32(..)
+            | parquet.BufRaw64(..)
+            | parquet.BufBool(..)
+            | parquet.BufVar(..)
+            | parquet.BufDictVar(..) => list.slice(g.empty_u64, 0, 0),
     }
 }
 
@@ -1802,7 +1902,10 @@ pub fn col_dict_entry_count(g: ColumnGroup, col: u64) -> u64 {
         } else {
             0u64
         },
-        _ => 0u64,
+        parquet.BufRaw32(..)
+            | parquet.BufRaw64(..)
+            | parquet.BufBool(..)
+            | parquet.BufVar(..) => 0u64,
     }
 }
 
@@ -1911,7 +2014,10 @@ pub fn col_dict_counts(g: ColumnGroup, col: u64, mut counts: List[u64]) -> bool 
             }
             true
         },
-        _ => false,
+        parquet.BufRaw32(..)
+            | parquet.BufRaw64(..)
+            | parquet.BufBool(..)
+            | parquet.BufVar(..) => false,
     }
 }
 
@@ -1975,7 +2081,11 @@ pub fn col_gather_u32(g: ColumnGroup, col: u64, mut out_vals: List[u32], mut out
                 }
             }
         },
-        _ => (),
+        parquet.BufRaw64(..)
+            | parquet.BufDict64(..)
+            | parquet.BufBool(..)
+            | parquet.BufVar(..)
+            | parquet.BufDictVar(..) => (),
     }
 }
 
@@ -2038,7 +2148,11 @@ pub fn col_gather_u64(g: ColumnGroup, col: u64, mut out_vals: List[u64], mut out
                 }
             }
         },
-        _ => (),
+        parquet.BufRaw32(..)
+            | parquet.BufDict32(..)
+            | parquet.BufBool(..)
+            | parquet.BufVar(..)
+            | parquet.BufDictVar(..) => (),
     }
 }
 
@@ -2091,7 +2205,11 @@ pub fn col_fold_u32[A](g: ColumnGroup, col: u64, take init: A, step: scoped fn(A
                 }
             }
         },
-        _ => (),
+        parquet.BufRaw64(..)
+            | parquet.BufDict64(..)
+            | parquet.BufBool(..)
+            | parquet.BufVar(..)
+            | parquet.BufDictVar(..) => (),
     }
     take acc
 }
@@ -2145,7 +2263,11 @@ pub fn col_fold_u64[A](g: ColumnGroup, col: u64, take init: A, step: scoped fn(A
                 }
             }
         },
-        _ => (),
+        parquet.BufRaw32(..)
+            | parquet.BufDict32(..)
+            | parquet.BufBool(..)
+            | parquet.BufVar(..)
+            | parquet.BufDictVar(..) => (),
     }
     take acc
 }
@@ -2225,7 +2347,11 @@ pub fn col_fold_var[A](
                 }
             }
         },
-        _ => (),
+        parquet.BufRaw32(..)
+            | parquet.BufDict32(..)
+            | parquet.BufRaw64(..)
+            | parquet.BufDict64(..)
+            | parquet.BufBool(..) => (),
     }
     take acc
 }
@@ -2656,7 +2782,7 @@ pub fn col_agg_i64(g: ColumnGroup, col: u64) -> IntAgg {
                 }
             }
         },
-        _ => (),
+        parquet.BufVar(..) | parquet.BufDictVar(..) => (),
     }
     if count == 0 {
         IntAgg(count: 0, sum: 0, min: 0, max: 0)
@@ -3051,7 +3177,7 @@ pub fn col_agg_u64(g: ColumnGroup, col: u64) -> UintAgg {
                 }
             }
         },
-        _ => (),
+        parquet.BufVar(..) | parquet.BufDictVar(..) => (),
     }
     if count == 0 {
         UintAgg(count: 0, sum: 0, min: 0, max: 0)
@@ -3180,7 +3306,7 @@ pub fn col_agg_f64(g: ColumnGroup, col: u64) -> FloatAgg {
                 }
             }
         },
-        _ => (),
+        parquet.BufBool(..) | parquet.BufVar(..) | parquet.BufDictVar(..) => (),
     }
     FloatAgg(count, sum, min: mn, max: mx, nans)
 }
@@ -3270,7 +3396,11 @@ pub fn col_agg_var(g: ColumnGroup, col: u64) -> VarAgg {
                 }
             }
         },
-        _ => (),
+        parquet.BufRaw32(..)
+            | parquet.BufDict32(..)
+            | parquet.BufRaw64(..)
+            | parquet.BufDict64(..)
+            | parquet.BufBool(..) => (),
     }
     if count == 0 {
         VarAgg(count: 0, total_bytes: 0, min_len: 0, max_len: 0)
@@ -3299,7 +3429,11 @@ pub fn col_var_len(g: ColumnGroup, col: u64, index: u64) -> u64 {
                 span - 4
             }
         },
-        _ => 0u64,
+        parquet.BufRaw32(..)
+            | parquet.BufDict32(..)
+            | parquet.BufRaw64(..)
+            | parquet.BufDict64(..)
+            | parquet.BufBool(..) => 0u64,
     }
 }
 
@@ -3325,7 +3459,11 @@ pub fn col_var_bytes(g: ColumnGroup, col: u64, index: u64) -> View[Bytes] in g {
                 list.slice(data, lo + 4, hi)
             }
         },
-        _ => list.slice(g.empty_bytes, 0, 0),
+        parquet.BufRaw32(..)
+            | parquet.BufDict32(..)
+            | parquet.BufRaw64(..)
+            | parquet.BufDict64(..)
+            | parquet.BufBool(..) => list.slice(g.empty_bytes, 0, 0),
     }
 }
 
@@ -3790,7 +3928,13 @@ fn eval_single_term_and(term: ColTerm, col: ColBuf, rows: u64, mut mask: Bytes, 
                         mut mask,
                         mut kept,
                     ),
-                    _ => for r in 0u64 .. rows {
+                    parquet.Missing
+                        | parquet.Flag(..)
+                        | parquet.Signed(..)
+                        | parquet.Unsigned(..)
+                        | parquet.Real(..)
+                        | parquet.Chars(..)
+                        | parquet.Octets(..) => for r in 0u64 .. rows {
                         if mask[r] != 0u8 {
                             let ok = match buf_compare(col, r, target) {
                                 Some(o) => op_matches(op, o),
@@ -3829,7 +3973,13 @@ fn eval_single_term_and(term: ColTerm, col: ColBuf, rows: u64, mut mask: Bytes, 
                         mut mask,
                         mut kept,
                     ),
-                    _ => for r in 0u64 .. rows {
+                    parquet.Missing
+                        | parquet.Flag(..)
+                        | parquet.Signed(..)
+                        | parquet.Unsigned(..)
+                        | parquet.Real(..)
+                        | parquet.Chars(..)
+                        | parquet.Octets(..) => for r in 0u64 .. rows {
                         if mask[r] != 0u8 {
                             let ok = match buf_compare(col, r, target) {
                                 Some(o) => op_matches(op, o),
@@ -3842,7 +3992,12 @@ fn eval_single_term_and(term: ColTerm, col: ColBuf, rows: u64, mut mask: Bytes, 
                         }
                     },
                 },
-                _ => for r in 0u64 .. rows {
+                parquet.Bool
+                    | parquet.Float
+                    | parquet.Double
+                    | parquet.Text
+                    | parquet.Blob
+                    | parquet.Micros => for r in 0u64 .. rows {
                     if mask[r] != 0u8 {
                         let ok = match buf_compare(col, r, target) {
                             Some(o) => op_matches(op, o),
@@ -3870,7 +4025,12 @@ fn eval_single_term_and(term: ColTerm, col: ColBuf, rows: u64, mut mask: Bytes, 
                         mut mask,
                         mut kept,
                     ),
-                    _ => for r in 0u64 .. rows {
+                    parquet.Missing
+                        | parquet.Flag(..)
+                        | parquet.Signed(..)
+                        | parquet.Real(..)
+                        | parquet.Chars(..)
+                        | parquet.Octets(..) => for r in 0u64 .. rows {
                         if mask[r] != 0u8 {
                             let ok = match buf_compare(col, r, target) {
                                 Some(o) => op_matches(op, o),
@@ -3897,7 +4057,12 @@ fn eval_single_term_and(term: ColTerm, col: ColBuf, rows: u64, mut mask: Bytes, 
                         mut mask,
                         mut kept,
                     ),
-                    _ => for r in 0u64 .. rows {
+                    parquet.Missing
+                        | parquet.Flag(..)
+                        | parquet.Unsigned(..)
+                        | parquet.Real(..)
+                        | parquet.Chars(..)
+                        | parquet.Octets(..) => for r in 0u64 .. rows {
                         if mask[r] != 0u8 {
                             let ok = match buf_compare(col, r, target) {
                                 Some(o) => op_matches(op, o),
@@ -3910,7 +4075,7 @@ fn eval_single_term_and(term: ColTerm, col: ColBuf, rows: u64, mut mask: Bytes, 
                         }
                     },
                 },
-                _ => for r in 0u64 .. rows {
+                parquet.Bool | parquet.Float | parquet.Double | parquet.Text | parquet.Blob => for r in 0u64 .. rows {
                     if mask[r] != 0u8 {
                         let ok = match buf_compare(col, r, target) {
                             Some(o) => op_matches(op, o),
@@ -3923,7 +4088,7 @@ fn eval_single_term_and(term: ColTerm, col: ColBuf, rows: u64, mut mask: Bytes, 
                     }
                 },
             },
-            _ => for r in 0u64 .. rows {
+            parquet.BufDict32(..) | parquet.BufDict64(..) | parquet.BufBool(..) | parquet.BufVar(..) | parquet.BufDictVar(..) => for r in 0u64 .. rows {
                 if mask[r] != 0u8 {
                     let ok = match buf_compare(col, r, target) {
                         Some(o) => op_matches(op, o),
@@ -3943,7 +4108,13 @@ fn cell_as_i32(c: Cell) -> Option[i32] {
     match c {
         Signed(t) if t >= -2147483648i64 && t <= 2147483647i64 => Some(int.truncate(t)),
         Unsigned(t) if t <= 2147483647u64 => Some(int.truncate(t)),
-        _ => None,
+        parquet.Missing
+            | parquet.Flag(..)
+            | parquet.Signed(..)
+            | parquet.Unsigned(..)
+            | parquet.Real(..)
+            | parquet.Chars(..)
+            | parquet.Octets(..) => None,
     }
 }
 
@@ -3951,7 +4122,13 @@ fn cell_as_u32(c: Cell) -> Option[u32] {
     match c {
         Unsigned(t) if t <= 0xffffffffu64 => Some(int.narrow(t)),
         Signed(t) if t >= 0 && t <= 0xffffffffi64 => Some(int.truncate(t)),
-        _ => None,
+        parquet.Missing
+            | parquet.Flag(..)
+            | parquet.Signed(..)
+            | parquet.Unsigned(..)
+            | parquet.Real(..)
+            | parquet.Chars(..)
+            | parquet.Octets(..) => None,
     }
 }
 
@@ -3959,7 +4136,12 @@ fn cell_as_i64(c: Cell) -> Option[i64] {
     match c {
         Signed(t) => Some(t),
         Unsigned(t) if t <= 0x7fffffffffffffffu64 => Some(int.truncate(t)),
-        _ => None,
+        parquet.Missing
+            | parquet.Flag(..)
+            | parquet.Unsigned(..)
+            | parquet.Real(..)
+            | parquet.Chars(..)
+            | parquet.Octets(..) => None,
     }
 }
 
@@ -3967,7 +4149,12 @@ fn cell_as_u64(c: Cell) -> Option[u64] {
     match c {
         Unsigned(t) => Some(t),
         Signed(t) if t >= 0 => Some(int.truncate(t)),
-        _ => None,
+        parquet.Missing
+            | parquet.Flag(..)
+            | parquet.Signed(..)
+            | parquet.Real(..)
+            | parquet.Chars(..)
+            | parquet.Octets(..) => None,
     }
 }
 
@@ -3988,7 +4175,7 @@ fn eval_col_terms_and_into(
             TermIsNull => {
                 has_is_null = true
             },
-            _ => {
+            parquet.TermCmp(..) | parquet.TermNotNull => {
                 has_non_null_req = true
             },
         }
@@ -4114,7 +4301,10 @@ fn eval_col_terms_and_into(
             }
             return
         },
-        _ => (),
+        parquet.BufRaw32(..)
+            | parquet.BufRaw64(..)
+            | parquet.BufBool(..)
+            | parquet.BufVar(..) => (),
     }
     // Try to fuse one lower bound (Gt/Ge) and one upper bound (Lt/Le) into a single pass.
     let nt = list.len(terms)
@@ -4130,9 +4320,18 @@ fn eval_col_terms_and_into(
                             Uint(_) => option.is_some(cell_as_u32(target)),
                             Float => match target {
                                 Real(_) => true,
-                                _ => false,
+                                parquet.Missing
+                                    | parquet.Flag(..)
+                                    | parquet.Signed(..)
+                                    | parquet.Unsigned(..)
+                                    | parquet.Chars(..)
+                                    | parquet.Octets(..) => false,
                             },
-                            _ => false,
+                            parquet.Bool
+                                | parquet.Double
+                                | parquet.Text
+                                | parquet.Blob
+                                | parquet.Micros => false,
                         }
                         if fits {
                             if (op == 3 || op == 4) && lo_idx == nt {
@@ -4198,7 +4397,11 @@ fn eval_col_terms_and_into(
                                 mut kept,
                             )
                         },
-                        _ => (),
+                        parquet.Bool
+                            | parquet.Double
+                            | parquet.Text
+                            | parquet.Blob
+                            | parquet.Micros => (),
                     }
                 } else {
                     lo_idx = nt
@@ -4213,9 +4416,14 @@ fn eval_col_terms_and_into(
                             Uint(_) => option.is_some(cell_as_u64(target)),
                             Double => match target {
                                 Real(_) => true,
-                                _ => false,
+                                parquet.Missing
+                                    | parquet.Flag(..)
+                                    | parquet.Signed(..)
+                                    | parquet.Unsigned(..)
+                                    | parquet.Chars(..)
+                                    | parquet.Octets(..) => false,
                             },
-                            _ => false,
+                            parquet.Bool | parquet.Float | parquet.Text | parquet.Blob => false,
                         }
                         if fits {
                             if (op == 3 || op == 4) && lo_idx == nt {
@@ -4280,14 +4488,14 @@ fn eval_col_terms_and_into(
                                 mut kept,
                             )
                         },
-                        _ => (),
+                        parquet.Bool | parquet.Float | parquet.Text | parquet.Blob => (),
                     }
                 } else {
                     lo_idx = nt
                     hi_idx = nt
                 }
             },
-            _ => (),
+            parquet.BufDict32(..) | parquet.BufDict64(..) | parquet.BufBool(..) | parquet.BufVar(..) | parquet.BufDictVar(..) => (),
         }
     }
     for i in 0u64 .. nt {
@@ -4346,7 +4554,9 @@ fn eval_pred_or_masked(
                 }
             }
         },
-        _ => for r in 0u64 .. rows {
+        parquet.CmpCol(..)
+            | parquet.CmpIsNull(..)
+            | parquet.CmpNotNull(..) => for r in 0u64 .. rows {
             if active[r] != 0u8 && out_mask[r] == 0u8 && holds_bufs(cp, cols, r) {
                 out_mask[r] = 1u8
                 out_kept += 1

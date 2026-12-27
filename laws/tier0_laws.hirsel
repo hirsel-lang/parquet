@@ -494,13 +494,53 @@ pub fn tier0b_zstd_decoder_reuse_and_checksum_free_frames_match_oneshot(
             list.clear(mut out)
             match zstd_decode_reused(mut zr, bad, list.len(expected), mut out) {
                 Error(Corrupt(_)) => (),
-                _ => return Error("trial \(i): corrupt zstd stream was not refused"),
+                Ok(..)
+                    | Error(
+                        parquet.NotParquet
+                            | parquet.Truncated
+                            | parquet.Corrupt(..)
+                            | parquet.Unsupported(..)
+                            | parquet.Over(..)
+                            | parquet.MissingRange(..)
+                            | parquet.NoColumn(..)
+                            | parquet.MissingColumn(..)
+                            | parquet.Incompatible(..)
+                            | parquet.Nullability(..)
+                            | parquet.Narrowing(..)
+                            | parquet.UnexpectedNull(..)
+                            | parquet.OutOfRange(..)
+                            | parquet.Partial(..)
+                            | parquet.Predicate(..)
+                            | parquet.Shape(..)
+                            | parquet.Rejected(..)
+                            | parquet.Decode,
+                    ) => return Error("trial \(i): corrupt zstd stream was not refused"),
             }
             // Wrong plain length must also be refused.
             list.clear(mut out)
             match zstd_decode_reused(mut zr, wire, list.len(expected) + 1, mut out) {
                 Error(Corrupt(_)) => (),
-                _ => return Error("trial \(i): mismatched plain length was not refused"),
+                Ok(..)
+                    | Error(
+                        parquet.NotParquet
+                            | parquet.Truncated
+                            | parquet.Corrupt(..)
+                            | parquet.Unsupported(..)
+                            | parquet.Over(..)
+                            | parquet.MissingRange(..)
+                            | parquet.NoColumn(..)
+                            | parquet.MissingColumn(..)
+                            | parquet.Incompatible(..)
+                            | parquet.Nullability(..)
+                            | parquet.Narrowing(..)
+                            | parquet.UnexpectedNull(..)
+                            | parquet.OutOfRange(..)
+                            | parquet.Partial(..)
+                            | parquet.Predicate(..)
+                            | parquet.Shape(..)
+                            | parquet.Rejected(..)
+                            | parquet.Decode,
+                    ) => return Error("trial \(i): mismatched plain length was not refused"),
             }
         }
     }
@@ -803,7 +843,12 @@ fn column_group_to_canonical_bytes(g: ColumnGroup, _ctx: u64) -> Bytes {
                             Real(float.widen(float.from_bits32(w))),
                         ),
                         Uint(_) => encode_cell_canonical(mut out, Unsigned(int.widen(w))),
-                        _ => encode_cell_canonical(mut out, Signed(signed32(w))),
+                        parquet.Bool
+                            | parquet.Int(..)
+                            | parquet.Double
+                            | parquet.Text
+                            | parquet.Blob
+                            | parquet.Micros => encode_cell_canonical(mut out, Signed(signed32(w))),
                     }
                 },
                 Dict32Layout => {
@@ -818,7 +863,15 @@ fn column_group_to_canonical_bytes(g: ColumnGroup, _ctx: u64) -> Bytes {
                                 Real(float.widen(float.from_bits32(w))),
                             ),
                             Uint(_) => encode_cell_canonical(mut out, Unsigned(int.widen(w))),
-                            _ => encode_cell_canonical(mut out, Signed(signed32(w))),
+                            parquet.Bool
+                                | parquet.Int(..)
+                                | parquet.Double
+                                | parquet.Text
+                                | parquet.Blob
+                                | parquet.Micros => encode_cell_canonical(
+                                mut out,
+                                Signed(signed32(w)),
+                            ),
                         }
                     }
                 },
@@ -827,7 +880,15 @@ fn column_group_to_canonical_bytes(g: ColumnGroup, _ctx: u64) -> Bytes {
                     match kind {
                         Double => encode_cell_canonical(mut out, Real(float.from_bits64(w))),
                         Uint(_) => encode_cell_canonical(mut out, Unsigned(w)),
-                        _ => encode_cell_canonical(mut out, Signed(int.truncate(w))),
+                        parquet.Bool
+                            | parquet.Int(..)
+                            | parquet.Float
+                            | parquet.Text
+                            | parquet.Blob
+                            | parquet.Micros => encode_cell_canonical(
+                            mut out,
+                            Signed(int.truncate(w)),
+                        ),
                     }
                 },
                 Dict64Layout => {
@@ -839,7 +900,15 @@ fn column_group_to_canonical_bytes(g: ColumnGroup, _ctx: u64) -> Bytes {
                         match kind {
                             Double => encode_cell_canonical(mut out, Real(float.from_bits64(w))),
                             Uint(_) => encode_cell_canonical(mut out, Unsigned(w)),
-                            _ => encode_cell_canonical(mut out, Signed(int.truncate(w))),
+                            parquet.Bool
+                                | parquet.Int(..)
+                                | parquet.Float
+                                | parquet.Text
+                                | parquet.Blob
+                                | parquet.Micros => encode_cell_canonical(
+                                mut out,
+                                Signed(int.truncate(w)),
+                            ),
                         }
                     }
                 },

@@ -148,7 +148,16 @@ fn gunzip(data: Bytes, plain: u64, mut out: Bytes) -> Result[(), Fault] {
     match std.flate.decode(mut out, std.flate.Gzip, data, plain) {
         Ok(()) => return Ok(()),
         Error(std.flate.Data(std.flate.TrailingData(_))) => list.truncate(mut out, entry),
-        Error(_) => {
+        Error(
+            std.flate.Data(
+                std.flate.Truncated
+                    | std.flate.Corrupt(..)
+                    | std.flate.Header
+                    | std.flate.Checksum
+                    | std.flate.TooLarge
+                    | std.flate.TrailingData(..),
+            ),
+        ) => {
             list.truncate(mut out, entry)
             return Error(corrupt("gzip page"))
         },
@@ -162,7 +171,7 @@ fn gunzip(data: Bytes, plain: u64, mut out: Bytes) -> Result[(), Fault] {
             Ok(step) if step.stop == std.flate.Done && step.consumed > 0 => {
                 at += step.consumed
             },
-            _ => {
+            Ok(..) | Error(..) => {
                 list.truncate(mut out, entry)
                 return Error(corrupt("gzip page"))
             },
@@ -273,7 +282,20 @@ fn zstd_decode_reused(
                 Error(
                     std.zstd.Data(std.zstd.WindowTooLarge(_)),
                 ) => list.truncate(mut out, start_len),
-                Error(_) => {
+                Error(
+                    std.zstd.Data(
+                        std.zstd.Truncated
+                            | std.zstd.BadMagic
+                            | std.zstd.ReservedBit
+                            | std.zstd.Corrupt
+                            | std.zstd.BlockOversize
+                            | std.zstd.Checksum
+                            | std.zstd.ContentSize
+                            | std.zstd.WindowTooLarge(..)
+                            | std.zstd.TooLarge
+                            | std.zstd.TrailingData(..),
+                    ),
+                ) => {
                     list.truncate(mut out, start_len)
                     return Error(corrupt("zstd page"))
                 },
@@ -2148,7 +2170,14 @@ fn validate_raw32(
             }
             Ok(())
         },
-        _ => Ok(()),
+        parquet.Bool
+            | parquet.Int(..)
+            | parquet.Uint(..)
+            | parquet.Float
+            | parquet.Double
+            | parquet.Text
+            | parquet.Blob
+            | parquet.Micros => Ok(()),
     }
 }
 
@@ -2169,7 +2198,14 @@ fn validate_word32(w: u32, kind: Kind, name: String) -> Result[(), Fault] {
             }
             Ok(())
         },
-        _ => Ok(()),
+        parquet.Bool
+            | parquet.Int(..)
+            | parquet.Uint(..)
+            | parquet.Float
+            | parquet.Double
+            | parquet.Text
+            | parquet.Blob
+            | parquet.Micros => Ok(()),
     }
 }
 
@@ -2304,7 +2340,7 @@ fn terms_allow_null(terms: List[ColTerm]) -> bool {
     for t in terms {
         match t {
             TermIsNull => (),
-            _ => return false,
+            parquet.TermCmp(..) | parquet.TermNotNull => return false,
         }
     }
     true
@@ -2431,7 +2467,11 @@ fn eval_terms_u32(w: u32, kind: Kind, terms: List[ColTerm]) -> bool {
                     Int(_) => compare_signed_target(signed32(w), target),
                     Uint(_) => compare_unsigned_target(int.widen(w), target),
                     Float => compare_real_target(float.widen(float.from_bits32(w)), target),
-                    _ => None,
+                    parquet.Bool
+                        | parquet.Double
+                        | parquet.Text
+                        | parquet.Blob
+                        | parquet.Micros => None,
                 }
                 let Some(o) = cmp else {
                     return false
@@ -2455,7 +2495,7 @@ fn eval_terms_u64(w: u64, kind: Kind, terms: List[ColTerm]) -> bool {
                     Int(_) | Micros => compare_signed_target(int.truncate(w), target),
                     Uint(_) => compare_unsigned_target(w, target),
                     Double => compare_real_target(float.from_bits64(w), target),
-                    _ => None,
+                    parquet.Bool | parquet.Float | parquet.Text | parquet.Blob => None,
                 }
                 let Some(o) = cmp else {
                     return false
@@ -2477,7 +2517,12 @@ fn eval_terms_bool(b: u8, terms: List[ColTerm]) -> bool {
             TermCmp(op, target) => {
                 let cmp = match target {
                     Flag(y) => Some(order_u64(int.widen(b), bit(y))),
-                    _ => None,
+                    parquet.Missing
+                        | parquet.Signed(..)
+                        | parquet.Unsigned(..)
+                        | parquet.Real(..)
+                        | parquet.Chars(..)
+                        | parquet.Octets(..) => None,
                 }
                 let Some(o) = cmp else {
                     return false
@@ -2583,7 +2628,10 @@ fn empty_col_buf(kind: Kind) -> ColBuf {
         Float => BufRaw32(list.new(), list.new(), kind),
         Text => BufVar(list.new(), [0u64], list.new(), true),
         Blob => BufVar(list.new(), [0u64], list.new(), false),
-        _ => BufRaw64(list.new(), list.new(), kind),
+        parquet.Int(..)
+            | parquet.Uint(..)
+            | parquet.Double
+            | parquet.Micros => BufRaw64(list.new(), list.new(), kind),
     }
 }
 
@@ -2749,7 +2797,13 @@ fn decode_chunk_raw32(
     let mut dict_raw_buf: Bytes = list.new()
     let full_width32 = match kind {
         Int(32) | Uint(32) | Float => true,
-        _ => false,
+        parquet.Bool
+            | parquet.Int(..)
+            | parquet.Uint(..)
+            | parquet.Double
+            | parquet.Text
+            | parquet.Blob
+            | parquet.Micros => false,
     }
     let mut dict_match: Bytes = list.new()
     let mut any_dict_match = true
@@ -4523,7 +4577,10 @@ fn decode_chunk_filtered(
             col_preds,
             page_stats,
         ),
-        _ => decode_chunk_raw64(
+        parquet.Int(..)
+            | parquet.Uint(..)
+            | parquet.Double
+            | parquet.Micros => decode_chunk_raw64(
             chunk,
             field,
             kind,

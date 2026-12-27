@@ -228,7 +228,7 @@ fn json_atom(op: u8, raw: Bytes, mut pos: u64, mut out: std.json.Builder) -> Res
             std.json.builder_string(mut out, "Infinity")
         },
         Chars(value) => std.json.builder_string(mut out, value),
-        _ => return Error(bad()),
+        parquet.Missing | parquet.Octets(..) => return Error(bad()),
     }
     Ok(())
 }
@@ -271,7 +271,16 @@ fn json_step(
             std.json.builder_key(mut out, entry_name(body, name_at)?)
             return Ok(())
         },
-        _ => {
+        std.codec_walk.Scalar(..)
+            | std.codec_walk.Blob(..)
+            | std.codec_walk.Items(..)
+            | std.codec_walk.Pairs(..)
+            | std.codec_walk.Absent
+            | std.codec_walk.Present
+            | std.codec_walk.Outcome(..)
+            | std.codec_walk.Group(..)
+            | std.codec_walk.Record(..)
+            | std.codec_walk.Variant(..) => {
             let n = list.len(frames)
             if n != 0 {
                 if let JMap(has_key) = frames[n - 1] {
@@ -301,7 +310,15 @@ fn json_step(
                     std.json.end_array(mut out)
                     std.json.end_object(mut out)
                 },
-                _ => {
+                std.codec_walk.Items(..)
+                    | std.codec_walk.Pairs(..)
+                    | std.codec_walk.Present
+                    | std.codec_walk.Outcome(..)
+                    | std.codec_walk.Group(..)
+                    | std.codec_walk.Record(..)
+                    | std.codec_walk.Field(..)
+                    | std.codec_walk.Variant(..)
+                    | std.codec_walk.Close => {
                     let opened = match step {
                         Items(_) => JArray,
                         Group(_) => JArray,
@@ -318,7 +335,13 @@ fn json_step(
                                 JParts
                             }
                         },
-                        _ => JParts,
+                        std.codec_walk.Scalar(..)
+                            | std.codec_walk.Blob(..)
+                            | std.codec_walk.Absent
+                            | std.codec_walk.Present
+                            | std.codec_walk.Outcome(..)
+                            | std.codec_walk.Field(..)
+                            | std.codec_walk.Close => JParts,
                     }
                     let opens = if opened == JParts {
                         2u64
@@ -355,7 +378,15 @@ fn json_step(
                                     name_at,
                                     _,
                                 ) => jopen(mut out, entry_name(body, name_at)?),
-                                _ => return Error(bad()),
+                                std.codec_walk.Scalar(..)
+                                    | std.codec_walk.Blob(..)
+                                    | std.codec_walk.Items(..)
+                                    | std.codec_walk.Pairs(..)
+                                    | std.codec_walk.Absent
+                                    | std.codec_walk.Group(..)
+                                    | std.codec_walk.Record(..)
+                                    | std.codec_walk.Field(..)
+                                    | std.codec_walk.Close => return Error(bad()),
                             }
                         },
                     }
@@ -395,7 +426,16 @@ fn json_text(
             let body = match step {
                 Variant(def, _, _) => std.codec.schema_definition(s, def),
                 Field(def, _) => std.codec.schema_definition(s, def),
-                _ => view empty,
+                std.codec_walk.Scalar(..)
+                    | std.codec_walk.Blob(..)
+                    | std.codec_walk.Items(..)
+                    | std.codec_walk.Pairs(..)
+                    | std.codec_walk.Absent
+                    | std.codec_walk.Present
+                    | std.codec_walk.Outcome(..)
+                    | std.codec_walk.Group(..)
+                    | std.codec_walk.Record(..)
+                    | std.codec_walk.Close => view empty,
             }
             json_step(body, raw, step, mut frames, mut depth, mut out)
         },
@@ -730,7 +770,24 @@ fn join(a: Kind, b: Kind) -> Option[Kind] {
         (Uint(x), Uint(y)) => Some(Uint(order.max(x, y))),
         (Float, Double) => Some(Double),
         (Double, Float) => Some(Double),
-        _ => None,
+        (
+            parquet.Bool
+                | parquet.Int(..)
+                | parquet.Uint(..)
+                | parquet.Float
+                | parquet.Double
+                | parquet.Text
+                | parquet.Blob
+                | parquet.Micros,
+            parquet.Bool
+                | parquet.Int(..)
+                | parquet.Uint(..)
+                | parquet.Float
+                | parquet.Double
+                | parquet.Text
+                | parquet.Blob
+                | parquet.Micros
+        ) => None,
     }
 }
 

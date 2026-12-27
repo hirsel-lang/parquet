@@ -78,31 +78,56 @@ fn same_cell(a: Cell, b: Cell) -> bool {
     match a {
         Missing => match b {
             Missing => true,
-            _ => false,
+            parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Real(..)
+                | parquet.Chars(..)
+                | parquet.Octets(..) => false,
         },
         Flag(x) => match b {
             Flag(y) => x == y,
-            _ => false,
+            parquet.Missing
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Real(..)
+                | parquet.Chars(..)
+                | parquet.Octets(..) => false,
         },
         Signed(x) => match b {
             Signed(y) => x == y,
-            _ => false,
+            parquet.Missing
+                | parquet.Flag(..)
+                | parquet.Unsigned(..)
+                | parquet.Real(..)
+                | parquet.Chars(..)
+                | parquet.Octets(..) => false,
         },
         Unsigned(x) => match b {
             Unsigned(y) => x == y,
-            _ => false,
+            parquet.Missing
+                | parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Real(..)
+                | parquet.Chars(..)
+                | parquet.Octets(..) => false,
         },
         Real(x) => match b {
             Real(y) => float.to_bits64(x) == float.to_bits64(y),
-            _ => false,
+            parquet.Missing
+                | parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Chars(..)
+                | parquet.Octets(..) => false,
         },
         Chars(x) => match b {
             Chars(y) => x == y,
-            _ => false,
+            parquet.Missing | parquet.Flag(..) | parquet.Signed(..) | parquet.Unsigned(..) | parquet.Real(..) | parquet.Octets(..) => false,
         },
         Octets(x) => match b {
             Octets(y) => x == y,
-            _ => false,
+            parquet.Missing | parquet.Flag(..) | parquet.Signed(..) | parquet.Unsigned(..) | parquet.Real(..) | parquet.Chars(..) => false,
         },
     }
 }
@@ -189,7 +214,11 @@ pub fn pruned_groups_are_never_fetched() -> Result[(), String] {
                 match b.columns[0][r] {
                     Chars(s) => clone(s),
                     Missing => "-",
-                    _ => return Error("name kind"),
+                    parquet.Flag(..)
+                        | parquet.Signed(..)
+                        | parquet.Unsigned(..)
+                        | parquet.Real(..)
+                        | parquet.Octets(..) => return Error("name kind"),
                 },
             )
             list.push(mut smalls, clone(b.columns[1][r]))
@@ -203,7 +232,12 @@ pub fn pruned_groups_are_never_fetched() -> Result[(), String] {
         let want = mixed_row(i)
         let name_ok = match want[5] {
             Chars(s) => names[k] == s,
-            _ => names[k] == "-",
+            parquet.Missing
+                | parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Real(..)
+                | parquet.Octets(..) => names[k] == "-",
         }
         if !name_ok || !same_cell(smalls[k], want[2]) {
             return Error("filtered row \(i)")
@@ -277,11 +311,51 @@ pub fn staged_footer_and_payload_require_complete_coverage() -> Result[(), Strin
     }
     match read_group(f, p, 0, list.slice(raw, off, off + len - 1), [(off, len - 1)], l) {
         Error(MissingRange(a, b)) if a == off && b == len => (),
-        _ => return Error("short span"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("short span"),
     }
     match read_group(f, p, 0, window, [(off, len), (off, 2u64)], l) {
         Error(Shape(_)) => (),
-        _ => return Error("overlap"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("overlap"),
     }
     let mut invalid = clone(p)
     invalid.groups[0] = list.len(f.groups)
@@ -296,7 +370,27 @@ pub fn staged_footer_and_payload_require_complete_coverage() -> Result[(), Strin
     l.work_bytes = 8
     match group_ranges(f, p, 0, l) {
         Error(Over(what)) if what == "work_bytes" => Ok(()),
-        _ => Error("work limit"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => Error("work limit"),
     }
 }
 
@@ -341,11 +435,51 @@ pub fn long_dictionary_values_expand_only_after_selection() -> Result[(), String
     let all = plan(f, typed_query(r, None, Some(Ge("id", Unsigned(0))))) ?=> |_| "dense"
     match read_rows(r, f, all, 0, raw, [], l) {
         Error(Over(what)) if what == "output_bytes" => (),
-        _ => return Error("typed expansion"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => return Error("typed expansion"),
     }
     match read_group(f, all, 0, raw, [], l) {
         Error(Over(what)) if what == "output_bytes" => Ok(()),
-        _ => Error("cell expansion"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => Error("cell expansion"),
     }
 }
 
@@ -440,6 +574,26 @@ pub fn flat_projection_skips_repeated_struct_leaves() -> Result[(), String] {
     }
     match plan(f, Query(columns: Some(["nested"]), groups: None, filter: None)) {
         Error(Unsupported(_)) => Ok(()),
-        _ => Error("nested selection"),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => Error("nested selection"),
     }
 }
