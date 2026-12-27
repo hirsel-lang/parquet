@@ -123,11 +123,21 @@ fn same_cell(a: Cell, b: Cell) -> bool {
         },
         Chars(x) => match b {
             Chars(y) => x == y,
-            parquet.Missing | parquet.Flag(..) | parquet.Signed(..) | parquet.Unsigned(..) | parquet.Real(..) | parquet.Octets(..) => false,
+            parquet.Missing
+                | parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Real(..)
+                | parquet.Octets(..) => false,
         },
         Octets(x) => match b {
             Octets(y) => x == y,
-            parquet.Missing | parquet.Flag(..) | parquet.Signed(..) | parquet.Unsigned(..) | parquet.Real(..) | parquet.Chars(..) => false,
+            parquet.Missing
+                | parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Real(..)
+                | parquet.Chars(..) => false,
         },
     }
 }

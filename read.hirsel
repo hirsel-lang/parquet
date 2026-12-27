@@ -251,7 +251,11 @@ fn compare(a: Cell, b: Cell) -> Option[i8] {
         Octets(x) => match b {
             Chars(y) => Some(order_bytes(x, string.as_bytes(y))),
             Octets(y) => Some(order_bytes(x, y)),
-            parquet.Missing | parquet.Flag(..) | parquet.Signed(..) | parquet.Unsigned(..) | parquet.Real(..) => None,
+            parquet.Missing
+                | parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Real(..) => None,
         },
         Missing => None,
     }
@@ -4075,7 +4079,11 @@ fn eval_single_term_and(term: ColTerm, col: ColBuf, rows: u64, mut mask: Bytes, 
                         }
                     },
                 },
-                parquet.Bool | parquet.Float | parquet.Double | parquet.Text | parquet.Blob => for r in 0u64 .. rows {
+                parquet.Bool
+                    | parquet.Float
+                    | parquet.Double
+                    | parquet.Text
+                    | parquet.Blob => for r in 0u64 .. rows {
                     if mask[r] != 0u8 {
                         let ok = match buf_compare(col, r, target) {
                             Some(o) => op_matches(op, o),
@@ -4088,7 +4096,11 @@ fn eval_single_term_and(term: ColTerm, col: ColBuf, rows: u64, mut mask: Bytes, 
                     }
                 },
             },
-            parquet.BufDict32(..) | parquet.BufDict64(..) | parquet.BufBool(..) | parquet.BufVar(..) | parquet.BufDictVar(..) => for r in 0u64 .. rows {
+            parquet.BufDict32(..)
+                | parquet.BufDict64(..)
+                | parquet.BufBool(..)
+                | parquet.BufVar(..)
+                | parquet.BufDictVar(..) => for r in 0u64 .. rows {
                 if mask[r] != 0u8 {
                     let ok = match buf_compare(col, r, target) {
                         Some(o) => op_matches(op, o),
@@ -4495,7 +4507,11 @@ fn eval_col_terms_and_into(
                     hi_idx = nt
                 }
             },
-            parquet.BufDict32(..) | parquet.BufDict64(..) | parquet.BufBool(..) | parquet.BufVar(..) | parquet.BufDictVar(..) => (),
+            parquet.BufDict32(..)
+                | parquet.BufDict64(..)
+                | parquet.BufBool(..)
+                | parquet.BufVar(..)
+                | parquet.BufDictVar(..) => (),
         }
     }
     for i in 0u64 .. nt {

@@ -175,7 +175,11 @@ fn put_scalar(op: u8, c: Cell, path: String, mut out: Bytes) -> Result[(), Fault
                 Some(t) => std.codec.put_string(mut out, t) ?=> |_| range_at(path),
                 None => return Error(range_at(path)),
             },
-            parquet.Missing | parquet.Flag(..) | parquet.Signed(..) | parquet.Unsigned(..) | parquet.Real(..) => return Error(Incompatible(leaf_name(path))),
+            parquet.Missing
+                | parquet.Flag(..)
+                | parquet.Signed(..)
+                | parquet.Unsigned(..)
+                | parquet.Real(..) => return Error(Incompatible(leaf_name(path))),
         },
     }
     Ok(())
