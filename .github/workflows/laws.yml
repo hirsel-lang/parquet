@@ -80,6 +80,18 @@ jobs:
         hirsel.ai/parquet@2/parquet/written_tables_read_back_cell_for_cell
         hirsel.ai/parquet@2/parquet/zstd_levels_outside_the_encoder_domain_refuse_the_writer
         hirsel.ai/parquet@2/parquet/zstd_pages_decode_to_their_plain_payload
+        hirsel.ai/parquet@2/parquet/batch_boundaries_dictionary_reuse_and_ordered_emission
+        hirsel.ai/parquet@2/parquet/char_columns_round_trip_utf8_boundaries
+        hirsel.ai/parquet@2/parquet/checked_runs_sparse_sums_and_compressed_mixed_pages
+        hirsel.ai/parquet@2/parquet/compact_footer_and_page_match_wire_format
+        hirsel.ai/parquet@2/parquet/compact_text_distinguishes_invalid_and_missing_bytes
+        hirsel.ai/parquet@2/parquet/compact_var_preserves_selected_bytes_offsets_and_validity
+        hirsel.ai/parquet@2/parquet/compact_varints_preserve_bytes_and_cursor
+        hirsel.ai/parquet@2/parquet/disjoint_projection_reads_single_spans_in_projection_order
+        hirsel.ai/parquet@2/parquet/hybrid_page_gathers_check_only_live_ids_and_require_complete_groups
+        hirsel.ai/parquet@2/parquet/mixed_pages_validate_only_live_ids_against_the_original_dictionary
+        hirsel.ai/parquet@2/parquet/schema_cycles_are_path_local_across_id_ranges
+        hirsel.ai/parquet@2/parquet/skewed_compressed_frames_preserve_order_and_limits
 
   interop:
     runs-on: ubuntu-24.04
