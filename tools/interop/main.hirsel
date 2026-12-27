@@ -332,11 +332,13 @@ fn dump(data: Bytes) -> Result[String, parquet.Fault] {
     let first_try: Result[parquet.Reader[Foreign], parquet.Fault] = parquet.reader(f, Widen)
     let r: parquet.Reader[Foreign] = match take first_try {
         Ok(r) => r,
-        Error(Nullability(_)) => {
+        Error(e) => {
+            if let Nullability(_) = e {} else {
+                return Error(e)
+            }
             mode = "checked"
             parquet.reader(f, Checked)?
         },
-        Error(e) => return Error(e),
     }
     string.push(mut out, "],\"fetched\":\(fetched),\"mode\":\"\(mode)\",\"typed\":[")
     let tp = parquet.plan(f, parquet.typed_query(r, None, None))?
