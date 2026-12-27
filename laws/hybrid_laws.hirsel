@@ -258,3 +258,54 @@ pub fn hybrid_streams_read_by_the_format_grammar() -> Result[(), String] {
         Error(()) => Error("a hybrid law failed; std.prop printed the shrunk case"),
     }
 }
+
+@test
+pub fn hybrid_page_gathers_check_only_live_ids_and_require_complete_groups() -> Result[(), String] {
+    let dict: List[u32] = [0x12345678, 0xfedcba98]
+    for width in 1u64 .. 33 {
+        let runs: List[
+            SpecRun,
+        ] = [Repeat(1, 3), Packed([0, 1, 1]), Repeat(0, 9), Packed([1, 0, 1, 1, 0])]
+        let (b, ids) = spec_encode(runs, width)
+        let n = list.len(ids)
+        let Some(decoded) = spec_decode(b, width, n) else {
+            return Error("grammar refused mixed runs")
+        }
+        let mut want: List[u32] = [99u32]
+        for id in decoded {
+            list.push(mut want, dict[int.widen(id)])
+        }
+        let mut got: List[u32] = [99u32]
+        page_gather_u32(b, width, n, dict, mut got) ?=> |_| "mixed gather refused"
+        if got != want {
+            return Error("mixed gather width \(width)")
+        }
+        for end in 0u64 .. list.len(b) {
+            list.clear(mut got)
+            if let Ok(()) = page_gather_u32(list.slice(b, 0, end), width, n, dict, mut got) {
+                return Error("truncated gather width \(width) end \(end)")
+            }
+        }
+        for live in 0u64 .. 16 {
+            let mut values = list.filled(16, 0u32)
+            values[live] = 1u32
+            let (packed, _) = spec_encode([Packed(take values)], width)
+            list.clear(mut got)
+            page_gather_u32(packed, width, live, [42u32], mut got) ?=> |_| "checked padding"
+            if got != list.filled(live, 42u32) {
+                return Error("wrong gathered prefix")
+            }
+            if let Ok(()) = page_gather_u32(packed, width, live + 1, [42u32], mut got) {
+                return Error("invalid packed index width \(width) lane \(live)")
+            }
+            if let Ok(()) = dense_hybrid(packed, 0, list.len(packed), width, live + 1, 1, mut got) {
+                return Error("dense decode accepted invalid index")
+            }
+        }
+        list.clear(mut got)
+        if let Ok(()) = page_gather_u32(b, width, n, [42u32], mut got) {
+            return Error("invalid repeated index width \(width)")
+        }
+    }
+    Ok(())
+}

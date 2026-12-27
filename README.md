@@ -42,6 +42,17 @@ fn read(data: Bytes) -> Result[List[Order], parquet.Fault] {
 `examples/consumer` is a complete dependent. CI runs it against the packed
 archive.
 
+## Hybrid page payloads
+
+For decompressed payloads, `hybrid_decode_u8(bytes, start, end, count, mut levels)`
+appends one byte per definition level and returns the number present.
+`hybrid_decode_into(bytes, start, end, width, count, mut ids)` appends u32 indices.
+`page_gather_u32(bytes, width, count, dictionary, mut values)` decodes indices and
+appends their dictionary words in order. Supply the hybrid runs without a length
+prefix or width byte. For indices and gathers, count only the present values.
+The last packed group must be complete, but padding never indexes the dictionary.
+Clear the destination between pages for reuse. Discard its new suffix on error.
+
 ## Writing
 
 `table[T](compression, group_rows)` opens a streaming writer whose columns are
