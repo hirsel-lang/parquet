@@ -916,3 +916,105 @@ pub fn variant_arguments_keep_their_names_and_tag_numbers() -> Result[(), String
             ) => Error("unknown marker"),
     }
 }
+
+type OrderStatus: codec = Open | Shipped(u32) | Cancelled(String)
+
+type OrderRow: codec {
+    id: u64,
+    customer: String,
+    amount: u32,
+    coupon: Option[String],
+    status: OrderStatus,
+}
+
+@test
+pub fn rejected_order_leaves_no_partial_row() -> Result[(), String] {
+    let want: List[
+        OrderRow,
+    ] = [
+        OrderRow(id: 0, customer: "customer-0", amount: 0, coupon: Some("SAVE0"), status: Open),
+        OrderRow(id: 1, customer: "customer-1", amount: 3, coupon: None, status: Shipped(1001)),
+        OrderRow(
+            id: 2,
+            customer: "customer-2",
+            amount: 6,
+            coupon: None,
+            status: Cancelled("reason 2"),
+        ),
+    ]
+    let layout = table_layout::[OrderRow]() ?=> |_| "layout"
+    let w = writer(columns(layout), Uncompressed, 3) ?=> |_| "writer"
+    let bounds = WriteLimits(
+        row_bytes: 82,
+        group_bytes: 4096,
+        footer_bytes: 4096,
+        row_groups: 1,
+        file_bytes: 16384,
+    )
+    let mut part = bounded(take w, bounds) ?=> |_| "bounds"
+    let first: List[
+        Cell,
+    ] = [
+        Unsigned(0),
+        Chars("customer-0"),
+        Unsigned(0),
+        Chars("SAVE0"),
+        Chars("Open"),
+        Missing,
+        Missing,
+    ]
+    let refused: List[
+        Cell,
+    ] = [
+        Unsigned(5),
+        Chars("customer-5"),
+        Unsigned(15),
+        Chars("SAVE2"),
+        Chars("Cancelled"),
+        Missing,
+        Chars("reason 5"),
+    ]
+    let second: List[
+        Cell,
+    ] = [
+        Unsigned(1),
+        Chars("customer-1"),
+        Unsigned(3),
+        Missing,
+        Chars("Shipped"),
+        Unsigned(1001),
+        Missing,
+    ]
+    let last: List[
+        Cell,
+    ] = [
+        Unsigned(2),
+        Chars("customer-2"),
+        Unsigned(6),
+        Missing,
+        Chars("Cancelled"),
+        Missing,
+        Chars("reason 2"),
+    ]
+    if !(admit(mut part, first) ?=> |_| "first") {
+        return Error("early rotation")
+    }
+    let Error(Over(limit)) = admit(mut part, refused) else {
+        return Error("accepted oversized final payload")
+    }
+    if limit != "row_bytes" {
+        return Error("wrong refusal")
+    }
+    if !(admit(mut part, second) ?=> |_| "second") || !(admit(mut part, last) ?=> |_| "last") {
+        return Error("refusal consumed row space")
+    }
+    let data = finish_part(take part)
+    if data != typed_file::[OrderRow](clone(want), Uncompressed, 3) {
+        return Error("rejected row changed file bytes")
+    }
+    let got: List[OrderRow] = read_typed(data, Exact) ?=> |_| "read orders"
+    if !same_values(got, want) {
+        return Error("rejected row changed typed values")
+    }
+    Ok(())
+}
