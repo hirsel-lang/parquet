@@ -2829,7 +2829,7 @@ fn decode_group_colbufs(
     meta: UnpackedReadMeta,
     grp: GroupSpanRef,
     data: Bytes,
-    mut zr: ZstdReuse,
+    mut zr: DecodeReuse,
 ) -> Result[Decoded, Fault] {
     let width = list.len(meta.fields)
     let src: View[Bytes] = if list.len(grp.group_bytes) > 0 {
@@ -2862,7 +2862,7 @@ fn group_cells(
     meta: UnpackedReadMeta,
     grp: GroupSpanRef,
     data: Bytes,
-    mut zr: ZstdReuse,
+    mut zr: DecodeReuse,
 ) -> Result[(List[List[Cell]], u64), Fault] {
     let d = decode_group_colbufs(meta, grp, data, mut zr)?
     materialize_masked(
@@ -2880,7 +2880,7 @@ fn typed_columns(
     meta: UnpackedReadMeta,
     grp: GroupSpanRef,
     data: Bytes,
-    mut zr: ZstdReuse,
+    mut zr: DecodeReuse,
 ) -> Result[Decoded, Fault] {
     let d = decode_group_colbufs(meta, grp, data, mut zr)?
     let _ = admit_output_masked(
@@ -2897,6 +2897,7 @@ fn typed_columns(
 
 type FoldInit[T, C: shareable + cross, A: cross]: cross {
     worker_id: u64,
+    workers: u64,
     meta: Shared[ReadMeta],
     data: Shared[Bytes],
     ctx: Shared[C],
@@ -2941,7 +2942,7 @@ fn fold_group_local[T, C, A](
     ctx: C,
     init: fn(u64, C) -> A,
     step: fn(mut A, T, C) -> (),
-    mut zr: ZstdReuse,
+    mut zr: DecodeReuse,
 ) -> Result[A, Fault] {
     let mut acc = init(grp.group_idx, ctx)
     if let Some((ops, col_slots)) = meta.fast_ops {
@@ -3068,6 +3069,7 @@ fn fold_group_local[T, C, A](
 fn fold_worker[T: codec, C: shareable + cross, A: cross](take init: FoldInit[T, C, A]) waits {
     let FoldInit(
         worker_id,
+        workers,
         meta: meta_sh,
         data: data_sh,
         ctx: ctx_sh,
@@ -3100,7 +3102,7 @@ fn fold_worker[T: codec, C: shareable + cross, A: cross](take init: FoldInit[T, 
     }
     let schema = clone(layout.versions[0].1)
     let meta = unpack_read_meta(meta_sh)
-    let mut zr = new_zstd_reuse()
+    let mut zr = worker_decode_reuse(workers)
     loop {
         let gsh = match conn.receive(rx) {
             Ok(take g) => take g,
@@ -3148,7 +3150,7 @@ fn fold_rows_serial[T: codec, C, A](
     let ng = list.len(p.groups)
     let umeta = unpack_read_meta(meta)
     let schema = clone(r.layout.versions[0].1)
-    let mut zr = new_zstd_reuse()
+    let mut zr = new_decode_reuse()
     let mut out: List[A] = list.with_capacity(ng)
     for n in 0u64 .. ng {
         let grp = stage_group_ref(f, p, n, span_idx, l)?
@@ -3230,6 +3232,7 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
             for w in 0u64 .. plan_workers {
                 let winit = FoldInit(
                     worker_id: w,
+                    workers: plan_workers,
                     meta: shared.share(meta_sh),
                     data: shared.share(data_sh),
                     ctx: shared.share(ctx_sh),
@@ -3453,6 +3456,7 @@ fn drain_wire_down(rx: Inbox[WireRes], target_w: u64) -> Fault waits {
 
 type WireInit: cross {
     worker_id: u64,
+    workers: u64,
     meta: Shared[ReadMeta],
     data: Shared[Bytes],
     tx: Client[WireRes],
@@ -3464,7 +3468,7 @@ fn assemble_group_wire(
     meta: UnpackedReadMeta,
     grp: GroupSpanRef,
     data: Bytes,
-    mut zr: ZstdReuse,
+    mut zr: DecodeReuse,
 ) -> Result[WireGroupOut, Fault] {
     if let Some((ops, col_slots)) = meta.fast_ops {
         let Decoded(
@@ -3556,7 +3560,7 @@ fn assemble_group_wire(
 }
 
 fn wire_read_worker[T: codec](take init: WireInit) waits {
-    let WireInit(worker_id, meta: meta_sh, data: data_sh, tx) = take init
+    let WireInit(worker_id, workers, meta: meta_sh, data: data_sh, tx) = take init
     let Ok((take wtx, take rx)) = conn.new::[Shared[GroupSpanRef]](1, bytes PAR_CONN_BYTES) else {
         return
     }
@@ -3582,7 +3586,7 @@ fn wire_read_worker[T: codec](take init: WireInit) waits {
     }
     let schema = clone(layout.versions[0].1)
     let meta = unpack_read_meta(meta_sh)
-    let mut zr = new_zstd_reuse()
+    let mut zr = worker_decode_reuse(workers)
     loop {
         let gsh = match conn.receive(rx) {
             Ok(take g) => take g,
@@ -3629,7 +3633,7 @@ fn read_rows_serial[T](
 ) -> Result[(), Fault] waits {
     let umeta = unpack_read_meta(meta)
     let schema = clone(r.layout.versions[0].1)
-    let mut zr = new_zstd_reuse()
+    let mut zr = new_decode_reuse()
     for n in 0u64 .. list.len(p.groups) {
         let grp = stage_group_ref(f, p, n, span_idx, l)?
         let wout = assemble_group_wire(r.layout, schema, umeta, grp, data, mut zr)?
@@ -3687,6 +3691,7 @@ pub fn read_rows_parallel[T: codec](
             for w in 0u64 .. plan_workers {
                 let winit = WireInit(
                     worker_id: w,
+                    workers: plan_workers,
                     meta: shared.share(meta_sh),
                     data: shared.share(data_sh),
                     tx: conn.client(rtx),
@@ -3967,6 +3972,7 @@ fn drain_batch_down(rx: Inbox[BatchRes], target_w: u64) -> Fault waits {
 
 type BatchInit: cross {
     worker_id: u64,
+    workers: u64,
     meta: Shared[ReadMeta],
     data: Shared[Bytes],
     tx: Client[BatchRes],
@@ -3997,7 +4003,7 @@ fn unpack_batch_cells(group: u64, fields: List[Field], bout: BatchGroupOut) -> B
 }
 
 fn batch_read_worker(take init: BatchInit) waits {
-    let BatchInit(worker_id, meta: meta_sh, data: data_sh, tx) = take init
+    let BatchInit(worker_id, workers, meta: meta_sh, data: data_sh, tx) = take init
     let Ok((take wtx, take rx)) = conn.new::[Shared[GroupSpanRef]](1, bytes PAR_CONN_BYTES) else {
         return
     }
@@ -4005,7 +4011,7 @@ fn batch_read_worker(take init: BatchInit) waits {
         return
     }
     let meta = unpack_read_meta(meta_sh)
-    let mut zr = new_zstd_reuse()
+    let mut zr = worker_decode_reuse(workers)
     loop {
         let gsh = match conn.receive(rx) {
             Ok(take g) => take g,
@@ -4041,7 +4047,7 @@ fn read_groups_serial(
     for i in p.columns {
         list.push(mut fields, clone(f.fields[i]))
     }
-    let mut zr = new_zstd_reuse()
+    let mut zr = new_decode_reuse()
     for n in 0u64 .. list.len(p.groups) {
         let d = decode_staged_with_index(f, p, n, data, span_idx, l, mut zr)?
         let index = p.groups[n]
@@ -4110,6 +4116,7 @@ pub fn read_groups_parallel(
             for w in 0u64 .. plan_workers {
                 let winit = BatchInit(
                     worker_id: w,
+                    workers: plan_workers,
                     meta: shared.share(meta_sh),
                     data: shared.share(data_sh),
                     tx: conn.client(rtx),
@@ -4825,6 +4832,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
 
 type ColFoldInit[C: shareable + cross, A: cross]: cross {
     worker_id: u64,
+    workers: u64,
     meta: Shared[ReadMeta],
     data: Shared[Bytes],
     ctx: Shared[C],
@@ -4838,7 +4846,7 @@ fn col_fold_group_local[C, A](
     data: Bytes,
     ctx: C,
     fold: fn(ColumnGroup, C) -> A,
-    mut zr: ZstdReuse,
+    mut zr: DecodeReuse,
 ) -> Result[A, Fault] {
     let Decoded(
         cols: decoded,
@@ -4855,12 +4863,15 @@ fn col_fold_group_local[C, A](
         take decoded,
         take row_mask,
     )?
-    Ok(fold(cg, ctx))
+    let acc = fold(cg, ctx)
+    keep_group(mut zr, take cg)
+    Ok(take acc)
 }
 
 fn col_fold_worker[C: shareable + cross, A: cross](take init: ColFoldInit[C, A]) waits {
     let ColFoldInit(
         worker_id,
+        workers,
         meta: meta_sh,
         data: data_sh,
         ctx: ctx_sh,
@@ -4874,7 +4885,7 @@ fn col_fold_worker[C: shareable + cross, A: cross](take init: ColFoldInit[C, A])
         return
     }
     let meta = unpack_read_meta(meta_sh)
-    let mut zr = new_zstd_reuse()
+    let mut zr = worker_decode_reuse(workers)
     loop {
         let gsh = match conn.receive(rx) {
             Ok(take g) => take g,
@@ -4908,7 +4919,7 @@ fn fold_column_groups_serial[C, A](
 ) -> Result[List[A], Fault] waits {
     let ng = list.len(p.groups)
     let umeta = unpack_read_meta(meta)
-    let mut zr = new_zstd_reuse()
+    let mut zr = new_decode_reuse()
     let mut out: List[A] = list.with_capacity(ng)
     for n in 0u64 .. ng {
         let grp = stage_group_ref(f, p, n, span_idx, l)?
@@ -4938,7 +4949,7 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
     let (plan_workers, worker_budget) = choose_pool_plan(desired)
     if plan_workers <= 1 || ng <= 1 {
         let umeta = unpack_read_meta(meta)
-        let mut zr = new_zstd_reuse()
+        let mut zr = new_decode_reuse()
         let mut out: List[A] = list.with_capacity(ng)
         for n in 0u64 .. ng {
             let grp = stage_group(n)?
@@ -4952,7 +4963,7 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
         (take res_tx, take res_rx),
     ) = conn.new::[FoldRes[A]](res_slots, bytes res_chan_bytes(res_slots)) else {
         let umeta = unpack_read_meta(meta)
-        let mut zr = new_zstd_reuse()
+        let mut zr = new_decode_reuse()
         let mut out: List[A] = list.with_capacity(ng)
         for n in 0u64 .. ng {
             let grp = stage_group(n)?
@@ -4987,6 +4998,7 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
             for w in 0u64 .. plan_workers {
                 let winit = ColFoldInit(
                     worker_id: w,
+                    workers: plan_workers,
                     meta: shared.share(meta_sh),
                     data: shared.share(data_sh),
                     ctx: shared.share(ctx_sh),
@@ -5161,7 +5173,7 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
     }
     if fell_back_serial {
         let umeta = unpack_read_meta(meta_sh)
-        let mut zr = new_zstd_reuse()
+        let mut zr = new_decode_reuse()
         let mut out: List[A] = list.with_capacity(ng)
         for n in 0u64 .. ng {
             let grp = stage_group(n)?

@@ -1651,7 +1651,7 @@ type K5MorselAcc: cross {
     col_hits: u64,
 }
 
-fn k5_fold_morsel_step(g: ColumnGroup, _ctx: u64) -> K5MorselAcc {
+fn k5_fold_morsel_step(g: ColumnGroup, _file: Bytes) -> K5MorselAcc {
     let rows = if group_is_first_morsel(g) {
         group_surviving_rows(g)
     } else {
@@ -1735,6 +1735,25 @@ fn k5_load_from_bytes(src: Bytes, spans: Spans) -> Result[Bytes, Fault] {
         list.append(mut out, list.slice(src, off, off + ln))
     }
     Ok(take out)
+}
+
+// `out` must have room for the range and no more, so that a load that fills the buffer stops
+// at its end.
+fn k5_load_range(src: Bytes, at: u64, length: u64, mut out: Bytes) -> Result[(), Fault] waits {
+    if at > list.len(src) || length > list.len(src) - at {
+        return Error(MissingRange(at, length))
+    }
+    if list.capacity(out) - list.len(out) != length {
+        return Error(Decode)
+    }
+    list.append(mut out, list.slice(src, at, at + length))
+    Ok(())
+}
+
+fn k5_load_short(src: Bytes, at: u64, length: u64, mut out: Bytes) -> Result[(), Fault] waits {
+    k5_load_range(src, at, length, mut out)?
+    let _ = list.pop(mut out)
+    Ok(())
 }
 
 fn k5_load_batch_from_bytes(
@@ -1896,32 +1915,50 @@ fn mixed_pages_validate_only_live_ids_against_the_original_dictionary() -> Resul
 fn disjoint_projection_reads_single_spans_in_projection_order(
     tasks: Tasks,
 ) -> Result[(), String] waits {
-    let rows = 9216u64
-    let (take schema, take cols) = k5_make_wide_table(9, rows * 4)
+    // Enough rows that a chunk is loaded in several ranges: the integers have more distinct
+    // values than a dictionary holds, and the doubles 16.
+    let rows = 280000u64
+    let (take schema, take cols) = k5_make_wide_table(9, rows * 2)
     let data = write_columns(schema, Uncompressed, rows, [], cols) ?=> |_| "write"
     let f = open(data, limits()) ?=> |_| "open"
     let p = plan(f, Query(columns: Some(["i_8", "i_0", "i_4"]), groups: None, filter: None))
         ?=> |_| "plan"
-    let mut pool = open_fold_pool_parallel::[u64, K5MorselAcc](tasks, 4) ?=> |_| "open pool"
-    let got = pool_fold_morsels_batch_io_parallel(
+    let mut pool = open_fold_pool_parallel::[Bytes, K5MorselAcc](tasks, 4) ?=> |_| "open pool"
+    let got = pool_fold_morsels_io_parallel(
         mut pool,
         f,
         p,
         limits(),
-        0u64,
-        scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
-            for spans in batches {
-                if list.len(spans) != 1 {
-                    return Error(Shape("disjoint spans require a staging copy"))
-                }
-            }
-            k5_load_batch_from_bytes(data, batches)
-        },
+        clone(data),
+        k5_load_range,
         k5_fold_morsel_step,
     )
+    let few = Query(columns: Some(["f_2"]), groups: None, filter: None)
+    let got_few = match plan(f, few) {
+        Ok(
+            q,
+        ) => pool_fold_morsels_io_parallel(
+            mut pool,
+            f,
+            q,
+            limits(),
+            clone(data),
+            k5_load_range,
+            k5_fold_morsel_step,
+        ),
+        Error(take e) => Error(take e),
+    }
     close_fold_pool_parallel(take pool)
+    let doubles = got_few ?=> |_| "dictionary read"
+    // Every 16 rows hold each of 0, 0.25 .. 3.75 once.
+    let want_few = float.to_bits64(float.from_int((int.narrow(rows / 16) : i64)) * 30.0f64)
+    if list.len(doubles) != 2
+        || doubles[0].f64_sum_bits != want_few
+        || doubles[1].f64_sum_bits != want_few {
+        return Error("wrong dictionary values")
+    }
     let parts = got ?=> |_| "disjoint read"
-    if list.len(parts) != 12 {
+    if list.len(parts) != 6 {
         return Error("missing projected columns")
     }
     let factors: List[i64] = [9, 1, 5]
@@ -2005,23 +2042,47 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
 
     // Serial read reference oracles
     let ref_a_full = k5_reduce_morsels(
-        fold_column_groups(f_a, p_a_full, serial_a, [], limits(), 0u64, k5_fold_morsel_step)
+        fold_column_groups(f_a, p_a_full, serial_a, [], limits(), list.new(), k5_fold_morsel_step)
             ?=> |_| "ref fold A full",
     )
     let ref_a_pred = k5_reduce_morsels(
-        fold_column_groups(f_a, p_a_pred, serial_a, [], limits(), 0u64, k5_fold_morsel_step)
+        fold_column_groups(f_a, p_a_pred, serial_a, [], limits(), list.new(), k5_fold_morsel_step)
             ?=> |_| "ref fold A pred",
     )
     let ref_b_full = k5_reduce_morsels(
-        fold_column_groups(f_b, p_b_full, serial_b_plain, [], limits(), 0u64, k5_fold_morsel_step)
+        fold_column_groups(
+            f_b,
+            p_b_full,
+            serial_b_plain,
+            [],
+            limits(),
+            list.new(),
+            k5_fold_morsel_step,
+        )
             ?=> |_| "ref fold B full",
     )
     let ref_b_proj = k5_reduce_morsels(
-        fold_column_groups(f_b, p_b_proj, serial_b_plain, [], limits(), 0u64, k5_fold_morsel_step)
+        fold_column_groups(
+            f_b,
+            p_b_proj,
+            serial_b_plain,
+            [],
+            limits(),
+            list.new(),
+            k5_fold_morsel_step,
+        )
             ?=> |_| "ref fold B proj",
     )
     let ref_b_pred = k5_reduce_morsels(
-        fold_column_groups(f_b, p_b_pred, serial_b_plain, [], limits(), 0u64, k5_fold_morsel_step)
+        fold_column_groups(
+            f_b,
+            p_b_pred,
+            serial_b_plain,
+            [],
+            limits(),
+            list.new(),
+            k5_fold_morsel_step,
+        )
             ?=> |_| "ref fold B pred",
     )
 
@@ -2303,7 +2364,7 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
 
         // --- FoldPool: multi-RG + wide-col full/proj/pred (shared & IO) + error recovery ---
         let mut fpool: FoldPool[
-            u64,
+            Bytes,
             K5MorselAcc,
         ] = open_fold_pool_parallel(tasks, w) ?=> |_| "open_fold_pool_parallel w=\(w)"
 
@@ -2315,7 +2376,7 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
                 shared.share(sh_a),
                 [],
                 limits(),
-                0u64,
+                list.new(),
                 k5_fold_morsel_step,
             )
                 ?=> |_| "fold A full shared",
@@ -2326,10 +2387,8 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
                 f_a,
                 p_a_pred,
                 limits(),
-                0u64,
-                scoped fn(spans: Spans) -> Result[Bytes, Fault] waits {
-                    k5_load_from_bytes(serial_a, spans)
-                },
+                clone(serial_a),
+                k5_load_range,
                 k5_fold_morsel_step,
             )
                 ?=> |_| "fold A pred io",
@@ -2342,7 +2401,7 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
                 shared.share(sh_b),
                 [],
                 limits(),
-                0u64,
+                list.new(),
                 k5_fold_morsel_step,
             )
                 ?=> |_| "fold B full shared",
@@ -2353,10 +2412,8 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
                 f_b,
                 p_b_full,
                 limits(),
-                0u64,
-                scoped fn(spans: Spans) -> Result[Bytes, Fault] waits {
-                    k5_load_from_bytes(serial_b_plain, spans)
-                },
+                clone(serial_b_plain),
+                k5_load_range,
                 k5_fold_morsel_step,
             )
                 ?=> |_| "fold B full io",
@@ -2367,10 +2424,8 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
                 f_b,
                 p_b_proj,
                 limits(),
-                0u64,
-                scoped fn(spans: Spans) -> Result[Bytes, Fault] waits {
-                    k5_load_from_bytes(serial_b_plain, spans)
-                },
+                clone(serial_b_plain),
+                k5_load_range,
                 k5_fold_morsel_step,
             )
                 ?=> |_| "fold B proj io",
@@ -2383,7 +2438,7 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
                 shared.share(sh_b),
                 [],
                 limits(),
-                0u64,
+                list.new(),
                 k5_fold_morsel_step,
             )
                 ?=> |_| "fold B pred shared",
@@ -2394,97 +2449,45 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
                 f_b,
                 p_b_pred,
                 limits(),
-                0u64,
-                scoped fn(spans: Spans) -> Result[Bytes, Fault] waits {
-                    k5_load_from_bytes(serial_b_plain, spans)
-                },
+                clone(serial_b_plain),
+                k5_load_range,
                 k5_fold_morsel_step,
             )
                 ?=> |_| "fold B pred io",
         )
 
-        let r_a_full_bio = k5_reduce_morsels(
-            pool_fold_morsels_batch_io_parallel(
+        let r_a_full_io = k5_reduce_morsels(
+            pool_fold_morsels_io_parallel(
                 mut fpool,
                 f_a,
                 p_a_full,
                 limits(),
-                0u64,
-                scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
-                    k5_load_batch_from_bytes(serial_a, batches)
-                },
+                clone(serial_a),
+                k5_load_range,
                 k5_fold_morsel_step,
             )
-                ?=> |_| "fold A full batch_io",
+                ?=> |_| "fold A full io",
         )
-        let r_b_full_bio = k5_reduce_morsels(
-            pool_fold_morsels_batch_io_parallel(
-                mut fpool,
-                f_b,
-                p_b_full,
-                limits(),
-                0u64,
-                scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
-                    k5_load_batch_from_bytes(serial_b_plain, batches)
-                },
-                k5_fold_morsel_step,
-            )
-                ?=> |_| "fold B full batch_io",
-        )
-        let r_b_proj_bio = k5_reduce_morsels(
-            pool_fold_morsels_batch_io_parallel(
-                mut fpool,
-                f_b,
-                p_b_proj,
-                limits(),
-                0u64,
-                scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
-                    k5_load_batch_from_bytes(serial_b_plain, batches)
-                },
-                k5_fold_morsel_step,
-            )
-                ?=> |_| "fold B proj batch_io",
-        )
-        let r_b_pred_bio = k5_reduce_morsels(
-            pool_fold_morsels_batch_io_parallel(
-                mut fpool,
-                f_b,
-                p_b_pred,
-                limits(),
-                0u64,
-                scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
-                    k5_load_batch_from_bytes(serial_b_plain, batches)
-                },
-                k5_fold_morsel_step,
-            )
-                ?=> |_| "fold B pred batch_io",
-        )
-
         if r_a_full != ref_a_full
-            || r_a_full_bio != ref_a_full
+            || r_a_full_io != ref_a_full
             || r_a_pred != ref_a_pred
             || r_b_full_sh != ref_b_full
             || r_b_full_io != ref_b_full
-            || r_b_full_bio != ref_b_full
             || r_b_proj_io != ref_b_proj
-            || r_b_proj_bio != ref_b_proj
             || r_b_pred_sh != ref_b_pred
-            || r_b_pred_io != ref_b_pred
-            || r_b_pred_bio != ref_b_pred {
+            || r_b_pred_io != ref_b_pred {
             close_fold_pool_parallel(take fpool)
             return Error("FoldPool determinism mismatch at w=\(w)")
         }
 
-        // Short-batch error check on FoldPool batch IO + clean reuse
-        match pool_fold_morsels_batch_io_parallel(
+        // A short load is refused, then clean reuse
+        match pool_fold_morsels_io_parallel(
             mut fpool,
             f_b,
             p_b_full,
             limits(),
-            0u64,
-            scoped fn(_batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
-                Ok(list.new())
-            },
+            clone(serial_b_plain),
+            k5_load_short,
             k5_fold_morsel_step,
         ) {
             Error(Shape(_)) => (),
@@ -2510,7 +2513,7 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
                         | parquet.Decode,
                 ) => {
                 close_fold_pool_parallel(take fpool)
-                return Error("FoldPool batch_io did not reject short batch at w=\(w)")
+                return Error("FoldPool did not refuse a short load at w=\(w)")
             },
         }
 
@@ -2522,7 +2525,7 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             shared.share(sh_b),
             [],
             tight,
-            0u64,
+            list.new(),
             k5_fold_morsel_step,
         ) {
             Error(Over(_)) => (),
@@ -2559,7 +2562,7 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
                 shared.share(sh_a),
                 [],
                 limits(),
-                0u64,
+                list.new(),
                 k5_fold_morsel_step,
             )
                 ?=> |_| "FoldPool reuse after error failed",
@@ -2850,7 +2853,7 @@ fn batch_boundaries_dictionary_reuse_and_ordered_emission(
     Ok(())
 }
 
-fn skewed_payload_sum(g: ColumnGroup, _ctx: u64) -> (u64, u64) {
+fn skewed_payload_sum(g: ColumnGroup, _file: Bytes) -> (u64, u64) {
     let ids = col_dict_ids(g, 0)
     let mut sum = 0u64
     for i in 0u64 .. list.len(ids) {
@@ -2919,7 +2922,7 @@ fn skewed_compressed_frames_preserve_order_and_limits(tasks: Tasks) -> Result[()
         return Error("unsplit skew")
     }
     let data = shared.new(take raw)
-    let mut pool = open_fold_pool_parallel::[u64, (u64, u64)](tasks, 4) ?=> |_| "pool"
+    let mut pool = open_fold_pool_parallel::[Bytes, (u64, u64)](tasks, 4) ?=> |_| "pool"
     let mut l = limits()
     l.group_bytes = total - 1
     let rejected = pool_fold_morsels_shared_parallel(
@@ -2929,7 +2932,7 @@ fn skewed_compressed_frames_preserve_order_and_limits(tasks: Tasks) -> Result[()
         data,
         [],
         l,
-        0u64,
+        list.new(),
         skewed_payload_sum,
     )
     l.group_bytes = total
@@ -2940,18 +2943,16 @@ fn skewed_compressed_frames_preserve_order_and_limits(tasks: Tasks) -> Result[()
         data,
         [],
         l,
-        0u64,
+        list.new(),
         skewed_payload_sum,
     )
-    let io = pool_fold_morsels_batch_io_parallel(
+    let io = pool_fold_morsels_io_parallel(
         mut pool,
         f,
         p,
         l,
-        0u64,
-        scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
-            k5_load_batch_from_bytes(data, batches)
-        },
+        clone(data),
+        k5_load_range,
         skewed_payload_sum,
     )
     close_fold_pool_parallel(take pool)

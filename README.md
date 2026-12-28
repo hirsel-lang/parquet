@@ -221,6 +221,11 @@ zero-authority:
     parallel and deliver typed rows in deterministic plan order.
   - `read_groups_parallel` decodes planned row groups into untyped `Batch`es in
     parallel in deterministic plan order.
+  - `pool_fold_morsels_io_parallel(pool, f, p, l, take ctx, load, fold)` folds the
+    columns of a file that is not in memory. Every worker calls
+    `load(ctx, offset, length, out)` for the pages it decodes next, and `load`
+    appends exactly those bytes to `out`. `open_fold_pool_parallel` and
+    `close_fold_pool_parallel` open and close the pool.
 
 Passing `workers <= 1`, or having `<= 1` surviving row group, falls back
 directly to single-threaded execution without spawning worker units. Build

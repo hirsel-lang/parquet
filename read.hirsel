@@ -904,7 +904,7 @@ fn decode_group_two_stage(
     pred: Option[CompiledPred],
     l: Limits,
     work_init: u64,
-    mut zr: ZstdReuse,
+    mut zr: DecodeReuse,
 ) -> Result[Decoded, Fault] {
     let width = list.len(fields)
     let mut budget = l.group_bytes
@@ -1097,40 +1097,6 @@ fn decode_group_two_stage(
     Ok(Decoded(cols: take cols, all_pass: false, row_mask: take mask, kept))
 }
 
-fn decode_morsel_unfiltered(
-    src: Bytes,
-    slices: List[ChunkSlice],
-    fields: List[Field],
-    kinds: List[Kind],
-    col_lo: u64,
-    col_hi: u64,
-    l: Limits,
-    work_init: u64,
-    mut zr: ZstdReuse,
-) -> Result[(List[ColBuf], u64, u64), Fault] {
-    let mut budget = l.group_bytes
-    let mut work = work_init
-    let mut cols: List[ColBuf] = list.with_capacity(col_hi - col_lo)
-    for i in col_lo .. col_hi {
-        let s = slices[i]
-        let raw_view = list.slice(src, s.buf_off, s.buf_off + s.raw_len)
-        list.push(
-            mut cols,
-            decode_chunk_buf(
-                raw_view,
-                fields[i],
-                kinds[i],
-                s.info,
-                l,
-                mut budget,
-                mut work,
-                mut zr,
-            )?,
-        )
-    }
-    Ok((take cols, l.group_bytes - budget, work_init - work))
-}
-
 type Stage1Decoded {
     proj_slots: List[u64],
     proj_cols: List[ColBuf],
@@ -1141,8 +1107,125 @@ type Stage1Decoded {
     rem_work: u64,
 }
 
-fn decode_group_stage1(
-    src: Bytes,
+// Appends the `length` bytes stored at an offset of the file to a buffer with exactly that
+// much room.
+type LoadRange[C] = fn(C, u64, u64, mut Bytes) -> Result[(), Fault] waits
+
+// The stored bytes a fold decodes: a buffer laid out as the group's offsets say, or ranges
+// loaded one at a time into a buffer that serves the next one.
+type ChunkSource[
+    C: shareable + cross,
+] = InBuffer(Shared[Bytes]) | InRanges(Shared[C], LoadRange[C], Bytes)
+
+// Makes the `length` checked bytes at `at` readable and returns where `fetched` holds them.
+fn fetch[C: shareable + cross](
+    mut src: ChunkSource[C],
+    at: u64,
+    length: u64,
+) -> Result[u64, Fault] waits {
+    match src {
+        InBuffer(_) => Ok(at),
+        InRanges(ctx, load, mut buf) => {
+            if list.capacity(buf) < length {
+                buf = list.new()
+                buf = list.with_capacity(length)
+            }
+            // What an earlier range left fills the buffer up to the room `load` may use.
+            let over = list.capacity(buf) - length
+            if list.len(buf) < over {
+                list.fill(mut buf, over - list.len(buf), 0u8)
+            }
+            list.truncate(mut buf, over)
+            load(ctx, at, length, mut buf)?
+            if list.len(buf) != over + length {
+                return Error(Shape("short read"))
+            }
+            Ok(over)
+        },
+    }
+}
+
+fn fetched[C: shareable + cross](src: ChunkSource[C]) -> View[Bytes] in src {
+    match src {
+        InBuffer(data) => list.slice(data, 0, list.len(data)),
+        InRanges(_, _, buf) => list.slice(buf, 0, list.len(buf)),
+    }
+}
+
+// Lets go of a buffer that a larger page of an earlier chunk needed. The next chunk has `stored`
+// bytes, and the workers of a pool together would keep many such buffers.
+fn trim_source[C: shareable + cross](mut src: ChunkSource[C], stored: u64) {
+    match src {
+        InBuffer(_) => (),
+        InRanges(_, _, mut buf) => {
+            if list.capacity(buf) > order.max(stored, 2 * LOAD_BYTES) {
+                buf = list.new()
+            }
+        },
+    }
+}
+
+// What to load of a chunk at a time, unless a page needs more.
+const LOAD_BYTES: u64 = 131072
+
+// Decodes the chunk at `s`, loading it a few pages at a time when it is not in a buffer.
+fn decode_source_chunk[C: shareable + cross](
+    mut src: ChunkSource[C],
+    s: ChunkSlice,
+    field: Field,
+    kind: Kind,
+    l: Limits,
+    mut budget: u64,
+    mut work: u64,
+    mut zr: DecodeReuse,
+    use_mask: bool,
+    mut mask: Bytes,
+    mut kept: u64,
+    col_preds: List[ColTerm],
+    page_stats: Option[List[PageStatsEntry]],
+    materialize_col: bool,
+) -> Result[(ColBuf, bool), Fault] waits {
+    trim_source(mut src, s.raw_len)
+    let mut part = new_column_part()
+    let mut done = 0u64
+    let mut window = match src {
+        InBuffer(_) => s.raw_len,
+        InRanges(_, _, _) => LOAD_BYTES,
+    }
+    loop {
+        let left = s.raw_len - done
+        let length = order.min(window, left)
+        let at = fetch(mut src, s.buf_off + done, length)?
+        match decode_chunk_part(
+            list.slice(fetched(src), at, at + length),
+            left - length,
+            mut part,
+            field,
+            kind,
+            s.info,
+            l,
+            mut budget,
+            mut work,
+            mut zr,
+            use_mask,
+            mut mask,
+            mut kept,
+            col_preds,
+            page_stats,
+            materialize_col,
+        )? {
+            Whole(take col, applied) => return Ok((take col, applied)),
+            // The next pages are likely about as large as this one.
+            Stopped(next, need) => {
+                done += next
+                window = order.max(window, need)
+            },
+        }
+    }
+}
+
+fn decode_group_stage1[C: shareable + cross](
+    mut src: ChunkSource[C],
     slices: List[ChunkSlice],
     fields: List[Field],
     kinds: List[Kind],
@@ -1151,8 +1234,8 @@ fn decode_group_stage1(
     cp: CompiledPred,
     l: Limits,
     work_init: u64,
-    mut zr: ZstdReuse,
-) -> Result[Stage1Decoded, Fault] {
+    mut zr: DecodeReuse,
+) -> Result[Stage1Decoded, Fault] waits {
     let width = list.len(fields)
     let mut budget = l.group_bytes
     let mut work = work_init
@@ -1209,11 +1292,15 @@ fn decode_group_stage1(
             break
         }
         let s = slices[c]
-        let raw_view = list.slice(src, s.buf_off, s.buf_off + s.raw_len)
-        let page_stats = if s.off_idx_len > 0 && s.col_idx_len > 0 {
+        let page_stats = if s.off_idx_len > 0
+            && s.col_idx_len > 0
+            && order.max(s.off_idx_len, s.col_idx_len) <= l.chunk_bytes {
+            let off = fetch(mut src, s.off_idx_off, s.off_idx_len)?
+            let offsets = clone(list.slice(fetched(src), off, off + s.off_idx_len))
+            let col = fetch(mut src, s.col_idx_off, s.col_idx_len)?
             parse_page_index(
-                list.slice(src, s.off_idx_off, s.off_idx_off + s.off_idx_len),
-                list.slice(src, s.col_idx_off, s.col_idx_off + s.col_idx_len),
+                offsets,
+                list.slice(fetched(src), col, col + s.col_idx_len),
                 kinds[c],
                 rows,
             )
@@ -1224,11 +1311,11 @@ fn decode_group_stage1(
         let (
             take cb,
             applied,
-        ) = decode_chunk_filtered(
-            raw_view,
+        ) = decode_source_chunk(
+            mut src,
+            s,
             fields[c],
             kinds[c],
-            s.info,
             l,
             mut budget,
             mut work,
@@ -1250,15 +1337,14 @@ fn decode_group_stage1(
         for c in 0u64 .. width {
             if in_residual[c] && !decoded_flag[c] {
                 let s = slices[c]
-                let raw_view = list.slice(src, s.buf_off, s.buf_off + s.raw_len)
                 let (
                     take cb,
                     _,
-                ) = decode_chunk_filtered(
-                    raw_view,
+                ) = decode_source_chunk(
+                    mut src,
+                    s,
                     fields[c],
                     kinds[c],
-                    s.info,
                     l,
                     mut budget,
                     mut work,
@@ -1307,15 +1393,14 @@ fn decode_group_stage1(
         for c in 0u64 .. proj_count {
             if !decoded_flag[c] {
                 let s = slices[c]
-                let raw_view = list.slice(src, s.buf_off, s.buf_off + s.raw_len)
                 let (
                     take cb,
                     _,
-                ) = decode_chunk_filtered(
-                    raw_view,
+                ) = decode_source_chunk(
+                    mut src,
+                    s,
                     fields[c],
                     kinds[c],
-                    s.info,
                     l,
                     mut budget,
                     mut work,
@@ -1352,56 +1437,6 @@ fn decode_group_stage1(
     ))
 }
 
-fn decode_morsel_stage2(
-    src: Bytes,
-    slices: List[ChunkSlice],
-    fields: List[Field],
-    kinds: List[Kind],
-    col_slots: List[u64],
-    rows: u64,
-    mask: Bytes,
-    kept: u64,
-    l: Limits,
-    work_init: u64,
-    mut zr: ZstdReuse,
-) -> Result[(List[ColBuf], u64, u64), Fault] {
-    let mut budget = l.group_bytes
-    let mut work = work_init
-    let use_mask = kept < rows
-    let mut local_mask: Bytes = if use_mask {
-        clone(mask)
-    } else {
-        list.new()
-    }
-    let mut local_kept = kept
-    let mut cols: List[ColBuf] = list.with_capacity(list.len(col_slots))
-    for c in col_slots {
-        let s = slices[c]
-        let raw_view = list.slice(src, s.buf_off, s.buf_off + s.raw_len)
-        let (
-            take cb,
-            _,
-        ) = decode_chunk_filtered(
-            raw_view,
-            fields[c],
-            kinds[c],
-            s.info,
-            l,
-            mut budget,
-            mut work,
-            mut zr,
-            use_mask,
-            mut local_mask,
-            mut local_kept,
-            list.new(),
-            None,
-            true,
-        )?
-        list.push(mut cols, take cb)
-    }
-    Ok((take cols, l.group_bytes - budget, work_init - work))
-}
-
 fn decode_staged_with_index(
     f: File,
     p: Plan,
@@ -1409,7 +1444,7 @@ fn decode_staged_with_index(
     data: Bytes,
     span_idx: SpanIndex,
     l: Limits,
-    mut zr: ZstdReuse,
+    mut zr: DecodeReuse,
 ) -> Result[Decoded, Fault] {
     let ranges = checked_ranges(f, p, n, l)?
     let index = p.groups[n]
@@ -1481,7 +1516,7 @@ fn decode_staged(
     l: Limits,
 ) -> Result[Decoded, Fault] {
     let span_idx = build_span_index(f.size, list.len(data), spans)?
-    let mut zr = new_zstd_reuse()
+    let mut zr = new_decode_reuse()
     decode_staged_with_index(f, p, n, data, span_idx, l, mut zr)
 }
 
@@ -1943,32 +1978,54 @@ pub fn col_dict_counts(g: ColumnGroup, col: u64, mut counts: List[u64]) -> bool 
                     if dlen == 2 {
                         counts[1] = n1
                     }
-                } else if dlen <= 512 && rows >= 1024 {
-                    list.fill(mut counts, dlen * 3, 0u64)
-                    while rows - r >= 4 {
-                        let id0 = ids[r]
-                        if id0 != NULL_ID {
-                            counts[int.widen(id0)] += 1
-                        }
-                        let id1 = ids[r + 1]
-                        if id1 != NULL_ID {
-                            counts[dlen + int.widen(id1)] += 1
-                        }
-                        let id2 = ids[r + 2]
-                        if id2 != NULL_ID {
-                            counts[dlen * 2 + int.widen(id2)] += 1
-                        }
-                        let id3 = ids[r + 3]
-                        if id3 != NULL_ID {
-                            counts[dlen * 3 + int.widen(id3)] += 1
-                        }
-                        r += 4
+                } else {
+                    // Neighbouring rows often repeat a value: four tables keep their
+                    // additions apart, unless the tables would outgrow the cache.
+                    let apart = if dlen <= 512 && rows >= 1024 {
+                        dlen
+                    } else {
+                        0u64
                     }
-                    for id in 0u64 .. dlen {
-                        let n = counts[id + dlen] + counts[id + 2 * dlen] + counts[id + 3 * dlen]
-                        counts[id] += n
+                    list.fill(mut counts, apart * 3, 0u64)
+                    while rows - r >= 8 {
+                        let first = ids[r]
+                        let lanes: Simd[u32, 8] = list.lanes(ids, r)
+                        if simd.bitmask(simd.eq(lanes, simd.splat(first))) == 0xff {
+                            if first != NULL_ID {
+                                counts[int.widen(first)] += 8
+                            }
+                            r += 8
+                            continue
+                        }
+                        for _ in 0u64 .. 2 {
+                            let id0 = ids[r]
+                            if id0 != NULL_ID {
+                                counts[int.widen(id0)] += 1
+                            }
+                            let id1 = ids[r + 1]
+                            if id1 != NULL_ID {
+                                counts[apart + int.widen(id1)] += 1
+                            }
+                            let id2 = ids[r + 2]
+                            if id2 != NULL_ID {
+                                counts[apart * 2 + int.widen(id2)] += 1
+                            }
+                            let id3 = ids[r + 3]
+                            if id3 != NULL_ID {
+                                counts[apart * 3 + int.widen(id3)] += 1
+                            }
+                            r += 4
+                        }
                     }
-                    list.truncate(mut counts, dlen)
+                    if apart != 0 {
+                        for id in 0u64 .. dlen {
+                            let n = counts[id + dlen]
+                                + counts[id + 2 * dlen]
+                                + counts[id + 3 * dlen]
+                            counts[id] += n
+                        }
+                        list.truncate(mut counts, dlen)
+                    }
                 }
                 while r < rows {
                     let id = ids[r]
@@ -4823,6 +4880,12 @@ fn make_column_morsel(
     )
 }
 
+// Hands a folded group's column buffers to the next group this worker decodes.
+fn keep_group(mut zr: DecodeReuse, take g: ColumnGroup) {
+    let ColumnGroup(cols: take cols, ..) = take g
+    keep_columns(mut zr, take cols)
+}
+
 /// Decodes and folds each surviving planned row group in native columnar layout
 /// without row reassembly or per-row heap allocation. Returns one accumulator
 /// per group in deterministic plan order.
@@ -4841,7 +4904,7 @@ pub fn fold_column_groups[C, A](
     for i in p.decode {
         list.push(mut fields, clone(f.fields[i]))
     }
-    let mut zr = new_zstd_reuse()
+    let mut zr = new_decode_reuse()
     let mut out: List[A] = list.with_capacity(list.len(p.groups))
     for n in 0u64 .. list.len(p.groups) {
         let Decoded(
@@ -4861,6 +4924,7 @@ pub fn fold_column_groups[C, A](
             take row_mask,
         )?
         list.push(mut out, fold(cg, ctx))
+        keep_group(mut zr, take cg)
     }
     Ok(take out)
 }

@@ -1319,7 +1319,7 @@ pub fn page_hybrid_dict_codec_fuzz_oracle() -> Result[(), String] {
 
     let codec_box: Result[(), Capacity] = bound bytes 6291456 {
         let mut out: Bytes = list.new()
-        let mut zr = new_zstd_reuse()
+        let mut zr = new_decode_reuse()
         let bomb_plain = 67108864u64
 
         fz_expect_corrupt(

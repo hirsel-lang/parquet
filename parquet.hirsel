@@ -1113,7 +1113,7 @@ pub fn transcode(
         return Ok(finish(take w))
     }
     let span_idx = build_span_index(f.size, list.len(data), [(0u64, f.size)])?
-    let mut zr = new_zstd_reuse()
+    let mut zr = new_decode_reuse()
     if option.is_some(p.filter) {
         let mut fields: List[Field] = list.with_capacity(list.len(p.decode))
         for i in p.decode {
@@ -1137,6 +1137,7 @@ pub fn transcode(
                 take row_mask,
             )?
             push_decoded_group(mut w, cg)?
+            keep_group(mut zr, take cg)
         }
         return Ok(finish(take w))
     }

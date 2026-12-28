@@ -418,12 +418,12 @@ pub fn tier0b_zstd_decoder_reuse_and_checksum_free_frames_match_oneshot(
     tasks: Tasks,
 ) -> Result[(), String] waits {
     let mut rng = 0x257dc0de99887766u64
-    let mut zr = new_zstd_reuse()
+    let mut zr = new_decode_reuse()
     let mut out: Bytes = list.new()
 
     // 1. 64 randomized sequences mixing empty, tiny, repetitive, incompressible
     //    (>128 KiB), multi-frame concatenated streams, and skippable-frame streams
-    //    all through ONE reused ZstdReuse instance vs one-shot std.zstd.decode.
+    //    all through ONE reused DecodeReuse instance vs one-shot std.zstd.decode.
     for i in 0u64 .. 64 {
         let mode = i % 6
         let mut expected: Bytes = list.new()

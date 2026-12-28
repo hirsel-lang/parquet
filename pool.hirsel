@@ -124,47 +124,6 @@ fn split_weighted_ranges(weights: List[u64], max_shards: u64) -> List[(u64, u64)
     take out
 }
 
-fn split_fold_ranges(
-    weights: List[u64],
-    spans: Spans,
-    target: u64,
-    max_shards: u64,
-) -> List[(u64, u64)] {
-    let ranges = split_weighted_ranges(weights, target)
-    if list.len(ranges) >= max_shards || list.len(ranges) == list.len(weights) {
-        return take ranges
-    }
-    // Spend spare batch slots on gaps that would force a concatenation copy.
-    let mut out: List[(u64, u64)] = list.new()
-    let mut spare = max_shards - list.len(ranges)
-    for (lo, hi) in ranges {
-        let mut start = lo
-        let (off, len) = spans[lo]
-        let mut low = off
-        let mut high = off + len
-        for i in lo + 1 .. hi {
-            let (at, size) = spans[i]
-            let end = at + size
-            if spare > 0
-                && (
-                    (at > high && at - high > PAR_IO_COALESCE_GAP)
-                        || (end < low && low - end > PAR_IO_COALESCE_GAP)
-                ) {
-                list.push(mut out, (start, i))
-                spare -= 1
-                start = i
-                low = at
-                high = end
-            } else {
-                low = order.min(low, at)
-                high = order.max(high, end)
-            }
-        }
-        list.push(mut out, (start, hi))
-    }
-    take out
-}
-
 fn coalesce_sorted_spans(spans: Spans, max_gap: u64) -> Spans {
     let mut sorted: Spans = list.with_capacity(list.len(spans))
     for (off, len) in spans {
@@ -530,7 +489,7 @@ fn transcode_serial_stream(
     compression: Compression,
     notes: List[(String, String)],
     l: Limits,
-    mut zr: ZstdReuse,
+    mut zr: DecodeReuse,
     emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault] waits,
 ) -> Result[u64, Fault] waits {
     let columns = plan_columns(f, p)?
@@ -610,6 +569,7 @@ fn transcode_serial_stream(
                 take row_mask,
             )?
             push_decoded_group(mut w, cg)?
+            keep_group(mut zr, take cg)
         }
         if n + 1 < ng {
             let chunk = release(mut w)
@@ -630,7 +590,7 @@ fn transcode_io_serial_stream(
     compression: Compression,
     notes: List[(String, String)],
     l: Limits,
-    mut zr: ZstdReuse,
+    mut zr: DecodeReuse,
     load: scoped fn(Spans) -> Result[Shared[Bytes], Fault] waits,
     emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault] waits,
 ) -> Result[u64, Fault] waits {
@@ -712,6 +672,7 @@ fn transcode_io_serial_stream(
                 take row_mask,
             )?
             push_decoded_group(mut w, cg)?
+            keep_group(mut zr, take cg)
         }
         if n + 1 < ng {
             let chunk = release(mut w)
@@ -903,6 +864,7 @@ type PoolRes: cross =
 
 type PoolInit: cross {
     worker_id: u64,
+    workers: u64,
     tx: Client[PoolRes],
 }
 
@@ -935,7 +897,7 @@ fn drain_pool_down(rx: Inbox[PoolRes], target_w: u64) -> Fault waits {
 }
 
 fn parquet_pool_worker(take init: PoolInit) waits {
-    let PoolInit(worker_id, tx) = take init
+    let PoolInit(worker_id, workers, tx) = take init
     let Ok((take wtx, take rx)) = conn.new::[PoolReq](2, bytes PAR_CONN_BYTES) else {
         return
     }
@@ -944,7 +906,7 @@ fn parquet_pool_worker(take init: PoolInit) waits {
     }
     let mut cached_comp = 0u8
     let mut page_comp = PlainPages
-    let mut zr = new_zstd_reuse()
+    let mut zr = worker_decode_reuse(workers)
     let mut page_buf: Bytes = list.new()
     let mut zstd_buf: Bytes = list.new()
     let mut out: Bytes = list.new()
@@ -1243,7 +1205,7 @@ pub opaque type ParquetPool {
     txs: List[Option[Client[PoolReq]]],
     idle: List[u64],
     rx: Option[Inbox[PoolRes]],
-    zr: ZstdReuse,
+    zr: DecodeReuse,
     broken: bool,
 }
 
@@ -1259,7 +1221,7 @@ pub fn open_parquet_pool_parallel(tasks: Tasks, workers: u64) -> Result[ParquetP
             txs: list.new(),
             idle: list.new(),
             rx: None,
-            zr: new_zstd_reuse(),
+            zr: new_decode_reuse(),
             broken: false,
         ))
     }
@@ -1273,7 +1235,7 @@ pub fn open_parquet_pool_parallel(tasks: Tasks, workers: u64) -> Result[ParquetP
             txs: list.new(),
             idle: list.new(),
             rx: None,
-            zr: new_zstd_reuse(),
+            zr: new_decode_reuse(),
             broken: false,
         ))
     }
@@ -1282,7 +1244,7 @@ pub fn open_parquet_pool_parallel(tasks: Tasks, workers: u64) -> Result[ParquetP
         let rtx = take res_tx
         let mut budget = worker_budget
         for w in 0u64 .. plan_workers {
-            let init = PoolInit(worker_id: w, tx: conn.client(rtx))
+            let init = PoolInit(worker_id: w, workers: plan_workers, tx: conn.client(rtx))
             let rem = plan_workers - w
             match spawn_supervised_adaptive(
                 tasks,
@@ -1358,7 +1320,7 @@ pub fn open_parquet_pool_parallel(tasks: Tasks, workers: u64) -> Result[ParquetP
             txs: list.new(),
             idle: list.new(),
             rx: None,
-            zr: new_zstd_reuse(),
+            zr: new_decode_reuse(),
             broken: false,
         ))
     }
@@ -1368,7 +1330,7 @@ pub fn open_parquet_pool_parallel(tasks: Tasks, workers: u64) -> Result[ParquetP
         txs: take txs,
         idle: take idle,
         rx: Some(take res_rx),
-        zr: new_zstd_reuse(),
+        zr: new_decode_reuse(),
         broken: false,
     ))
 }
@@ -2022,7 +1984,7 @@ pub fn pool_transcode_stream_parallel(
         return emit_empty_parquet(columns, compression, notes, emit)
     }
     if pool.workers <= 1 || pool.broken || total_raw < PAR_MIN_BYTES_PER_WRITE_WORKER {
-        let mut zr = replace(mut pool.zr, new_zstd_reuse())
+        let mut zr = replace(mut pool.zr, new_decode_reuse())
         let r = transcode_serial_stream(f, p, data, compression, notes, l, mut zr, emit)
         pool.zr = take zr
         return r
@@ -2090,7 +2052,7 @@ pub fn pool_transcode_stream_parallel(
     }
     let total_tasks = list.len(task_g)
     if total_tasks <= 1 {
-        let mut zr = replace(mut pool.zr, new_zstd_reuse())
+        let mut zr = replace(mut pool.zr, new_decode_reuse())
         let r = transcode_serial_stream(f, p, data, compression, notes, l, mut zr, emit)
         pool.zr = take zr
         return r
@@ -2212,7 +2174,7 @@ fn pool_transcode_io_impl(
         return emit_empty_parquet(columns, compression, notes, emit)
     }
     if pool.workers <= 1 || pool.broken || total_raw < PAR_MIN_BYTES_PER_WRITE_WORKER {
-        let mut zr = replace(mut pool.zr, new_zstd_reuse())
+        let mut zr = replace(mut pool.zr, new_decode_reuse())
         let r = transcode_io_serial_stream(
             f,
             p,
@@ -2287,7 +2249,7 @@ fn pool_transcode_io_impl(
     }
     let total_tasks = list.len(task_g)
     if total_tasks <= 1 {
-        let mut zr = replace(mut pool.zr, new_zstd_reuse())
+        let mut zr = replace(mut pool.zr, new_decode_reuse())
         let r = transcode_io_serial_stream(
             f,
             p,
@@ -2486,6 +2448,33 @@ pub fn transcode_shared_parallel(
 
 // ------------------------------------------------------------------ FoldPool
 
+type FoldSource[C: shareable + cross]: cross = Held(Shared[Bytes]) | Ranged(LoadRange[C])
+
+fn share_source[C: shareable + cross](source: FoldSource[C]) -> FoldSource[C] {
+    match source {
+        Held(data) => Held(shared.share(data)),
+        Ranged(load) => Ranged(load),
+    }
+}
+
+fn open_source[C: shareable + cross](
+    take source: FoldSource[C],
+    ctx: Shared[C],
+    mut zr: DecodeReuse,
+) -> ChunkSource[C] {
+    match take source {
+        Held(take data) => InBuffer(take data),
+        Ranged(load) => InRanges(shared.share(ctx), load, replace(mut zr.chunk, list.new())),
+    }
+}
+
+// Keeps the buffer the source's ranges were loaded into for the worker's next source.
+fn close_source[C: shareable + cross](take src: ChunkSource[C], mut zr: DecodeReuse) {
+    if let InRanges(_, _, take buf) = take src {
+        zr.chunk = take buf
+    }
+}
+
 type FoldPoolReq[
     C: shareable + cross,
     A: cross,
@@ -2494,7 +2483,7 @@ type FoldPoolReq[
         u64,
         Shared[ReadMeta],
         Shared[GroupSpanRef],
-        Shared[Bytes],
+        FoldSource[C],
         Shared[C],
         fn(ColumnGroup, C) -> A,
     )
@@ -2504,7 +2493,7 @@ type FoldPoolReq[
         u64,
         Shared[ReadMeta],
         Shared[GroupSpanRef],
-        Shared[Bytes],
+        FoldSource[C],
         Shared[C],
         fn(ColumnGroup, C) -> A,
         u64,
@@ -2515,7 +2504,7 @@ type FoldPoolReq[
         u64,
         Shared[ReadMeta],
         Shared[GroupSpanRef],
-        Shared[Bytes],
+        FoldSource[C],
         Shared[C],
         fn(ColumnGroup, C) -> A,
     )
@@ -2524,7 +2513,7 @@ type FoldPoolReq[
         u64,
         Shared[ReadMeta],
         Shared[GroupSpanRef],
-        Shared[Bytes],
+        FoldSource[C],
         Shared[C],
         fn(ColumnGroup, C) -> A,
         Shared[List[u64]],
@@ -2538,13 +2527,15 @@ type FoldPoolRes[
 ]: cross =
     FoldPoolReady(u64, Client[FoldPoolReq[C, A]])
     | FoldInflated(u64, u64, Shared[FrameBundle])
-    | FoldPoolMorselOk(u64, u64, u64, A, u64, u64)
-    | FoldPoolStage1Ok(u64, u64, A, u64, u64, u64, Shared[RowSelection], Shared[Bytes])
+    | FoldPoolPart(u64, u64, A)
+    | FoldPoolMorselOk(u64, u64, u64, u64, u64)
+    | FoldPoolStage1Ok(u64, u64, u64, u64, u64, Shared[RowSelection], Shared[Bytes])
     | FoldPoolErr(u64, u64, FaultMsg)
     | FoldPoolDown(u64, Option[FaultMsg])
 
 type FoldPoolInit[C: shareable + cross, A: cross]: cross {
     worker_id: u64,
+    workers: u64,
     tx: Client[FoldPoolRes[C, A]],
 }
 
@@ -2583,6 +2574,7 @@ fn drain_fold_pool_down[C: shareable + cross, A: cross](
             Ok(
                 parquet.FoldPoolReady(..)
                     | parquet.FoldInflated(..)
+                    | parquet.FoldPoolPart(..)
                     | parquet.FoldPoolMorselOk(..)
                     | parquet.FoldPoolStage1Ok(..)
                     | parquet.FoldPoolErr(..),
@@ -2592,15 +2584,207 @@ fn drain_fold_pool_down[C: shareable + cross, A: cross](
     }
 }
 
+// Decodes and folds `slots` one column at a time, so a single decoded column is live and
+// its buffers serve the next one. `mask` selects `kept` of the group's rows.
+fn fold_columns[C: shareable + cross, A](
+    mut src: ChunkSource[C],
+    meta: UnpackedReadMeta,
+    grp: GroupSpanRef,
+    slots: List[u64],
+    first: bool,
+    selection: Shared[RowSelection],
+    kept: u64,
+    ctx: C,
+    fold: fn(ColumnGroup, C) -> A,
+    mut budget: u64,
+    mut work: u64,
+    mut zr: DecodeReuse,
+    emit: scoped fn(take A) -> Result[(), Fault] waits,
+) -> Result[(), Fault] waits {
+    let slices = build_group_slices(grp, list.len(meta.fields))
+    let use_mask = kept < grp.rows
+    let mut mask: Bytes = if use_mask {
+        clone(selection.mask)
+    } else {
+        list.new()
+    }
+    let mut left = kept
+    let mut lead = first
+    for c in slots {
+        let s = slices[c]
+        let (
+            take col,
+            _,
+        ) = decode_source_chunk(
+            mut src,
+            s,
+            meta.fields[c],
+            meta.kinds[c],
+            meta.limits,
+            mut budget,
+            mut work,
+            mut zr,
+            use_mask,
+            mut mask,
+            mut left,
+            list.new(),
+            None,
+            true,
+        )?
+        let mut cols: List[ColBuf] = list.with_capacity(1)
+        list.push(mut cols, take col)
+        let g = make_column_morsel(
+            grp.group_idx,
+            grp.rows,
+            !use_mask,
+            lead,
+            [c],
+            [clone(meta.fields[c])],
+            take cols,
+            shared.share(selection),
+        )
+        emit(fold(g, ctx))?
+        keep_group(mut zr, take g)
+        lead = false
+    }
+    Ok(())
+}
+
+// Folds the filter's columns of a group together, then hands back which projected
+// columns are still to decode under the mask they left.
+fn fold_filter_columns[C: shareable + cross, A](
+    mut src: ChunkSource[C],
+    meta: UnpackedReadMeta,
+    grp: GroupSpanRef,
+    ctx: C,
+    fold: fn(ColumnGroup, C) -> A,
+    mut budget: u64,
+    mut work: u64,
+    mut zr: DecodeReuse,
+    emit: scoped fn(take A) -> Result[(), Fault] waits,
+) -> Result[(Shared[RowSelection], u64, Bytes), Fault] waits {
+    let Some(cp) = meta.pred else {
+        return Error(Decode)
+    }
+    let Stage1Decoded(
+        proj_slots: take slots,
+        proj_cols: take cols,
+        decoded_flags: take flags,
+        row_mask: take mask,
+        kept,
+        rem_budget,
+        rem_work,
+    ) = decode_group_stage1(
+        mut src,
+        build_group_slices(grp, list.len(meta.fields)),
+        meta.fields,
+        meta.kinds,
+        meta.proj_count,
+        grp.rows,
+        cp,
+        meta.limits,
+        grp.work,
+        mut zr,
+    )?
+    budget = rem_budget
+    work = rem_work
+    let mut fields: List[Field] = list.with_capacity(list.len(slots))
+    for c in slots {
+        list.push(mut fields, clone(meta.fields[c]))
+    }
+    let all = kept == grp.rows
+    let selection = row_selection(
+        if all {
+            list.new()
+        } else {
+            take mask
+        },
+        kept,
+    )
+    let g = make_column_morsel(
+        grp.group_idx,
+        grp.rows,
+        all,
+        true,
+        take slots,
+        take fields,
+        take cols,
+        shared.share(selection),
+    )
+    emit(fold(g, ctx))?
+    keep_group(mut zr, take g)
+    Ok((take selection, kept, take flags))
+}
+
+// Folds a whole group in morsels, appending their accumulators in morsel order.
+fn fold_group_morsels[C: shareable + cross, A](
+    meta: UnpackedReadMeta,
+    grp: GroupSpanRef,
+    mut src: ChunkSource[C],
+    ctx: C,
+    fold: fn(ColumnGroup, C) -> A,
+    mut zr: DecodeReuse,
+    emit: scoped fn(take A) -> Result[(), Fault] waits,
+) -> Result[(), Fault] waits {
+    let mut budget = meta.limits.group_bytes
+    let mut work = grp.work
+    let mut slots: List[u64] = list.with_capacity(meta.proj_count)
+    if grp.all_pass {
+        for c in 0u64 .. meta.proj_count {
+            list.push(mut slots, c)
+        }
+        return fold_columns(
+            mut src,
+            meta,
+            grp,
+            slots,
+            true,
+            row_selection(list.new(), grp.rows),
+            grp.rows,
+            ctx,
+            fold,
+            mut budget,
+            mut work,
+            mut zr,
+            emit,
+        )
+    }
+    let (
+        selection,
+        kept,
+        flags,
+    ) = fold_filter_columns(mut src, meta, grp, ctx, fold, mut budget, mut work, mut zr, emit)?
+    for c in 0u64 .. meta.proj_count {
+        if flags[c] == 0u8 {
+            list.push(mut slots, c)
+        }
+    }
+    fold_columns(
+        mut src,
+        meta,
+        grp,
+        slots,
+        false,
+        selection,
+        kept,
+        ctx,
+        fold,
+        mut budget,
+        mut work,
+        mut zr,
+        emit,
+    )
+}
+
 fn fold_pool_worker[C: shareable + cross, A: cross](take init: FoldPoolInit[C, A]) waits {
-    let FoldPoolInit(worker_id, tx) = take init
+    let FoldPoolInit(worker_id, workers, tx) = take init
     let Ok((take wtx, take rx)) = conn.new::[FoldPoolReq[C, A]](2, bytes PAR_CONN_BYTES) else {
         return
     }
     if let Error(_) = conn.send(tx, FoldPoolReady(worker_id, take wtx)) {
         return
     }
-    let mut zr = new_zstd_reuse()
+    let mut zr = worker_decode_reuse(workers)
     loop {
         let req = match conn.receive(rx) {
             Ok(take r) => take r,
@@ -2646,36 +2830,31 @@ fn fold_pool_worker[C: shareable + cross, A: cross](take init: FoldPoolInit[C, A
                 pidx,
                 take meta_sh,
                 take grp_sh,
-                take data_sh,
+                take source,
                 take ctx_sh,
                 fold_fn,
             ) => {
                 let umeta = unpack_read_meta(meta_sh)
-                match col_fold_group_local::[C, A](
+                let mut src = open_source(take source, ctx_sh, mut zr)
+                let done = fold_group_morsels::[C, A](
                     umeta,
                     grp_sh,
-                    data_sh,
+                    mut src,
                     ctx_sh,
                     fold_fn,
                     mut zr,
-                ) {
-                    Ok(take acc) => {
-                        if let Error(
-                            _,
-                        ) = conn.send(
-                            tx,
-                            FoldPoolMorselOk(worker_id, pidx, 0u64, take acc, 0u64, 0u64),
-                        ) {
-                            break
-                        }
+                    scoped fn(take acc: A) -> Result[(), Fault] waits {
+                        conn.send(tx, FoldPoolPart(pidx, 0u64, take acc)) ?=> |_| Decode
+                        Ok(())
                     },
-                    Error(take f) => {
-                        if let Error(
-                            _,
-                        ) = conn.send(tx, FoldPoolErr(worker_id, pidx, pack_fault(f))) {
-                            break
-                        }
-                    },
+                )
+                close_source(take src, mut zr)
+                let res: FoldPoolRes[C, A] = match done {
+                    Ok(()) => FoldPoolMorselOk(worker_id, pidx, 0u64, 0u64, 0u64),
+                    Error(take f) => FoldPoolErr(worker_id, pidx, pack_fault(f)),
+                }
+                if let Error(_) = conn.send(tx, take res) {
+                    break
                 }
             },
             FoldPoolColMorsel(
@@ -2683,7 +2862,7 @@ fn fold_pool_worker[C: shareable + cross, A: cross](take init: FoldPoolInit[C, A
                 sidx,
                 take meta_sh,
                 take grp_sh,
-                take data_sh,
+                take source,
                 take ctx_sh,
                 fold_fn,
                 col_lo,
@@ -2691,183 +2870,84 @@ fn fold_pool_worker[C: shareable + cross, A: cross](take init: FoldPoolInit[C, A
                 is_first,
             ) => {
                 let umeta = unpack_read_meta(meta_sh)
-                let width = list.len(umeta.fields)
-                let slices = build_group_slices(grp_sh, width)
-                let src_view: View[Bytes] = if list.len(grp_sh.group_bytes) > 0 {
-                    list.slice(grp_sh.group_bytes, 0, list.len(grp_sh.group_bytes))
-                } else {
-                    list.slice(data_sh, 0, list.len(data_sh))
+                let mut budget = umeta.limits.group_bytes
+                let mut work = grp_sh.work
+                let mut slots: List[u64] = list.with_capacity(col_hi - col_lo)
+                for c in col_lo .. col_hi {
+                    list.push(mut slots, c)
                 }
-                match decode_morsel_unfiltered(
-                    src_view,
-                    slices,
-                    umeta.fields,
-                    umeta.kinds,
-                    col_lo,
-                    col_hi,
-                    umeta.limits,
-                    grp_sh.work,
+                let mut src = open_source(take source, ctx_sh, mut zr)
+                let done = fold_columns::[C, A](
+                    mut src,
+                    umeta,
+                    grp_sh,
+                    slots,
+                    is_first,
+                    row_selection(list.new(), grp_sh.rows),
+                    grp_sh.rows,
+                    ctx_sh,
+                    fold_fn,
+                    mut budget,
+                    mut work,
                     mut zr,
-                ) {
-                    Ok((take cols, used_budget, used_work)) => {
-                        let nc = col_hi - col_lo
-                        let mut col_indices: List[u64] = list.with_capacity(nc)
-                        let mut mfields: List[Field] = list.with_capacity(nc)
-                        for c in col_lo .. col_hi {
-                            list.push(mut col_indices, c)
-                            list.push(mut mfields, clone(umeta.fields[c]))
-                        }
-                        let cg = make_column_morsel(
-                            grp_sh.group_idx,
-                            grp_sh.rows,
-                            true,
-                            is_first,
-                            take col_indices,
-                            take mfields,
-                            take cols,
-                            row_selection(list.new(), grp_sh.rows),
-                        )
-                        let acc = fold_fn(cg, ctx_sh)
-                        if let Error(
-                            _,
-                        ) = conn.send(
-                            tx,
-                            FoldPoolMorselOk(
-                                worker_id,
-                                pidx,
-                                sidx,
-                                take acc,
-                                used_budget,
-                                used_work,
-                            ),
-                        ) {
-                            break
-                        }
+                    scoped fn(take acc: A) -> Result[(), Fault] waits {
+                        conn.send(tx, FoldPoolPart(pidx, sidx, take acc)) ?=> |_| Decode
+                        Ok(())
                     },
-                    Error(take f) => {
-                        if let Error(
-                            _,
-                        ) = conn.send(tx, FoldPoolErr(worker_id, pidx, pack_fault(f))) {
-                            break
-                        }
-                    },
+                )
+                close_source(take src, mut zr)
+                let res: FoldPoolRes[C, A] = match done {
+                    Ok(
+                        (),
+                    ) => FoldPoolMorselOk(
+                        worker_id,
+                        pidx,
+                        sidx,
+                        umeta.limits.group_bytes - budget,
+                        grp_sh.work - work,
+                    ),
+                    Error(take f) => FoldPoolErr(worker_id, pidx, pack_fault(f)),
+                }
+                if let Error(_) = conn.send(tx, take res) {
+                    break
                 }
             },
-            FoldPoolStage1(pidx, take meta_sh, take grp_sh, take data_sh, take ctx_sh, fold_fn) => {
+            FoldPoolStage1(pidx, take meta_sh, take grp_sh, take source, take ctx_sh, fold_fn) => {
                 let umeta = unpack_read_meta(meta_sh)
-                let width = list.len(umeta.fields)
-                let slices = build_group_slices(grp_sh, width)
-                let src_view: View[Bytes] = if list.len(grp_sh.group_bytes) > 0 {
-                    list.slice(grp_sh.group_bytes, 0, list.len(grp_sh.group_bytes))
-                } else {
-                    list.slice(data_sh, 0, list.len(data_sh))
-                }
-                let Some(cp) = umeta.pred else {
-                    // Fallback if predicate missing on Stage1
-                    match col_fold_group_local::[C, A](
-                        umeta,
-                        grp_sh,
-                        data_sh,
-                        ctx_sh,
-                        fold_fn,
-                        mut zr,
-                    ) {
-                        Ok(take acc) => {
-                            let mut all_done: Bytes = list.with_capacity(umeta.proj_count)
-                            list.fill(mut all_done, umeta.proj_count, 1u8)
-                            let empty_mask: Bytes = list.new()
-                            let _ = conn.send(
-                                tx,
-                                FoldPoolStage1Ok(
-                                    worker_id,
-                                    pidx,
-                                    take acc,
-                                    grp_sh.rows,
-                                    0u64,
-                                    0u64,
-                                    row_selection(take empty_mask, grp_sh.rows),
-                                    shared.new(take all_done),
-                                ),
-                            )
-                        },
-                        Error(take f) => {
-                            let _ = conn.send(tx, FoldPoolErr(worker_id, pidx, pack_fault(f)))
-                        },
-                    }
-                    continue
-                }
-                match decode_group_stage1(
-                    src_view,
-                    slices,
-                    umeta.fields,
-                    umeta.kinds,
-                    umeta.proj_count,
-                    grp_sh.rows,
-                    cp,
-                    umeta.limits,
-                    grp_sh.work,
+                let mut budget = umeta.limits.group_bytes
+                let mut work = grp_sh.work
+                let mut src = open_source(take source, ctx_sh, mut zr)
+                let done = fold_filter_columns::[C, A](
+                    mut src,
+                    umeta,
+                    grp_sh,
+                    ctx_sh,
+                    fold_fn,
+                    mut budget,
+                    mut work,
                     mut zr,
-                ) {
+                    scoped fn(take acc: A) -> Result[(), Fault] waits {
+                        conn.send(tx, FoldPoolPart(pidx, 0u64, take acc)) ?=> |_| Decode
+                        Ok(())
+                    },
+                )
+                close_source(take src, mut zr)
+                let res: FoldPoolRes[C, A] = match done {
                     Ok(
-                        Stage1Decoded(
-                            proj_slots,
-                            proj_cols,
-                            decoded_flags,
-                            row_mask,
-                            kept,
-                            rem_budget,
-                            rem_work,
-                        ),
-                    ) => {
-                        let used_budget = umeta.limits.group_bytes - rem_budget
-                        let used_work = grp_sh.work - rem_work
-                        let mut mfields: List[Field] = list.with_capacity(list.len(proj_slots))
-                        for c in proj_slots {
-                            list.push(mut mfields, clone(umeta.fields[c]))
-                        }
-                        let all_pass = kept == grp_sh.rows
-                        let cg_mask: Bytes = if all_pass {
-                            list.new()
-                        } else {
-                            take row_mask
-                        }
-                        let mask_sh = row_selection(take cg_mask, kept)
-                        let cg = make_column_morsel(
-                            grp_sh.group_idx,
-                            grp_sh.rows,
-                            all_pass,
-                            true,
-                            take proj_slots,
-                            take mfields,
-                            take proj_cols,
-                            shared.share(mask_sh),
-                        )
-                        let acc = fold_fn(cg, ctx_sh)
-                        if let Error(
-                            _,
-                        ) = conn.send(
-                            tx,
-                            FoldPoolStage1Ok(
-                                worker_id,
-                                pidx,
-                                take acc,
-                                kept,
-                                used_budget,
-                                used_work,
-                                take mask_sh,
-                                shared.new(take decoded_flags),
-                            ),
-                        ) {
-                            break
-                        }
-                    },
-                    Error(take f) => {
-                        if let Error(
-                            _,
-                        ) = conn.send(tx, FoldPoolErr(worker_id, pidx, pack_fault(f))) {
-                            break
-                        }
-                    },
+                        (take selection, kept, take flags),
+                    ) => FoldPoolStage1Ok(
+                        worker_id,
+                        pidx,
+                        kept,
+                        umeta.limits.group_bytes - budget,
+                        grp_sh.work - work,
+                        take selection,
+                        shared.new(take flags),
+                    ),
+                    Error(take f) => FoldPoolErr(worker_id, pidx, pack_fault(f)),
+                }
+                if let Error(_) = conn.send(tx, take res) {
+                    break
                 }
             },
             FoldPoolStage2(
@@ -2875,7 +2955,7 @@ fn fold_pool_worker[C: shareable + cross, A: cross](take init: FoldPoolInit[C, A
                 sidx,
                 take meta_sh,
                 take grp_sh,
-                take data_sh,
+                take source,
                 take ctx_sh,
                 fold_fn,
                 take slots_sh,
@@ -2883,69 +2963,42 @@ fn fold_pool_worker[C: shareable + cross, A: cross](take init: FoldPoolInit[C, A
                 kept,
             ) => {
                 let umeta = unpack_read_meta(meta_sh)
-                let width = list.len(umeta.fields)
-                let slices = build_group_slices(grp_sh, width)
-                let src_view: View[Bytes] = if list.len(grp_sh.group_bytes) > 0 {
-                    list.slice(grp_sh.group_bytes, 0, list.len(grp_sh.group_bytes))
-                } else {
-                    list.slice(data_sh, 0, list.len(data_sh))
-                }
-                match decode_morsel_stage2(
-                    src_view,
-                    slices,
-                    umeta.fields,
-                    umeta.kinds,
+                let mut budget = umeta.limits.group_bytes
+                let mut work = grp_sh.work
+                let mut src = open_source(take source, ctx_sh, mut zr)
+                let done = fold_columns::[C, A](
+                    mut src,
+                    umeta,
+                    grp_sh,
                     slots_sh,
-                    grp_sh.rows,
-                    mask_sh.mask,
+                    false,
+                    mask_sh,
                     kept,
-                    umeta.limits,
-                    grp_sh.work,
+                    ctx_sh,
+                    fold_fn,
+                    mut budget,
+                    mut work,
                     mut zr,
-                ) {
-                    Ok((take cols, used_budget, used_work)) => {
-                        let nc = list.len(slots_sh)
-                        let mut col_indices: List[u64] = list.with_capacity(nc)
-                        let mut mfields: List[Field] = list.with_capacity(nc)
-                        for idx in 0u64 .. nc {
-                            let c = slots_sh[idx]
-                            list.push(mut col_indices, c)
-                            list.push(mut mfields, clone(umeta.fields[c]))
-                        }
-                        let cg = make_column_morsel(
-                            grp_sh.group_idx,
-                            grp_sh.rows,
-                            kept == grp_sh.rows,
-                            false,
-                            take col_indices,
-                            take mfields,
-                            take cols,
-                            take mask_sh,
-                        )
-                        let acc = fold_fn(cg, ctx_sh)
-                        if let Error(
-                            _,
-                        ) = conn.send(
-                            tx,
-                            FoldPoolMorselOk(
-                                worker_id,
-                                pidx,
-                                sidx,
-                                take acc,
-                                used_budget,
-                                used_work,
-                            ),
-                        ) {
-                            break
-                        }
+                    scoped fn(take acc: A) -> Result[(), Fault] waits {
+                        conn.send(tx, FoldPoolPart(pidx, sidx, take acc)) ?=> |_| Decode
+                        Ok(())
                     },
-                    Error(take f) => {
-                        if let Error(
-                            _,
-                        ) = conn.send(tx, FoldPoolErr(worker_id, pidx, pack_fault(f))) {
-                            break
-                        }
-                    },
+                )
+                close_source(take src, mut zr)
+                let res: FoldPoolRes[C, A] = match done {
+                    Ok(
+                        (),
+                    ) => FoldPoolMorselOk(
+                        worker_id,
+                        pidx,
+                        sidx,
+                        umeta.limits.group_bytes - budget,
+                        grp_sh.work - work,
+                    ),
+                    Error(take f) => FoldPoolErr(worker_id, pidx, pack_fault(f)),
+                }
+                if let Error(_) = conn.send(tx, take res) {
+                    break
                 }
             },
         }
@@ -2962,7 +3015,7 @@ pub opaque type FoldPool[C: shareable + cross, A: cross] {
     txs: List[Option[Client[FoldPoolReq[C, A]]]],
     idle: List[u64],
     rx: Option[Inbox[FoldPoolRes[C, A]]],
-    zr: ZstdReuse,
+    zr: DecodeReuse,
     broken: bool,
 }
 
@@ -2979,7 +3032,7 @@ pub fn open_fold_pool_parallel[C: shareable + cross, A: cross](
             txs: list.new(),
             idle: list.new(),
             rx: None,
-            zr: new_zstd_reuse(),
+            zr: new_decode_reuse(),
             broken: false,
         ))
     }
@@ -2993,7 +3046,7 @@ pub fn open_fold_pool_parallel[C: shareable + cross, A: cross](
             txs: list.new(),
             idle: list.new(),
             rx: None,
-            zr: new_zstd_reuse(),
+            zr: new_decode_reuse(),
             broken: false,
         ))
     }
@@ -3013,7 +3066,7 @@ pub fn open_fold_pool_parallel[C: shareable + cross, A: cross](
         let rtx = take res_tx
         let mut budget = worker_budget
         for w in 0u64 .. plan_workers {
-            let winit = FoldPoolInit(worker_id: w, tx: conn.client(rtx))
+            let winit = FoldPoolInit(worker_id: w, workers: plan_workers, tx: conn.client(rtx))
             let rem = plan_workers - w
             match spawn_supervised_adaptive(
                 tasks,
@@ -3063,6 +3116,7 @@ pub fn open_fold_pool_parallel[C: shareable + cross, A: cross](
             },
             Ok(
                 parquet.FoldInflated(..)
+                    | parquet.FoldPoolPart(..)
                     | parquet.FoldPoolMorselOk(..)
                     | parquet.FoldPoolStage1Ok(..)
                     | parquet.FoldPoolErr(..),
@@ -3094,7 +3148,7 @@ pub fn open_fold_pool_parallel[C: shareable + cross, A: cross](
             txs: list.new(),
             idle: list.new(),
             rx: None,
-            zr: new_zstd_reuse(),
+            zr: new_decode_reuse(),
             broken: false,
         ))
     }
@@ -3104,7 +3158,7 @@ pub fn open_fold_pool_parallel[C: shareable + cross, A: cross](
         txs: take txs,
         idle: take idle,
         rx: Some(take res_rx),
-        zr: new_zstd_reuse(),
+        zr: new_decode_reuse(),
         broken: false,
     ))
 }
@@ -3245,7 +3299,7 @@ fn inflate_ranges[C: shareable + cross, A: cross](
     rx: Inbox[FoldPoolRes[C, A]],
     data: Shared[Bytes],
     take plan: FramePlan,
-    mut zr: ZstdReuse,
+    mut zr: DecodeReuse,
 ) -> Result[(), Fault] waits {
     let ranges = split_weighted_ranges(plan.weights, list.len(pool.idle))
     let FramePlan(take headers, take frames, weights: _) = take plan
@@ -3301,6 +3355,7 @@ fn inflate_ranges[C: shareable + cross, A: cross](
             Ok(
                 parquet.FoldPoolReady(..)
                     | parquet.FoldInflated(..)
+                    | parquet.FoldPoolPart(..)
                     | parquet.FoldPoolMorselOk(..)
                     | parquet.FoldPoolStage1Ok(..)
                     | parquet.FoldPoolErr(..)
@@ -3321,18 +3376,25 @@ fn inflate_ranges[C: shareable + cross, A: cross](
 fn fold_single_job[C: shareable + cross, A: cross](
     mut pool: FoldPool[C, A],
     meta: UnpackedReadMeta,
-    grp: GroupSpanRef,
-    data: Shared[Bytes],
-    ctx: C,
+    take grp: GroupSpanRef,
+    source: FoldSource[C],
+    ctx: Shared[C],
     fold: fn(ColumnGroup, C) -> A,
-    mut zr: ZstdReuse,
-) -> Result[A, Fault] waits {
+    mut zr: DecodeReuse,
+) -> Result[List[A], Fault] waits {
+    let mut src = open_source(share_source(source), ctx, mut zr)
     if grp.all_pass
         && meta.proj_count == 1
         && grp.chunk_meta[0] == 6
         && grp.raw_lens[0] >= PAR_MIN_SHARD_BYTES * 2
         && list.len(pool.idle) > 1 {
-        let lo = grp.buf_offs[0]
+        // Every worker inflates pages of the one chunk, so a loaded one moves to a shared buffer.
+        let lo = fetch(mut src, grp.buf_offs[0], grp.raw_lens[0])?
+        grp.buf_offs[0] = lo
+        let data = match take src {
+            InBuffer(take data) => take data,
+            InRanges(_, _, take buf) => shared.new(take buf),
+        }
         if let Some(
             take plan,
         ) = index_frames(
@@ -3350,11 +3412,26 @@ fn fold_single_job[C: shareable + cross, A: cross](
             pool.rx = Some(take rx)
             res?
         }
+        src = InBuffer(take data)
     }
-    let result = col_fold_group_local::[C, A](meta, grp, data, ctx, fold, mut zr)
+    let mut out: List[A] = list.new()
+    let done = fold_group_morsels(
+        meta,
+        grp,
+        mut src,
+        ctx,
+        fold,
+        mut zr,
+        scoped fn(take acc: A) -> Result[(), Fault] waits {
+            list.push(mut out, take acc)
+            Ok(())
+        },
+    )
+    close_source(take src, mut zr)
     list.clear(mut zr.indexed)
     zr.cursor = 0
-    take result
+    done?
+    Ok(take out)
 }
 
 fn fold_pool_execute[C: shareable + cross, A: cross](
@@ -3365,11 +3442,8 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
     l: Limits,
     ctx_sh: Shared[C],
     fold: fn(ColumnGroup, C) -> A,
-    is_io: bool,
-    wave_cap: u64,
-    shared_data: Shared[Bytes],
+    source: FoldSource[C],
     span_idx: SpanIndex,
-    load_batch: scoped fn(List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits,
 ) -> Result[List[A], Fault] waits {
     let ng = list.len(p.groups)
     let proj_count = list.len(p.columns)
@@ -3377,15 +3451,14 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
 
     let mut grp_work_limits: List[u64] = list.with_capacity(ng)
     let mut grp_all_pass: List[bool] = list.with_capacity(ng)
-    let mut grp_results: List[List[Option[A]]] = list.with_capacity(ng)
+    let mut grp_results: List[List[List[A]]] = list.with_capacity(ng)
     let mut grp_expected: List[u64] = list.with_capacity(ng)
     let mut grp_done: List[u64] = list.with_capacity(ng)
     let mut grp_stage1_pending: List[bool] = list.with_capacity(ng)
     let mut grp_used_budget: List[u64] = list.with_capacity(ng)
     let mut grp_used_work: List[u64] = list.with_capacity(ng)
     let mut grp_ref_hold: List[Option[Shared[GroupSpanRef]]] = list.with_capacity(ng)
-    let mut grp_data_hold: List[Option[Shared[Bytes]]] = list.with_capacity(ng)
-    let mut jobs: List[FoldJobKind] = list.new()
+    let mut jobs: List[(u64, FoldJobKind)] = list.new()
 
     for n in 0u64 .. ng {
         let index = p.groups[n]
@@ -3401,7 +3474,6 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
         list.push(mut grp_used_budget, 0u64)
         list.push(mut grp_used_work, 0u64)
         list.push(mut grp_ref_hold, None)
-        list.push(mut grp_data_hold, None)
 
         let mut weights: List[u64] = list.with_capacity(proj_count)
         let mut grp_raw = 0u64
@@ -3414,121 +3486,64 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
             let want = (active * 2 + ng - 1) / ng
             let by_sz = grp_raw / PAR_MIN_SHARD_BYTES
             let spg = order.max(1u64, order.min(proj_count, order.min(want, by_sz)))
-            let cap = order.min(wave_cap, by_sz)
-            let col_ranges = split_fold_ranges(weights, ranges.spans, spg, cap)
+            let col_ranges = split_weighted_ranges(weights, spg)
             let nr = list.len(col_ranges)
-            let mut slots: List[Option[A]] = list.with_capacity(nr)
+            let mut slots: List[List[A]] = list.with_capacity(nr)
             for _ in 0u64 .. nr {
-                list.push(mut slots, None)
+                list.push(mut slots, list.new())
             }
             list.push(mut grp_results, take slots)
             list.push(mut grp_expected, nr)
             list.push(mut grp_stage1_pending, false)
             if nr == 1 {
-                list.push(mut jobs, JobFull(n))
+                list.push(mut jobs, (grp_raw, JobFull(n)))
             } else {
                 for s in 0u64 .. nr {
                     let (clo, chi) = col_ranges[s]
-                    list.push(mut jobs, JobColMorsel(n, s, clo, chi, s == 0))
+                    let mut raw = 0u64
+                    for k in clo .. chi {
+                        raw += weights[k]
+                    }
+                    list.push(mut jobs, (raw, JobColMorsel(n, s, clo, chi, s == 0)))
                 }
             }
         } else if !ap && ng < active * 2 && proj_count >= 2 && grp_raw >= PAR_MIN_SHARD_BYTES * 2 {
-            let mut slots: List[Option[A]] = list.with_capacity(1)
-            list.push(mut slots, None)
+            let mut slots: List[List[A]] = list.with_capacity(1)
+            list.push(mut slots, list.new())
             list.push(mut grp_results, take slots)
             list.push(mut grp_expected, 1u64)
             list.push(mut grp_stage1_pending, true)
-            list.push(mut jobs, JobStage1(n))
+            list.push(mut jobs, (grp_raw, JobStage1(n)))
         } else {
-            let mut slots: List[Option[A]] = list.with_capacity(1)
-            list.push(mut slots, None)
+            let mut slots: List[List[A]] = list.with_capacity(1)
+            list.push(mut slots, list.new())
             list.push(mut grp_results, take slots)
             list.push(mut grp_expected, 1u64)
             list.push(mut grp_stage1_pending, false)
-            list.push(mut jobs, JobFull(n))
+            list.push(mut jobs, (grp_raw, JobFull(n)))
         }
     }
 
     // Fast path: single unsharded non-Stage1 job runs inline with zero IPC.
     if list.len(jobs) == 1 && !grp_stage1_pending[0] {
         let umeta = unpack_read_meta(meta)
-        let mut zr = replace(mut pool.zr, new_zstd_reuse())
-        let res = if is_io {
-            match group_io_spans(f, p, 0u64, !grp_all_pass[0], l) {
-                Ok((take spans, _)) => {
-                    let mut req_b: List[Spans] = list.with_capacity(1)
-                    list.push(mut req_b, clone(spans))
-                    match load_batch(req_b) {
-                        Ok(take got) => {
-                            let mut got_m = take got
-                            if list.len(got_m) != 1 {
-                                Error(Shape(string.from("short io batch")))
-                            } else {
-                                let raw = option.unwrap(list.pop(mut got_m))
-                                match build_span_index(f.size, list.len(raw), spans) {
-                                    Ok(take sidx) => match stage_group_ref(f, p, 0u64, sidx, l) {
-                                        Ok(
-                                            take grp,
-                                        ) => fold_single_job::[C, A](
-                                            mut pool,
-                                            umeta,
-                                            grp,
-                                            raw,
-                                            ctx_sh,
-                                            fold,
-                                            mut zr,
-                                        ),
-                                        Error(take flt) => Error(take flt),
-                                    },
-                                    Error(take flt) => Error(take flt),
-                                }
-                            }
-                        },
-                        Error(take flt) => Error(take flt),
-                    }
-                },
-                Error(take flt) => Error(take flt),
-            }
-        } else {
-            match stage_group_ref(f, p, 0u64, span_idx, l) {
-                Ok(
-                    take grp,
-                ) => fold_single_job::[C, A](
-                    mut pool,
-                    umeta,
-                    grp,
-                    shared_data,
-                    ctx_sh,
-                    fold,
-                    mut zr,
-                ),
-                Error(take flt) => Error(take flt),
-            }
+        let mut zr = replace(mut pool.zr, new_decode_reuse())
+        let res = match stage_group_ref(f, p, 0u64, span_idx, l) {
+            Ok(
+                take grp,
+            ) => fold_single_job::[C, A](mut pool, umeta, take grp, source, ctx_sh, fold, mut zr),
+            Error(take flt) => Error(take flt),
         }
         pool.zr = take zr
-        let acc = res?
-        let mut out: List[A] = list.with_capacity(1)
-        list.push(mut out, take acc)
-        return Ok(take out)
+        return take res
     }
 
     let Some(take rx) = replace(mut pool.rx, None) else {
         return Error(Shape(string.from("worker pool closed")))
     }
     let meta_sh = shared.new(take meta)
+    // The largest jobs start first, so that none of them is left running alone at the end.
     let total_jobs = list.len(jobs)
-    let eff_wave = order.max(1u64, wave_cap)
-    let mut prefetched: List[Option[Shared[Bytes]]] = list.new()
-    let mut pref_spans: List[Spans] = list.new()
-    if is_io {
-        list.reserve(mut prefetched, total_jobs)
-        list.reserve(mut pref_spans, total_jobs)
-        for _ in 0u64 .. total_jobs {
-            list.push(mut prefetched, None)
-            list.push(mut pref_spans, list.new())
-        }
-    }
-    let mut prefetch_head = 0u64
     let mut next_job = 0u64
     let mut stage2_q: List[FoldStage2Job] = list.new()
     let mut stage2_head = 0u64
@@ -3538,17 +3553,10 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
     let mut fatal_err: Option[Fault] = None
 
     while option.is_none(fatal_err)
-        && (
-            in_flight > 0
-                || (
-                    option.is_none(first_err)
-                        && (stage2_head < list.len(stage2_q) || next_job < total_jobs)
-                )
-        ) {
+        && (in_flight > 0 || stage2_head < list.len(stage2_q) || next_job < total_jobs) {
         // Dispatch Stage 2 morsels first to free Stage 1 masks & RG buffers promptly.
         while list.len(pool.idle) > 0
             && stage2_head < list.len(stage2_q)
-            && option.is_none(first_err)
             && option.is_none(fatal_err) {
             let s2 = stage2_q[stage2_head]
             stage2_head += 1
@@ -3559,17 +3567,13 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
                 fatal_err = Some(Shape(string.from("missing stage2 group ref")))
                 break
             }
-            let dsh = match grp_data_hold[s2.pidx] {
-                Some(d) => shared.share(d),
-                None => shared.share(shared_data),
-            }
             let w = option.unwrap(list.pop(mut pool.idle))
             let req = FoldPoolStage2(
                 s2.pidx,
                 s2.sidx,
                 shared.share(meta_sh),
                 shared.share(gref),
-                take dsh,
+                share_source(source),
                 shared.share(ctx_sh),
                 fold,
                 shared.share(s2.slots),
@@ -3591,233 +3595,77 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
             in_flight += 1
         }
         // Dispatch primary jobs (full groups, unfiltered column morsels, Stage 1).
-        while list.len(pool.idle) > 0
-            && next_job < total_jobs
-            && option.is_none(first_err)
-            && option.is_none(fatal_err) {
-            if is_io && next_job >= prefetch_head {
-                let batch_want = order.min(eff_wave, order.max(1u64, list.len(pool.idle)))
-                let mut wave_end = order.min(total_jobs, next_job + batch_want)
-                let mut batch_spans: List[Spans] = list.with_capacity(wave_end - next_job)
-                let mut span_err: Option[(u64, Fault)] = None
-                for j in next_job .. wave_end {
-                    let sp_res: Result[Spans, Fault] = match jobs[j] {
-                        JobFull(n) => match group_io_spans(f, p, n, !grp_all_pass[n], l) {
-                            Ok((take s, _)) => Ok(take s),
-                            Error(take flt) => Error(take flt),
-                        },
-                        JobColMorsel(n, _, clo, chi, _) => Ok(shard_io_spans(f, p, n, clo, chi)),
-                        JobStage1(n) => match group_io_spans(f, p, n, true, l) {
-                            Ok((take s, _)) => Ok(take s),
-                            Error(take flt) => Error(take flt),
-                        },
-                    }
-                    match sp_res {
-                        Ok(take sp) => {
-                            list.push(mut batch_spans, clone(sp))
-                            pref_spans[j] = take sp
-                        },
-                        Error(take flt) => {
-                            span_err = Some((fold_job_pidx(jobs[j]), take flt))
-                            wave_end = j
-                            break
-                        },
-                    }
-                }
-                if wave_end == next_job {
-                    if let Some((epidx, take flt)) = take span_err {
-                        if epidx < first_err_pidx {
-                            first_err_pidx = epidx
-                            first_err = Some(take flt)
-                        }
-                    }
-                    break
-                }
-                let want_n = list.len(batch_spans)
-                match load_batch(batch_spans) {
-                    Ok(take got) => {
-                        if list.len(got) != want_n {
-                            let wp = fold_job_pidx(jobs[next_job])
-                            if wp < first_err_pidx {
-                                first_err_pidx = wp
-                                first_err = Some(Shape(string.from("short io batch")))
-                            }
-                            break
-                        }
-                        let mut idx = 0u64
-                        for take sh in take got {
-                            prefetched[next_job + idx] = Some(take sh)
-                            idx += 1
-                        }
-                        prefetch_head = wave_end
-                    },
-                    Error(take flt) => {
-                        let wp = fold_job_pidx(jobs[next_job])
-                        if wp < first_err_pidx {
-                            first_err_pidx = wp
-                            first_err = Some(take flt)
-                        }
-                        break
-                    },
-                }
-            }
-            let job_idx = next_job
-            let job = jobs[job_idx]
+        while list.len(pool.idle) > 0 && next_job < total_jobs && option.is_none(fatal_err) {
+            let (_, job) = jobs[next_job]
             next_job += 1
+            // Groups before a refused one still run: the fold reports its first group's fault.
+            let pidx = fold_job_pidx(job)
+            if pidx >= first_err_pidx {
+                continue
+            }
             let req_res: Result[FoldPoolReq[C, A], Fault] = match job {
                 JobFull(n) => {
-                    if is_io {
-                        let Some(take raw_sh) = replace(mut prefetched[job_idx], None) else {
-                            first_err = Some(Shape(string.from("missing prefetched io buffer")))
-                            break
-                        }
-                        let spans = replace(mut pref_spans[job_idx], list.new())
-                        match build_span_index(f.size, list.len(raw_sh), spans) {
-                            Ok(take sidx) => match stage_group_ref(f, p, n, sidx, l) {
-                                Ok(
-                                    take grp,
-                                ) => Ok(FoldPoolFullGroup(
-                                    n,
-                                    shared.share(meta_sh),
-                                    shared.new(take grp),
-                                    take raw_sh,
-                                    shared.share(ctx_sh),
-                                    fold,
-                                )),
-                                Error(take flt) => Error(take flt),
-                            },
-                            Error(take flt) => Error(take flt),
-                        }
-                    } else {
-                        match stage_group_ref(f, p, n, span_idx, l) {
-                            Ok(
-                                take grp,
-                            ) => Ok(FoldPoolFullGroup(
-                                n,
-                                shared.share(meta_sh),
-                                shared.new(take grp),
-                                shared.share(shared_data),
-                                shared.share(ctx_sh),
-                                fold,
-                            )),
-                            Error(take flt) => Error(take flt),
-                        }
+                    match stage_group_ref(f, p, n, span_idx, l) {
+                        Ok(
+                            take grp,
+                        ) => Ok(FoldPoolFullGroup(
+                            n,
+                            shared.share(meta_sh),
+                            shared.new(take grp),
+                            share_source(source),
+                            shared.share(ctx_sh),
+                            fold,
+                        )),
+                        Error(take flt) => Error(take flt),
                     }
                 },
                 JobColMorsel(n, sidx, clo, chi, is_first) => {
-                    if is_io {
-                        let Some(take raw_sh) = replace(mut prefetched[job_idx], None) else {
-                            first_err = Some(Shape(string.from("missing prefetched io buffer")))
-                            break
-                        }
-                        let spans = replace(mut pref_spans[job_idx], list.new())
-                        match build_span_index(f.size, list.len(raw_sh), spans) {
-                            Ok(
-                                take sidx_i,
-                            ) => match stage_group_shard_ref(
-                                f,
-                                p,
-                                n,
-                                clo,
-                                chi,
-                                sidx_i,
-                                grp_work_limits[n],
-                            ) {
-                                Ok(
-                                    take grp,
-                                ) => Ok(FoldPoolColMorsel(
-                                    n,
-                                    sidx,
-                                    shared.share(meta_sh),
-                                    shared.new(take grp),
-                                    take raw_sh,
-                                    shared.share(ctx_sh),
-                                    fold,
-                                    clo,
-                                    chi,
-                                    is_first,
-                                )),
-                                Error(take flt) => Error(take flt),
+                    let gref_res: Result[Shared[GroupSpanRef], Fault] = match grp_ref_hold[n] {
+                        Some(gref) => Ok(shared.share(gref)),
+                        None => match stage_group_ref(f, p, n, span_idx, l) {
+                            Ok(take grp) => {
+                                let sh = shared.new(take grp)
+                                let ret = shared.share(sh)
+                                grp_ref_hold[n] = Some(take sh)
+                                Ok(take ret)
                             },
                             Error(take flt) => Error(take flt),
-                        }
-                    } else {
-                        let gref_res: Result[Shared[GroupSpanRef], Fault] = match grp_ref_hold[n] {
-                            Some(gref) => Ok(shared.share(gref)),
-                            None => match stage_group_ref(f, p, n, span_idx, l) {
-                                Ok(take grp) => {
-                                    let sh = shared.new(take grp)
-                                    let ret = shared.share(sh)
-                                    grp_ref_hold[n] = Some(take sh)
-                                    Ok(take ret)
-                                },
-                                Error(take flt) => Error(take flt),
-                            },
-                        }
-                        match gref_res {
-                            Ok(
-                                take gref,
-                            ) => Ok(FoldPoolColMorsel(
-                                n,
-                                sidx,
-                                shared.share(meta_sh),
-                                take gref,
-                                shared.share(shared_data),
-                                shared.share(ctx_sh),
-                                fold,
-                                clo,
-                                chi,
-                                is_first,
-                            )),
-                            Error(take flt) => Error(take flt),
-                        }
+                        },
+                    }
+                    match gref_res {
+                        Ok(
+                            take gref,
+                        ) => Ok(FoldPoolColMorsel(
+                            n,
+                            sidx,
+                            shared.share(meta_sh),
+                            take gref,
+                            share_source(source),
+                            shared.share(ctx_sh),
+                            fold,
+                            clo,
+                            chi,
+                            is_first,
+                        )),
+                        Error(take flt) => Error(take flt),
                     }
                 },
                 JobStage1(n) => {
-                    if is_io {
-                        let Some(take raw_sh) = replace(mut prefetched[job_idx], None) else {
-                            first_err = Some(Shape(string.from("missing prefetched io buffer")))
-                            break
-                        }
-                        let spans = replace(mut pref_spans[job_idx], list.new())
-                        match build_span_index(f.size, list.len(raw_sh), spans) {
-                            Ok(take sidx_i) => match stage_group_ref(f, p, n, sidx_i, l) {
-                                Ok(take grp) => {
-                                    let gsh = shared.new(take grp)
-                                    let gsend = shared.share(gsh)
-                                    let dsend = shared.share(raw_sh)
-                                    grp_ref_hold[n] = Some(take gsh)
-                                    grp_data_hold[n] = Some(take raw_sh)
-                                    Ok(FoldPoolStage1(
-                                        n,
-                                        shared.share(meta_sh),
-                                        take gsend,
-                                        take dsend,
-                                        shared.share(ctx_sh),
-                                        fold,
-                                    ))
-                                },
-                                Error(take flt) => Error(take flt),
-                            },
-                            Error(take flt) => Error(take flt),
-                        }
-                    } else {
-                        match stage_group_ref(f, p, n, span_idx, l) {
-                            Ok(take grp) => {
-                                let gsh = shared.new(take grp)
-                                let gsend = shared.share(gsh)
-                                grp_ref_hold[n] = Some(take gsh)
-                                Ok(FoldPoolStage1(
-                                    n,
-                                    shared.share(meta_sh),
-                                    take gsend,
-                                    shared.share(shared_data),
-                                    shared.share(ctx_sh),
-                                    fold,
-                                ))
-                            },
-                            Error(take flt) => Error(take flt),
-                        }
+                    match stage_group_ref(f, p, n, span_idx, l) {
+                        Ok(take grp) => {
+                            let gsh = shared.new(take grp)
+                            let gsend = shared.share(gsh)
+                            grp_ref_hold[n] = Some(take gsh)
+                            Ok(FoldPoolStage1(
+                                n,
+                                shared.share(meta_sh),
+                                take gsend,
+                                share_source(source),
+                                shared.share(ctx_sh),
+                                fold,
+                            ))
+                        },
+                        Error(take flt) => Error(take flt),
                     }
                 },
             }
@@ -3839,8 +3687,8 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
                     in_flight += 1
                 },
                 Error(take flt) => {
+                    first_err_pidx = pidx
                     first_err = Some(take flt)
-                    break
                 },
             }
         }
@@ -3883,7 +3731,12 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
                     fatal_err = Some(Decode)
                     break
                 },
-                FoldPoolMorselOk(w, pidx, sidx, take acc, ub, uw) => {
+                FoldPoolPart(
+                    pidx,
+                    sidx,
+                    take acc,
+                ) => list.push(mut grp_results[pidx][sidx], take acc),
+                FoldPoolMorselOk(w, pidx, _, ub, uw) => {
                     in_flight -= 1
                     list.push(mut pool.idle, w)
                     grp_used_budget[pidx] += ub
@@ -3898,16 +3751,13 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
                             first_err_pidx = pidx
                             first_err = Some(Over(string.from("work")))
                         }
-                    } else {
-                        grp_results[pidx][sidx] = Some(take acc)
                     }
                     grp_done[pidx] += 1
                     if !grp_stage1_pending[pidx] && grp_done[pidx] == grp_expected[pidx] {
                         grp_ref_hold[pidx] = None
-                        grp_data_hold[pidx] = None
                     }
                 },
-                FoldPoolStage1Ok(w, pidx, take acc, kept, ub, uw, take mask_sh, take flags_sh) => {
+                FoldPoolStage1Ok(w, pidx, kept, ub, uw, take mask_sh, take flags_sh) => {
                     in_flight -= 1
                     list.push(mut pool.idle, w)
                     grp_stage1_pending[pidx] = false
@@ -3919,16 +3769,13 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
                             first_err = Some(Over(string.from("group")))
                         }
                         grp_ref_hold[pidx] = None
-                        grp_data_hold[pidx] = None
                     } else if grp_used_work[pidx] > grp_work_limits[pidx] {
                         if pidx < first_err_pidx {
                             first_err_pidx = pidx
                             first_err = Some(Over(string.from("work")))
                         }
                         grp_ref_hold[pidx] = None
-                        grp_data_hold[pidx] = None
                     } else {
-                        grp_results[pidx][0] = Some(take acc)
                         grp_done[pidx] += 1
                         let mut rem_slots: List[u64] = list.new()
                         let mut rem_weights: List[u64] = list.new()
@@ -3953,7 +3800,7 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
                                     list.push(mut sub, rem_slots[idx])
                                 }
                                 let sidx = list.len(grp_results[pidx])
-                                list.push(mut grp_results[pidx], None)
+                                list.push(mut grp_results[pidx], list.new())
                                 grp_expected[pidx] += 1
                                 list.push(
                                     mut stage2_q,
@@ -3968,7 +3815,6 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
                             }
                         } else {
                             grp_ref_hold[pidx] = None
-                            grp_data_hold[pidx] = None
                         }
                     }
                 },
@@ -3993,12 +3839,12 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
     // Drain any remaining in-flight workers so the pool stays reusable after errors.
     while in_flight > 0 && !pool.broken {
         match conn.receive(rx) {
-            Ok(FoldPoolReady(_, _)) => (),
-            Ok(FoldInflated(w, _, _)) | Ok(FoldPoolMorselOk(w, _, _, _, _, _)) => {
+            Ok(FoldPoolReady(_, _) | FoldPoolPart(_, _, _)) => (),
+            Ok(FoldInflated(w, _, _)) | Ok(FoldPoolMorselOk(w, _, _, _, _)) => {
                 in_flight -= 1
                 list.push(mut pool.idle, w)
             },
-            Ok(FoldPoolStage1Ok(w, _, _, _, _, _, _, _)) => {
+            Ok(FoldPoolStage1Ok(w, _, _, _, _, _, _)) => {
                 in_flight -= 1
                 list.push(mut pool.idle, w)
             },
@@ -4033,15 +3879,81 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
         return Error(take flt)
     }
     let mut out: List[A] = list.new()
-    for n in 0u64 .. ng {
-        for s in 0u64 .. list.len(grp_results[n]) {
-            let Some(take acc) = replace(mut grp_results[n][s], None) else {
-                return Error(Decode)
+    for take shards in grp_results {
+        for take accs in shards {
+            for take acc in accs {
+                list.push(mut out, take acc)
             }
-            list.push(mut out, take acc)
         }
     }
     Ok(take out)
+}
+
+// Folds the planned groups on the calling unit.
+fn fold_groups_inline[C: shareable + cross, A: cross](
+    mut pool: FoldPool[C, A],
+    f: File,
+    p: Plan,
+    meta: ReadMeta,
+    l: Limits,
+    source: FoldSource[C],
+    span_idx: SpanIndex,
+    ctx: Shared[C],
+    fold: fn(ColumnGroup, C) -> A,
+) -> Result[List[A], Fault] waits {
+    let umeta = unpack_read_meta(meta)
+    let mut zr = replace(mut pool.zr, new_decode_reuse())
+    let mut out: List[A] = list.with_capacity(list.len(p.groups))
+    let mut src = open_source(share_source(source), ctx, mut zr)
+    let mut err: Option[Fault] = None
+    for n in 0u64 .. list.len(p.groups) {
+        let done = match stage_group_ref(f, p, n, span_idx, l) {
+            Ok(
+                take grp,
+            ) => fold_group_morsels(
+                umeta,
+                grp,
+                mut src,
+                ctx,
+                fold,
+                mut zr,
+                scoped fn(take acc: A) -> Result[(), Fault] waits {
+                    list.push(mut out, take acc)
+                    Ok(())
+                },
+            ),
+            Error(take flt) => Error(take flt),
+        }
+        if let Error(take flt) = take done {
+            err = Some(take flt)
+            break
+        }
+    }
+    close_source(take src, mut zr)
+    pool.zr = take zr
+    match take err {
+        Some(take flt) => Error(take flt),
+        None => Ok(take out),
+    }
+}
+
+fn fold_groups[C: shareable + cross, A: cross](
+    mut pool: FoldPool[C, A],
+    f: File,
+    p: Plan,
+    take meta: ReadMeta,
+    l: Limits,
+    source: FoldSource[C],
+    span_idx: SpanIndex,
+    take ctx: C,
+    fold: fn(ColumnGroup, C) -> A,
+) -> Result[List[A], Fault] waits {
+    let ctx_sh = shared.new(take ctx)
+    if pool.workers <= 1 || pool.broken {
+        fold_groups_inline(mut pool, f, p, meta, l, source, span_idx, ctx_sh, fold)
+    } else {
+        fold_pool_execute::[C, A](mut pool, f, p, take meta, l, ctx_sh, fold, source, span_idx)
+    }
 }
 
 /// Decodes and folds planned row groups from a caller-owned `Shared[Bytes]`
@@ -4065,202 +3977,28 @@ pub fn pool_fold_morsels_shared_parallel[C: shareable + cross, A: cross](
     }
     let span_idx = build_span_index(f.size, list.len(data_sh), spans)?
     let meta = build_read_meta_untyped(f, p, l)?
-    if pool.workers <= 1 || pool.broken {
-        let umeta = unpack_read_meta(meta)
-        let mut zr = replace(mut pool.zr, new_zstd_reuse())
-        let mut out: List[A] = list.with_capacity(ng)
-        let mut err: Option[Fault] = None
-        for n in 0u64 .. ng {
-            match stage_group_ref(f, p, n, span_idx, l) {
-                Ok(
-                    take grp,
-                ) => match col_fold_group_local::[C, A](umeta, grp, data_sh, ctx, fold, mut zr) {
-                    Ok(take acc) => list.push(mut out, take acc),
-                    Error(take flt) => {
-                        err = Some(take flt)
-                        break
-                    },
-                },
-                Error(take flt) => {
-                    err = Some(take flt)
-                    break
-                },
-            }
-        }
-        pool.zr = take zr
-        if let Some(take flt) = take err {
-            return Error(take flt)
-        }
-        return Ok(take out)
-    }
-    let ctx_sh = shared.new(take ctx)
-    fold_pool_execute::[C, A](
-        mut pool,
-        f,
-        p,
-        take meta,
-        l,
-        ctx_sh,
-        fold,
-        false,
-        1u64,
-        data_sh,
-        span_idx,
-        scoped fn(_batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
-            Ok(list.new())
-        },
-    )
+    fold_groups(mut pool, f, p, take meta, l, Held(shared.share(data_sh)), span_idx, take ctx, fold)
 }
 
-fn pool_fold_morsels_io_impl[C: shareable + cross, A: cross](
-    mut pool: FoldPool[C, A],
-    f: File,
-    p: Plan,
-    l: Limits,
-    take ctx: C,
-    wave_cap: u64,
-    load_batch: scoped fn(List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits,
-    fold: fn(ColumnGroup, C) -> A,
-) -> Result[List[A], Fault] waits {
-    let ng = list.len(p.groups)
-    if ng == 0 {
-        return Ok(list.new())
-    }
-    let meta = build_read_meta_untyped(f, p, l)?
-    if pool.workers <= 1 || pool.broken {
-        let umeta = unpack_read_meta(meta)
-        let mut zr = replace(mut pool.zr, new_zstd_reuse())
-        let mut out: List[A] = list.with_capacity(ng)
-        let mut err: Option[Fault] = None
-        for n in 0u64 .. ng {
-            let ap = match p.filter {
-                None => true,
-                Some(filter) => must_match(f, p.groups[n], filter),
-            }
-            match group_io_spans(f, p, n, !ap, l) {
-                Ok((take spans, _)) => {
-                    let mut req_b: List[Spans] = list.with_capacity(1)
-                    list.push(mut req_b, clone(spans))
-                    match load_batch(req_b) {
-                        Ok(take got) => {
-                            let mut got_m = take got
-                            if list.len(got_m) != 1 {
-                                err = Some(Shape(string.from("short io batch")))
-                                break
-                            }
-                            let raw = option.unwrap(list.pop(mut got_m))
-                            match build_span_index(f.size, list.len(raw), spans) {
-                                Ok(take sidx) => match stage_group_ref(f, p, n, sidx, l) {
-                                    Ok(
-                                        take grp,
-                                    ) => match col_fold_group_local::[C, A](
-                                        umeta,
-                                        grp,
-                                        raw,
-                                        ctx,
-                                        fold,
-                                        mut zr,
-                                    ) {
-                                        Ok(take acc) => list.push(mut out, take acc),
-                                        Error(take flt) => {
-                                            err = Some(take flt)
-                                            break
-                                        },
-                                    },
-                                    Error(take flt) => {
-                                        err = Some(take flt)
-                                        break
-                                    },
-                                },
-                                Error(take flt) => {
-                                    err = Some(take flt)
-                                    break
-                                },
-                            }
-                        },
-                        Error(take flt) => {
-                            err = Some(take flt)
-                            break
-                        },
-                    }
-                },
-                Error(take flt) => {
-                    err = Some(take flt)
-                    break
-                },
-            }
-        }
-        pool.zr = take zr
-        if let Some(take flt) = take err {
-            return Error(take flt)
-        }
-        return Ok(take out)
-    }
-    let ctx_sh = shared.new(take ctx)
-    let empty_b: Bytes = list.new()
-    let empty_sh = shared.new(take empty_b)
-    let dummy_sidx = SpanIndex(direct: false, data_len: 0u64, entries: list.new())
-    fold_pool_execute::[C, A](
-        mut pool,
-        f,
-        p,
-        take meta,
-        l,
-        ctx_sh,
-        fold,
-        true,
-        wave_cap,
-        empty_sh,
-        dummy_sidx,
-        load_batch,
-    )
-}
-
-/// Decodes and folds planned row groups using a persistent `FoldPool` with
-/// batched wave-prefetched I/O (`load_batch`) overlapped with multi-core
-/// decode across byte-weighted column morsels and two-stage filtered
-/// Stage 1 -> Stage 2 fanout.
-pub fn pool_fold_morsels_batch_io_parallel[C: shareable + cross, A: cross](
-    mut pool: FoldPool[C, A],
-    f: File,
-    p: Plan,
-    l: Limits,
-    take ctx: C,
-    load_batch: scoped fn(List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits,
-    fold: fn(ColumnGroup, C) -> A,
-) -> Result[List[A], Fault] waits {
-    let wcap = order.min(order.max(1u64, pool.workers), 8u64)
-    pool_fold_morsels_io_impl::[C, A](mut pool, f, p, l, take ctx, wcap, load_batch, fold)
-}
-
-/// Decodes and folds planned row groups using a persistent `FoldPool` with
-/// sorted, gap-coalesced per-morsel / per-group I/O (`load`) overlapped with
-/// multi-core decode across byte-weighted column morsels and two-stage filtered
-/// Stage 1 -> Stage 2 fanout.
+/// Decodes and folds planned row groups of a file no one has in memory. Each worker calls
+/// `load(ctx, offset, length, out)` for the next pages of the column chunk it decodes, so
+/// ranges load on every worker at once and only a few pages per worker are held. `load`
+/// appends exactly `length` bytes to `out`, which has room for just those and keeps its
+/// earlier contents. All loads must read the revision `f` was opened from. Morsels are split and
+/// ordered as by `pool_fold_morsels_shared_parallel`.
 pub fn pool_fold_morsels_io_parallel[C: shareable + cross, A: cross](
     mut pool: FoldPool[C, A],
     f: File,
     p: Plan,
     l: Limits,
     take ctx: C,
-    load: scoped fn(Spans) -> Result[Bytes, Fault] waits,
+    load: fn(C, u64, u64, mut Bytes) -> Result[(), Fault] waits,
     fold: fn(ColumnGroup, C) -> A,
 ) -> Result[List[A], Fault] waits {
-    pool_fold_morsels_io_impl::[C, A](
-        mut pool,
-        f,
-        p,
-        l,
-        take ctx,
-        1u64,
-        scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
-            let mut out: List[Shared[Bytes]] = list.with_capacity(list.len(batches))
-            for sp in batches {
-                let raw = load(sp)?
-                list.push(mut out, shared.new(take raw))
-            }
-            Ok(take out)
-        },
-        fold,
-    )
+    if list.len(p.groups) == 0 {
+        return Ok(list.new())
+    }
+    let meta = build_read_meta_untyped(f, p, l)?
+    let offsets = SpanIndex(direct: true, data_len: f.size, entries: list.new())
+    fold_groups(mut pool, f, p, take meta, l, Ranged(load), offsets, take ctx, fold)
 }
