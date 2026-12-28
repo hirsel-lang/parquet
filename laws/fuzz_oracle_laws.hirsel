@@ -1,9 +1,7 @@
 fn fz_next(mut s: u64) -> u64 {
-    s = int.wrapping_add(s, 0x9e3779b97f4a7c15u64)
-    let mut z = s
-    z = int.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9u64)
-    z = int.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111ebu64)
-    z ^ (z >> 31)
+    let word = std.rand.derive(s, 0)
+    s = int.wrapping_add(s, 0x9e3779b97f4a7c15)
+    word
 }
 
 fn fz_bytes(mut rng: u64, n: u64) -> Bytes {
