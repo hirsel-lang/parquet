@@ -66,6 +66,7 @@ jobs:
         hirsel.ai/parquet@2/parquet/pruned_groups_are_never_fetched
         hirsel.ai/parquet@2/parquet/pruning_keeps_every_matching_row
         hirsel.ai/parquet@2/parquet/randomized_filter_pushdown_differential_oracle
+        hirsel.ai/parquet@2/parquet/rejected_order_leaves_no_partial_row
         hirsel.ai/parquet@2/parquet/runtime_versions_share_one_widened_layout
         hirsel.ai/parquet@2/parquet/single_pass_hybrid_u32_range_and_u8_match_grammar_with_offsets
         hirsel.ai/parquet@2/parquet/snappy_streams_decode_by_the_format
