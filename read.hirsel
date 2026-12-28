@@ -1506,22 +1506,6 @@ fn decode_staged(
     decode_staged_with_index(f, p, n, data, span_idx, l, mut zr)
 }
 
-fn variable_size(col: ColBuf, r: u64) -> u64 {
-    match col {
-        BufVar(_, offsets, _, _) => offsets[r + 1] - offsets[r],
-        BufDictVar(_, offsets, ids, _) if ids[r] != NULL_ID => {
-            let i: u64 = int.widen(ids[r])
-            offsets[i + 1] - offsets[i]
-        },
-        parquet.BufRaw32(..)
-            | parquet.BufDict32(..)
-            | parquet.BufRaw64(..)
-            | parquet.BufDict64(..)
-            | parquet.BufBool(..)
-            | parquet.BufDictVar(..) => 0u64,
-    }
-}
-
 fn admit_output_masked(
     cols: List[ColBuf],
     rows: u64,
@@ -1531,28 +1515,60 @@ fn admit_output_masked(
     known_kept: u64,
     limit: u64,
 ) -> Result[u64, Fault] {
-    if !all_pass && known_kept == 0 {
+    if rows == 0 || (!all_pass && known_kept == 0) {
         return Ok(0u64)
     }
-    let mut left = limit
-    let mut kept = 0u64
-    for r in 0u64 .. rows {
-        if !all_pass && row_mask[r] == 0u8 {
-            continue
-        }
-        let base = 32 + 64 * projected
-        if base > left {
-            return Error(Over("output_bytes"))
-        }
-        left -= base
-        for k in 0u64 .. projected {
-            let n = variable_size(cols[k], r)
-            if n > left / 3 {
-                return Error(Over("output_bytes"))
+    let mut kept = rows
+    if !all_pass {
+        kept = 0
+        for r in 0u64 .. rows {
+            if row_mask[r] != 0u8 {
+                kept += 1
             }
-            left -= n * 3
         }
-        kept += 1
+    }
+    let base = 32 + 64 * projected
+    if kept > limit / base {
+        return Error(Over("output_bytes"))
+    }
+    let mut left = (limit - base * kept) / 3
+    for k in 0u64 .. projected {
+        match cols[k] {
+            BufVar(_, offsets, _, _) => {
+                if all_pass {
+                    let n = offsets[rows] - offsets[0]
+                    if n > left {
+                        return Error(Over("output_bytes"))
+                    }
+                    left -= n
+                } else {
+                    for r in 0u64 .. rows {
+                        if row_mask[r] == 0u8 {
+                            continue
+                        }
+                        let n = offsets[r + 1] - offsets[r]
+                        if n > left {
+                            return Error(Over("output_bytes"))
+                        }
+                        left -= n
+                    }
+                }
+            },
+            BufDictVar(_, offsets, ids, _) => {
+                for r in 0u64 .. rows {
+                    if (!all_pass && row_mask[r] == 0u8) || ids[r] == NULL_ID {
+                        continue
+                    }
+                    let i: u64 = int.widen(ids[r])
+                    let n = offsets[i + 1] - offsets[i]
+                    if n > left {
+                        return Error(Over("output_bytes"))
+                    }
+                    left -= n
+                }
+            },
+            BufRaw32(..) | BufDict32(..) | BufRaw64(..) | BufDict64(..) | BufBool(..) => (),
+        }
     }
     Ok(kept)
 }
