@@ -404,7 +404,7 @@ pub fn staged_footer_and_payload_require_complete_coverage() -> Result[(), Strin
     }
 }
 
-type RepeatedText: codec {
+type RepeatedText: codec + readable + buildable {
     id: u64,
     label: String
 }

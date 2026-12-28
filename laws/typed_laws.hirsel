@@ -3,20 +3,20 @@
 // their std.codec bytes; a binding the rules refuse must fail with the
 // named fault before any value is produced.
 
-type Inner: codec {
+type Inner: codec + readable + buildable {
     label: String,
     weight: f32,
 }
 
-type Figure: codec = Dot | Box(u16, u16) | Named(String, Option[i8])
+type Figure: codec + readable + buildable = Dot | Box(u16, u16) | Named(String, Option[i8])
 
-type Chain: codec {
+type Chain: codec + readable + buildable {
     value: u8,
     label: Option[String],
     next: List[Chain],
 }
 
-type Wide: codec {
+type Wide: codec + readable + buildable {
     id: u64,
     small: u8,
     neg: i32,
@@ -276,7 +276,7 @@ pub fn typed_values_read_back_as_written() -> Result[(), String] {
 }
 
 // A smaller declared type reads only its own columns: a typed projection.
-type Slim: codec {
+type Slim: codec + readable + buildable {
     id: u64,
     note: Option[String],
 }
@@ -354,7 +354,7 @@ pub fn a_smaller_declared_type_reads_only_its_columns() -> Result[(), String] {
     }
 }
 
-type Before: codec {
+type Before: codec + readable + buildable {
     id: u32,
     score: f32,
     name: String,
@@ -389,7 +389,7 @@ fn befores(n: u64, top: u64) -> List[Before] {
     take out
 }
 
-type After: codec {
+type After: codec + readable + buildable {
     id: u64,
     score: f64,
     name: Bytes,
@@ -400,24 +400,24 @@ type After: codec {
     level: u8 = 7,
 }
 
-type NarrowId: codec {
+type NarrowId: codec + readable + buildable {
     id: u16,
 }
 
-type RequiredMaybe: codec {
+type RequiredMaybe: codec + readable + buildable {
     maybe: u16,
 }
 
-type OptionalId: codec {
+type OptionalId: codec + readable + buildable {
     id: Option[u32],
 }
 
-type NeedsGone: codec {
+type NeedsGone: codec + readable + buildable {
     id: u32,
     gone: u8,
 }
 
-type NameAsNumber: codec {
+type NameAsNumber: codec + readable + buildable {
     name: u32,
 }
 
@@ -917,9 +917,9 @@ pub fn variant_arguments_keep_their_names_and_tag_numbers() -> Result[(), String
     }
 }
 
-type OrderStatus: codec = Open | Shipped(u32) | Cancelled(String)
+type OrderStatus: codec + readable + buildable = Open | Shipped(u32) | Cancelled(String)
 
-type OrderRow: codec {
+type OrderRow: codec + readable + buildable {
     id: u64,
     customer: String,
     amount: u32,
@@ -1075,8 +1075,46 @@ fn field_node(depth: u64, i: u64) -> FieldNode {
     )
 }
 
+fn compare_field_reads[T: codec + buildable](values: List[T]) -> Result[(), String] {
+    let schema = layout([(0u16, described(values[0]))], "") ?=> |_| "layout"
+    let mut w = result.unwrap(writer(columns(schema), Uncompressed, 3))
+    for value in values {
+        push_cells(mut w, shred(schema, 0, encoded(value)) ?=> |_| "shred")
+    }
+    let data = finish(take w)
+    let f = whole(data) ?=> |_| "open"
+    let r = field_reader::[T](f, Exact) ?=> |_| "bind fields"
+    let reference = reader::[T](f, Exact) ?=> |_| "bind schema"
+    let p = plan(f, field_query(r, None, None)) ?=> |_| "plan"
+    for n in 0u64 .. list.len(p.groups) {
+        let expected = read_rows(reference, f, p, n, data, [], limits()) ?=> |_| "schema rows"
+        let actual = field_read_rows(r, f, p, n, data, [], limits()) ?=> |_| "field rows"
+        let batch = read_group(f, p, n, data, [], limits()) ?=> |_| "batch"
+        let decoded = field_decode_batch(r, batch) ?=> |_| "field batch"
+        if !same_values(expected, actual) || !same_values(expected, decoded) {
+            return Error("field values differ in group \(n)")
+        }
+    }
+    Ok(())
+}
+
 @test
 pub fn structural_fields_match_runtime_shredding() -> Result[(), String] {
+    let values: List[
+        Option[Result[(u64, Option[String]), i8]],
+    ] = [None, Some(Ok((42, None))), Some(Error(-12)), Some(Ok((7, Some("é"))))]
+    compare_field_reads(values)?
+    compare_field_reads(befores(7, 0xffffffff))?
+    compare_field_reads::[Figure]([Dot, Box(7, 42), Named("owned", Some(-1)), Named("", None)])?
+    let wide_rows = wides(7)
+    let mut wide_table = result.unwrap(field_table::[Wide](Uncompressed, 3))
+    for value in wide_rows {
+        field_append(mut wide_table, value) ?=> |_| "wide append"
+    }
+    let FieldTable(writer: wide_writer, ..) = take wide_table
+    if finish(take wide_writer) != typed_file(take wide_rows, Uncompressed, 3) {
+        return Error("wide file differs")
+    }
     let sample = field_node(0, 0)
     let schema = layout([(0u16, described(sample))], "") ?=> |_| "layout"
     let fields = field_layout::[FieldNode]() ?=> |_| "field layout"

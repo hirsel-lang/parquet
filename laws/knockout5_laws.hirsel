@@ -589,7 +589,7 @@ fn knockout5_bulk_var_and_masked_decode_oracle_with_utf8_rejection() -> Result[(
 // Law 3: BufDict32 / BufDict64 fused filter, gather, fold, agg & fast-asm
 // =========================================================================
 
-type K5DictRec: codec {
+type K5DictRec: codec + readable + buildable {
     i32c: Option[i32],
     u32c: u32,
     i64c: Option[i64],

@@ -3,7 +3,7 @@
 // projected, predicate-pruned, and general Wide/evolution reads, plus edge
 // cases and deterministic error propagation.
 
-type ParRow: codec {
+type ParRow: codec + readable + buildable {
     id: u64,
     amount: u32,
     customer: String,
@@ -12,17 +12,17 @@ type ParRow: codec {
     score: f64,
 }
 
-type ParProj: codec {
+type ParProj: codec + readable + buildable {
     id: u64,
     amount: u32,
 }
 
-type ParRowNarrow: codec {
+type ParRowNarrow: codec + readable + buildable {
     id: u16,
     amount: u32,
 }
 
-type ParRowReqNote: codec {
+type ParRowReqNote: codec + readable + buildable {
     id: u64,
     note: String,
 }

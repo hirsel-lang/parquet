@@ -102,6 +102,31 @@ fn json_field[T: readable](x: T, depth: u64, mut out: std.json.Builder) -> Resul
     }
     let d = description.of::[T]()
     let shape = description.shape(d, 0)
+    if let Unit = shape {
+        return jraw(mut out, "null")
+    }
+    if let MapOf(..) = shape {
+        if depth >= JSON_DEPTH {
+            return Error(Over("json depth"))
+        }
+        std.json.begin_array(mut out)
+        let mut count = 0u64
+        for e in structure.entries::[T](x) {
+            if count == 0xffffffff {
+                return Error(count_overflow())
+            }
+            if depth + 1 >= JSON_DEPTH {
+                return Error(Over("json depth"))
+            }
+            std.json.begin_array(mut out)
+            json_field::[e.Key](e.key, depth + 2, mut out)?
+            json_field::[e.Value](e.value, depth + 2, mut out)?
+            std.json.end_array(mut out)
+            count += 1
+        }
+        std.json.end_array(mut out)
+        return Ok(())
+    }
     if let Leaf(Octets) = shape {
         let mut raw: Bytes = []
         for i in structure.items::[T](x) {

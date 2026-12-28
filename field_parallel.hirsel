@@ -1,0 +1,365 @@
+fn field_read_meta[T](r: FieldReader[T], f: File, p: Plan, l: Limits) -> Result[ReadMeta, Fault] {
+    let mut m = build_read_meta_untyped(f, p, l)?
+    m.field_flat = r.flat
+    m.field_slots = field_projection(r, p)?
+    Ok(take m)
+}
+
+fn fold_field_group[T: buildable, C, A](
+    layout: FieldLayout,
+    m: ReadMeta,
+    meta: UnpackedReadMeta,
+    grp: GroupSpanRef,
+    data: Bytes,
+    ctx: C,
+    init: fn(u64, C) -> A,
+    step: fn(mut A, T, C) -> (),
+    mut zr: DecodeReuse,
+) -> Result[A, Fault] {
+    let mut acc = init(grp.group_idx, ctx)
+    let d = typed_columns(meta, grp, data, mut zr)?
+    let cells: List[List[Cell]] = []
+    for i in 0u64 .. grp.rows {
+        if d.all_pass || d.row_mask[i] != 0 {
+            let v = if m.field_flat {
+                flat_row::[T](m.field_slots, d.cols, i)?
+            } else {
+                decoded_field_row::[T](layout, m.field_slots, d, cells, i, grp.rows, false)?
+            }
+            step(mut acc, v, ctx)
+        }
+    }
+    let Decoded(cols, ..) = take d
+    keep_columns(mut zr, take cols)
+    Ok(take acc)
+}
+
+fn field_fold_worker[T: buildable, C: shareable + cross, A: cross](
+    take input: FoldInit[T, C, A],
+) waits {
+    let FoldInit(worker_id, workers, meta: m, data, ctx, init, step, tx) = take input
+    let Ok((take wtx, take rx)) = conn.new::[Shared[GroupSpanRef]](1, bytes PAR_CONN_BYTES) else {
+        return
+    }
+    let layout = result.unwrap(field_layout::[T]())
+    let meta = unpack_read_meta(m)
+    let mut zr = worker_decode_reuse(workers)
+    if let Error(_) = conn.send(tx, FoldReady(worker_id, take wtx)) {
+        return
+    }
+    loop {
+        let Ok(take grp) = conn.receive(rx) else {
+            break
+        }
+        let idx = grp.plan_idx
+        let result = fold_field_group::[T, C, A](
+            layout,
+            m,
+            meta,
+            grp,
+            data,
+            ctx,
+            init,
+            step,
+            mut zr,
+        )
+        let answer = match take result {
+            Ok(take acc) => FoldOk(worker_id, idx, take acc),
+            Error(take fault) => FoldErr(worker_id, idx, pack_fault(fault)),
+        }
+        if let Error(_) = conn.send(tx, take answer) {
+            break
+        }
+    }
+}
+
+fn field_fold_rows_parallel[T: buildable, C: shareable + cross, A: cross](
+    tasks: Tasks,
+    workers: u64,
+    r: FieldReader[T],
+    f: File,
+    p: Plan,
+    data: Bytes,
+    spans: Spans,
+    l: Limits,
+    take ctx: C,
+    init: fn(u64, C) -> A,
+    step: fn(mut A, T, C) -> (),
+) -> Result[List[A], Fault] waits {
+    if list.len(p.groups) == 0 {
+        return Ok([])
+    }
+    let meta = field_read_meta(r, f, p, l)?
+    run_row_folds::[T, C, A](
+        tasks,
+        workers,
+        f,
+        p,
+        data,
+        spans,
+        l,
+        take meta,
+        take ctx,
+        init,
+        step,
+        fn(take winit: FoldInit[T, C, A]) -> () waits {
+            field_fold_worker::[T, C, A](take winit)
+        },
+        scoped fn(m: ReadMeta, idx: SpanIndex, c: C) -> Result[List[A], Fault] waits {
+            let local = unpack_read_meta(m)
+            let mut zr = new_decode_reuse()
+            let mut out: List[A] = list.with_capacity(list.len(p.groups))
+            for n in 0u64 .. list.len(p.groups) {
+                let grp = stage_group_ref(f, p, n, idx, l)?
+                let acc = fold_field_group::[T, C, A](
+                    r.layout,
+                    m,
+                    local,
+                    grp,
+                    data,
+                    c,
+                    init,
+                    step,
+                    mut zr,
+                )?
+                list.push(mut out, take acc)
+            }
+            Ok(take out)
+        },
+    )
+}
+
+type ColumnEnd: plain + shareable + cross {
+    layout: ColumnLayout,
+    bytes: u64,
+    valid: u64,
+    ids: u64,
+    words: u64,
+    offsets: u64,
+}
+
+type FieldGroup: shareable + cross {
+    ends: List[ColumnEnd],
+    bytes: Bytes,
+    valid: Bytes,
+    ids: List[u32],
+    words: List[u32],
+    offsets: List[u64],
+    mask: Bytes,
+    kept: u64,
+    all_pass: bool,
+}
+
+fn transfer_columns(take d: Decoded, projected: u64, mut zr: DecodeReuse) -> FieldGroup {
+    let Decoded(cols, all_pass, row_mask, kept) = take d
+    let mut g = FieldGroup(
+        ends: list.with_capacity(projected),
+        bytes: [],
+        valid: [],
+        ids: [],
+        words: [],
+        offsets: [],
+        mask: take row_mask,
+        kept,
+        all_pass,
+    )
+    for k in 0u64 .. projected {
+        let layout = match cols[k] {
+            BufRaw32(raw, valid, _) => {
+                list.append(mut g.bytes, raw)
+                list.append(mut g.valid, valid)
+                Fixed32Layout
+            },
+            BufRaw64(raw, valid, _) => {
+                list.append(mut g.bytes, raw)
+                list.append(mut g.valid, valid)
+                Fixed64Layout
+            },
+            BufBool(raw, valid) => {
+                list.append(mut g.bytes, raw)
+                list.append(mut g.valid, valid)
+                BoolLayout
+            },
+            BufDict32(dict, ids, _) => {
+                list.append(mut g.words, dict)
+                list.append(mut g.ids, ids)
+                Dict32Layout
+            },
+            BufDict64(dict, ids, _) => {
+                list.append(mut g.offsets, dict)
+                list.append(mut g.ids, ids)
+                Dict64Layout
+            },
+            BufVar(raw, offsets, valid, _) => {
+                list.append(mut g.bytes, raw)
+                list.append(mut g.offsets, offsets)
+                list.append(mut g.valid, valid)
+                VarLayout
+            },
+            BufDictVar(raw, offsets, ids, _) => {
+                list.append(mut g.bytes, raw)
+                list.append(mut g.offsets, offsets)
+                list.append(mut g.ids, ids)
+                DictVarLayout
+            },
+        }
+        list.push(
+            mut g.ends,
+            ColumnEnd(
+                layout,
+                bytes: list.len(g.bytes),
+                valid: list.len(g.valid),
+                ids: list.len(g.ids),
+                words: list.len(g.words),
+                offsets: list.len(g.offsets),
+            ),
+        )
+    }
+    keep_columns(mut zr, take cols)
+    take g
+}
+
+fn received_columns(m: ReadMeta, g: FieldGroup) -> List[ColBuf] {
+    let mut cols: List[ColBuf] = list.with_capacity(list.len(g.ends))
+    let mut prev = ColumnEnd(layout: BoolLayout, bytes: 0, valid: 0, ids: 0, words: 0, offsets: 0)
+    for k in 0u64 .. list.len(g.ends) {
+        let end = g.ends[k]
+        let kind = unpack_kind(m.col_kind_tags[k], m.col_kind_bits[k])
+        let raw = clone(list.slice(g.bytes, prev.bytes, end.bytes))
+        let valid = clone(list.slice(g.valid, prev.valid, end.valid))
+        let ids = clone(list.slice(g.ids, prev.ids, end.ids))
+        let offsets = clone(list.slice(g.offsets, prev.offsets, end.offsets))
+        let col = match end.layout {
+            Fixed32Layout => BufRaw32(take raw, take valid, kind),
+            Fixed64Layout => BufRaw64(take raw, take valid, kind),
+            BoolLayout => BufBool(take raw, take valid),
+            Dict32Layout => BufDict32(
+                clone(list.slice(g.words, prev.words, end.words)),
+                take ids,
+                kind,
+            ),
+            Dict64Layout => BufDict64(take offsets, take ids, kind),
+            VarLayout => BufVar(take raw, take offsets, take valid, kind == Text),
+            DictVarLayout => BufDictVar(take raw, take offsets, take ids, kind == Text),
+        }
+        list.push(mut cols, take col)
+        prev = end
+    }
+    take cols
+}
+
+fn field_read_worker(take input: WireInit[FieldGroup]) waits {
+    let WireInit(worker_id, workers, meta: m, data, tx) = take input
+    let Ok((take wtx, take rx)) = conn.new::[Shared[GroupSpanRef]](1, bytes PAR_CONN_BYTES) else {
+        return
+    }
+    if let Error(_) = conn.send(tx, WireReady(worker_id, take wtx)) {
+        return
+    }
+    let meta = unpack_read_meta(m)
+    let mut zr = worker_decode_reuse(workers)
+    loop {
+        let Ok(take grp) = conn.receive(rx) else {
+            break
+        }
+        let idx = grp.plan_idx
+        let answer: WireRes[FieldGroup] = match typed_columns(meta, grp, data, mut zr) {
+            Ok(
+                take d,
+            ) => WireOk(worker_id, idx, shared.new(transfer_columns(take d, m.proj_count, mut zr))),
+            Error(take fault) => WireErr(worker_id, idx, pack_fault(fault)),
+        }
+        if let Error(_) = conn.send(tx, take answer) {
+            break
+        }
+    }
+}
+
+fn field_read_rows_parallel[T: buildable](
+    tasks: Tasks,
+    workers: u64,
+    r: FieldReader[T],
+    f: File,
+    p: Plan,
+    data: Bytes,
+    spans: Spans,
+    l: Limits,
+    emit: scoped fn(u64, take List[T]) -> Result[(), Fault] waits,
+) -> Result[(), Fault] waits {
+    if list.len(p.groups) == 0 {
+        return Ok(())
+    }
+    let m = shared.new(field_read_meta(r, f, p, l)?)
+    let idx = build_span_index(f.size, list.len(data), spans)?
+    let ran = run_row_reads::[FieldGroup](
+        tasks,
+        workers,
+        f,
+        p,
+        data,
+        idx,
+        l,
+        m,
+        field_read_worker,
+        scoped fn(group: u64, g: FieldGroup) -> Result[(), Fault] waits {
+            let d = Decoded(
+                cols: received_columns(m, g),
+                all_pass: g.all_pass,
+                row_mask: clone(g.mask),
+                kept: g.kept,
+            )
+            let rows = field_rows::[T](
+                r.layout,
+                m.field_slots,
+                d,
+                f.groups[group].rows,
+                r.flat,
+                true,
+            )?
+            emit(group, take rows)
+        },
+    )?
+    if !ran {
+        let meta = unpack_read_meta(m)
+        let mut zr = new_decode_reuse()
+        for n in 0u64 .. list.len(p.groups) {
+            let grp = stage_group_ref(f, p, n, idx, l)?
+            let d = typed_columns(meta, grp, data, mut zr)?
+            let rows = field_rows::[T](r.layout, m.field_slots, d, grp.rows, r.flat, true)?
+            let Decoded(cols, ..) = take d
+            keep_columns(mut zr, take cols)
+            emit(p.groups[n], take rows)?
+        }
+    }
+    Ok(())
+}
+
+fn field_read_all_rows_parallel[T: buildable](
+    tasks: Tasks,
+    workers: u64,
+    r: FieldReader[T],
+    f: File,
+    p: Plan,
+    data: Bytes,
+    spans: Spans,
+    l: Limits,
+) -> Result[List[T], Fault] waits {
+    let mut out: List[T] = []
+    field_read_rows_parallel(
+        tasks,
+        workers,
+        r,
+        f,
+        p,
+        data,
+        spans,
+        l,
+        scoped fn(_group: u64, take rows: List[T]) -> Result[(), Fault] {
+            for take row in take rows {
+                list.push(mut out, take row)
+            }
+            Ok(())
+        },
+    )?
+    Ok(take out)
+}

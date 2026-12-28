@@ -2115,9 +2115,9 @@ fn fz_fold_group_digest(g: ColumnGroup, _ctx: u64) -> (u64, u64) {
     (list.len(rows), h)
 }
 
-type FzTag: codec = Empty | Pair(i16, String) | Flagged(bool, Option[u32])
+type FzTag: codec + readable + buildable = Empty | Pair(i16, String) | Flagged(bool, Option[u32])
 
-type FzNested: codec {
+type FzNested: codec + readable + buildable {
     k: i32,
     tag: FzTag,
     items: List[u16],

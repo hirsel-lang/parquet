@@ -953,7 +953,7 @@ pub fn offsets_bodies_and_dictionary_ids_fail_independently() -> Result[(), Stri
     }
 }
 
-type FloatPair: codec {
+type FloatPair: codec + readable + buildable {
     single: Option[f32],
     wide: Option[f64]
 }

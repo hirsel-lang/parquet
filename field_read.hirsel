@@ -1,0 +1,688 @@
+type Conversion: plain + key + cross = Identity | ExtendSigned | ConvertValue
+
+type FieldBinding: plain + cross {
+    slot: u64,
+    conversion: Conversion,
+    implied: bool,
+    default_index: u32,
+}
+
+type FieldReader[T] {
+    layout: FieldLayout,
+    flat: bool,
+    bound: List[FieldBinding],
+}
+
+fn field_conversion(kind: Kind, target: Kind) -> Conversion {
+    if kind == target || (kind == Micros && target == Int(64)) {
+        return Identity
+    }
+    if widens(kind, target) {
+        if let Int(_) = kind {
+            return ExtendSigned
+        }
+        if let Uint(_) = kind {
+            return Identity
+        }
+    }
+    ConvertValue
+}
+
+fn field_reader[T: buildable](f: File, mode: Evolution) -> Result[FieldReader[T], Fault] {
+    let layout = field_layout::[T]()?
+    let mut flat = flat_product::[T]()
+    let mut bound: List[FieldBinding] = list.with_capacity(list.len(layout.leaves))
+    for leaf in layout.leaves {
+        let Some(i) = field_index(f, leaf.path) else {
+            let j = list.len(bound)
+            let mut may_omit = leaf.nullable
+            for value in layout.defaults {
+                if j >= value.start.column && j < value.end.column {
+                    may_omit = true
+                }
+            }
+            if mode == Exact || !may_omit {
+                return Error(MissingColumn(clone(leaf.path)))
+            }
+            flat = false
+            list.push(
+                mut bound,
+                FieldBinding(
+                    slot: PAR_NONE_SLOT,
+                    conversion: Identity,
+                    implied: false,
+                    default_index: 0,
+                ),
+            )
+            continue
+        }
+        let kind = bind_kind(f.fields[i], leaf, mode)?
+        if kind != leaf.kind || f.fields[i].nullable != leaf.nullable {
+            flat = false
+        }
+        list.push(
+            mut bound,
+            FieldBinding(
+                slot: i,
+                conversion: field_conversion(kind, leaf.kind),
+                implied: false,
+                default_index: 0,
+            ),
+        )
+    }
+    for k in 0u64 .. list.len(layout.defaults) {
+        let span = layout.defaults[k]
+        let mut missing = true
+        for j in span.start.column .. span.end.column {
+            if bound[j].slot != PAR_NONE_SLOT {
+                missing = false
+            }
+        }
+        if missing && span.start.column < span.end.column {
+            bound[span.start.column].default_index = int.narrow(k + 1)
+        }
+    }
+    for step in layout.steps {
+        if let Optional(presence: true) = step.shape {
+            let at = step.start.column
+            if bound[at].slot == PAR_NONE_SLOT {
+                for j in at + 1 .. step.end.column {
+                    if bound[j].slot != PAR_NONE_SLOT {
+                        bound[at].implied = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    Ok(FieldReader(layout: take layout, flat, bound: take bound))
+}
+
+fn field_bound_columns[T](r: FieldReader[T]) -> List[String] {
+    let mut names: List[String] = list.with_capacity(list.len(r.bound))
+    for j in 0u64 .. list.len(r.bound) {
+        if r.bound[j].slot != PAR_NONE_SLOT {
+            list.push(mut names, clone(r.layout.leaves[j].path))
+        }
+    }
+    take names
+}
+
+fn field_query[T](r: FieldReader[T], groups: Option[List[u64]], filter: Option[Pred]) -> Query {
+    Query(columns: Some(field_bound_columns(r)), groups: clone(groups), filter: clone(filter))
+}
+
+fn field_projection[T](r: FieldReader[T], p: Plan) -> Result[List[FieldBinding], Fault] {
+    let mut slots: List[FieldBinding] = list.with_capacity(list.len(r.bound))
+    for j in 0u64 .. list.len(r.bound) {
+        let mut b = r.bound[j]
+        if b.slot != PAR_NONE_SLOT {
+            if b.slot >= list.len(p.columns) || p.columns[b.slot] != b.slot {
+                let mut k = 0u64
+                while k < list.len(p.columns) && p.columns[k] != b.slot {
+                    k += 1
+                }
+                if k == list.len(p.columns) {
+                    return Error(Partial(clone(r.layout.leaves[j].path)))
+                }
+                b.slot = k
+            }
+        }
+        list.push(mut slots, b)
+    }
+    Ok(take slots)
+}
+
+fn field_missing(cols: List[ColBuf], cells: List[List[Cell]], slot: u64, row: u64) -> bool {
+    if slot == PAR_NONE_SLOT {
+        return true
+    }
+    if list.len(cells) != 0 {
+        return is_missing(cells[slot][row])
+    }
+    buf_is_null(cols[slot], row)
+}
+
+fn field_cell(cols: List[ColBuf], cells: List[List[Cell]], slot: u64, row: u64) -> Cell {
+    if slot == PAR_NONE_SLOT {
+        return Missing
+    }
+    if list.len(cells) != 0 {
+        return clone(cells[slot][row])
+    }
+    cell_at(cols[slot], row)
+}
+
+fn field_flag(c: Cell, path: String) -> Result[bool, Fault] {
+    if let Flag(x) = c {
+        return Ok(x)
+    }
+    if let Missing = c {
+        return Error(null_at(path))
+    }
+    Error(Incompatible(clone(path)))
+}
+
+fn field_word(
+    cols: List[ColBuf],
+    cells: List[List[Cell]],
+    b: FieldBinding,
+    row: u64,
+    path: String,
+    signed: bool,
+    width: u64,
+) -> Result[u64, Fault] {
+    if b.slot == PAR_NONE_SLOT {
+        return Error(null_at(path))
+    }
+    if list.len(cells) == 0 && b.conversion != ConvertValue {
+        let x: u32 = match cols[b.slot] {
+            BufRaw64(raw, valid, _) => {
+                if list.len(valid) != 0 && valid[row] == 0 {
+                    return Error(null_at(path))
+                }
+                return Ok(list.word_le(raw, row * 8))
+            },
+            BufDict64(dict, ids, _) => {
+                let id = ids[row]
+                if id == NULL_ID {
+                    return Error(null_at(path))
+                }
+                return Ok(dict[int.widen(id)])
+            },
+            BufRaw32(raw, valid, _) => {
+                if list.len(valid) != 0 && valid[row] == 0 {
+                    return Error(null_at(path))
+                }
+                list.word_le(raw, row * 4)
+            },
+            BufDict32(dict, ids, _) => {
+                let id = ids[row]
+                if id == NULL_ID {
+                    return Error(null_at(path))
+                }
+                dict[int.widen(id)]
+            },
+            BufVar(..) | BufDictVar(..) | BufBool(..) => return Error(Incompatible(clone(path))),
+        }
+        if b.conversion == ExtendSigned {
+            return Ok(int.truncate(signed32(x)))
+        }
+        return Ok(int.widen(x))
+    }
+    let c = field_cell(cols, cells, b.slot, row)
+    if signed {
+        let v = signed_of(c, path)?
+        if width < 64 {
+            let limit = 1i64 << int.narrow(width - 1)
+            if v < -limit || v >= limit {
+                return Error(range_at(path))
+            }
+        }
+        return Ok(int.truncate(v))
+    }
+    let v = unsigned_of(c, path)?
+    if width < 64 && v >= 1u64 << int.narrow(width) {
+        return Error(range_at(path))
+    }
+    Ok(v)
+}
+
+fn field_char(t: String, path: String) -> Result[char, Fault] {
+    let Some((ch, end)) = string.next_scalar(t, 0) else {
+        return Error(range_at(path))
+    }
+    if end != string.byte_len(t) {
+        return Error(range_at(path))
+    }
+    Ok(ch)
+}
+
+fn field_string(take c: Cell, path: String, allow_blob: bool) -> Result[String, Fault] {
+    match take c {
+        Chars(take t) => Ok(take t),
+        Octets(take b) if allow_blob => Ok(string.from_utf8(take b) ?=> |_| range_at(path)),
+        Missing => Error(null_at(path)),
+        Octets(..)
+            | Unsigned(..)
+            | Signed(..)
+            | Flag(..)
+            | Real(..) => Error(Incompatible(clone(path))),
+    }
+}
+
+fn field_real(c: Cell, path: String) -> Result[f64, Fault] {
+    if let Real(x) = c {
+        return Ok(x)
+    }
+    if let Missing = c {
+        return Error(null_at(path))
+    }
+    Error(Incompatible(clone(path)))
+}
+
+fn field_float(x: f64, path: String) -> Result[f32, Fault] {
+    let y = float.narrow(x)
+    if !std.float.is_nan(x) && float.to_bits64(float.widen(y)) != float.to_bits64(x) {
+        return Error(range_at(path))
+    }
+    Ok(y)
+}
+
+fn build_field[T: buildable](
+    layout: FieldLayout,
+    slots: List[FieldBinding],
+    cols: List[ColBuf],
+    cells: List[List[Cell]],
+    row: u64,
+    mut cur: FieldPosition,
+) -> Result[Option[T], Fault] {
+    let j = cur.column
+    for s in structure.scalar::[T, u8]() {
+        cur.column += 1
+        let x: u8 = int.truncate(
+            field_word(cols, cells, slots[j], row, layout.leaves[j].path, false, 8)?,
+        )
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, u16]() {
+        cur.column += 1
+        let x: u16 = int.truncate(
+            field_word(cols, cells, slots[j], row, layout.leaves[j].path, false, 16)?,
+        )
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, u32]() {
+        cur.column += 1
+        let x: u32 = int.truncate(
+            field_word(cols, cells, slots[j], row, layout.leaves[j].path, false, 32)?,
+        )
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, u64]() {
+        cur.column += 1
+        let x: u64 = field_word(cols, cells, slots[j], row, layout.leaves[j].path, false, 64)?
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, i8]() {
+        cur.column += 1
+        let x: i8 = int.truncate(
+            field_word(cols, cells, slots[j], row, layout.leaves[j].path, true, 8)?,
+        )
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, i16]() {
+        cur.column += 1
+        let x: i16 = int.truncate(
+            field_word(cols, cells, slots[j], row, layout.leaves[j].path, true, 16)?,
+        )
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, i32]() {
+        cur.column += 1
+        let x: i32 = int.truncate(
+            field_word(cols, cells, slots[j], row, layout.leaves[j].path, true, 32)?,
+        )
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, i64]() {
+        cur.column += 1
+        let x: i64 = int.truncate(
+            field_word(cols, cells, slots[j], row, layout.leaves[j].path, true, 64)?,
+        )
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, bool]() {
+        cur.column += 1
+        let x: bool = field_flag(
+            field_cell(cols, cells, slots[j].slot, row),
+            layout.leaves[j].path,
+        )?
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, f32]() {
+        cur.column += 1
+        let x: f32 = field_float(
+            field_real(field_cell(cols, cells, slots[j].slot, row), layout.leaves[j].path)?,
+            layout.leaves[j].path,
+        )?
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, f64]() {
+        cur.column += 1
+        let x: f64 = field_real(field_cell(cols, cells, slots[j].slot, row), layout.leaves[j].path)?
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, char]() {
+        cur.column += 1
+        let x: char = field_char(
+            field_string(
+                field_cell(cols, cells, slots[j].slot, row),
+                layout.leaves[j].path,
+                false,
+            )?,
+            layout.leaves[j].path,
+        )?
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, String]() {
+        cur.column += 1
+        let x: String = field_string(
+            field_cell(cols, cells, slots[j].slot, row),
+            layout.leaves[j].path,
+            true,
+        )?
+        return Ok(Some(s.make(take x)))
+    }
+    let index = cur.step
+    cur.step += 1
+    let step = layout.steps[index]
+    let mut tag = 0u32
+    match step.shape {
+        Product => (),
+        Optional(presence: present) => {
+            let b = slots[j]
+            if field_missing(cols, cells, b.slot, row) {
+                if b.implied {
+                    tag = 1
+                }
+            } else if !present
+                || field_flag(field_cell(cols, cells, b.slot, row), layout.leaves[j].path)? {
+                tag = 1
+            }
+            if present {
+                cur.column += 1
+            }
+        },
+        Tagged(arms, is_result) => {
+            let path = layout.leaves[j].path
+            let name = field_string(field_cell(cols, cells, slots[j].slot, row), path, false)?
+            let mut arm = 0u64
+            while arm < list.len(arms) && arms[arm].name != name {
+                arm += 1
+            }
+            if arm == list.len(arms) {
+                if is_result {
+                    return Error(Incompatible(clone(path)))
+                }
+                return Error(Incompatible("\(path) = \(name)"))
+            }
+            tag = int.narrow(arm)
+            cur = arms[arm].start
+        },
+        OctetList | Repeated | JsonValue(..) => return Error(Shape("unsupported structural field")),
+    }
+    for s in structure.slots::[T](tag) {
+        for f in s.fields() {
+            if f.has_default && slots[cur.column].default_index != 0 {
+                let k: u64 = int.widen(slots[cur.column].default_index)
+                if !f.put_default() {
+                    return Error(Decode)
+                }
+                cur = layout.defaults[k - 1].end
+            } else if let Some(
+                take x,
+            ) = build_field::[f.Type](layout, slots, cols, cells, row, mut cur)? {
+                if !f.put(take x) {
+                    return Error(Decode)
+                }
+            }
+        }
+        cur = step.end
+        return Ok(s.finish())
+    }
+    Error(Decode)
+}
+
+fn field_row[T: buildable](
+    layout: FieldLayout,
+    slots: List[FieldBinding],
+    cols: List[ColBuf],
+    cells: List[List[Cell]],
+    row: u64,
+) -> Result[Option[T], Fault] {
+    let mut cur = FieldPosition(step: 0, column: 0)
+    build_field::[T](layout, slots, cols, cells, row, mut cur)
+}
+
+// Column faults precede owner rejection in a parallel group or an unfiltered
+// block of scalar fields. Filtered and nested serial reads validate one row.
+fn validation_end(layout: FieldLayout, all_pass: bool, row: u64, rows: u64, group: bool) -> u64 {
+    if group {
+        return rows
+    }
+    if !all_pass {
+        return row + 1
+    }
+    for step in layout.steps {
+        if let Tagged(..) | Optional(presence: true) | JsonValue(..) = step.shape {
+            return row + 1
+        }
+    }
+    order.min(rows, row - row % 256 + 256)
+}
+
+fn decoded_field_row[T: buildable](
+    layout: FieldLayout,
+    slots: List[FieldBinding],
+    d: Decoded,
+    cells: List[List[Cell]],
+    row: u64,
+    rows: u64,
+    group: bool,
+) -> Result[T, Fault] {
+    if let Some(take v) = field_row::[T](layout, slots, d.cols, cells, row)? {
+        return Ok(take v)
+    }
+    let end = validation_end(layout, d.all_pass, row, rows, group)
+    for i in row + 1 .. end {
+        if d.all_pass || d.row_mask[i] != 0 {
+            let _ = field_row::[T](layout, slots, d.cols, cells, i)?
+        }
+    }
+    Error(Decode)
+}
+
+fn field_decode_batch[T: buildable](r: FieldReader[T], b: Batch) -> Result[List[T], Fault] {
+    let mut slots = clone(r.bound)
+    for j in 0u64 .. list.len(slots) {
+        if slots[j].slot == PAR_NONE_SLOT {
+            continue
+        }
+        let name = r.layout.leaves[j].path
+        let mut found = PAR_NONE_SLOT
+        for k in 0u64 .. list.len(b.fields) {
+            if b.fields[k].name == name {
+                found = k
+            }
+        }
+        if found == PAR_NONE_SLOT {
+            return Error(Partial(clone(name)))
+        }
+        if list.len(b.columns[found]) != b.rows {
+            return Error(Shape(
+                "\(name) holds \(list.len(b.columns[found])) values for \(b.rows) rows",
+            ))
+        }
+        slots[j].slot = found
+    }
+    let mut out: List[T] = list.with_capacity(b.rows)
+    let cols: List[ColBuf] = []
+    for i in 0u64 .. b.rows {
+        let Some(take v) = field_row::[T](r.layout, slots, cols, b.columns, i)? else {
+            return Error(Decode)
+        }
+        list.push(mut out, take v)
+    }
+    Ok(take out)
+}
+
+fn flat_product[T]() -> bool {
+    let d = description.of::[T]()
+    let Record(r) | TupleOf(r) = description.shape(d, 0) else {
+        return false
+    }
+    for i in 0u32 .. r.len {
+        let node = description.field(d, r.start + i).node
+        let child_node = if let OptionOf(inner) = description.shape(d, node) {
+            inner
+        } else {
+            node
+        }
+        let Leaf(atom) = description.shape(d, child_node) else {
+            return false
+        }
+        if atom == Char || atom == Octets {
+            return false
+        }
+    }
+    true
+}
+
+fn column32(col: ColBuf, row: u64) -> u32 {
+    if let BufRaw32(raw, _, _) = col {
+        return list.word_le(raw, row * 4)
+    }
+    if let BufDict32(dict, ids, _) = col {
+        return dict[int.widen(ids[row])]
+    }
+    fail("expected a 32-bit column")
+}
+
+fn column64(col: ColBuf, row: u64) -> u64 {
+    if let BufRaw64(raw, _, _) = col {
+        return list.word_le(raw, row * 8)
+    }
+    if let BufDict64(dict, ids, _) = col {
+        return dict[int.widen(ids[row])]
+    }
+    fail("expected a 64-bit column")
+}
+
+fn column_bytes(col: ColBuf, row: u64) -> View[Bytes] in col {
+    if let BufVar(raw, offsets, _, _) = col {
+        return list.slice(raw, offsets[row] + 4, offsets[row + 1])
+    }
+    if let BufDictVar(raw, offsets, ids, _) = col {
+        let id: u64 = int.widen(ids[row])
+        return list.slice(raw, offsets[id] + 4, offsets[id + 1])
+    }
+    fail("expected a byte column")
+}
+
+fn flat_member[T: buildable](col: ColBuf, row: u64) -> T {
+    for s in structure.scalar::[T, u8]() {
+        return s.make(int.truncate(column32(col, row)))
+    }
+    for s in structure.scalar::[T, u16]() {
+        return s.make(int.truncate(column32(col, row)))
+    }
+    for s in structure.scalar::[T, u32]() {
+        return s.make(column32(col, row))
+    }
+    for s in structure.scalar::[T, u64]() {
+        return s.make(column64(col, row))
+    }
+    for s in structure.scalar::[T, i8]() {
+        return s.make(int.truncate(column32(col, row)))
+    }
+    for s in structure.scalar::[T, i16]() {
+        return s.make(int.truncate(column32(col, row)))
+    }
+    for s in structure.scalar::[T, i32]() {
+        return s.make(int.truncate(column32(col, row)))
+    }
+    for s in structure.scalar::[T, i64]() {
+        return s.make(int.truncate(column64(col, row)))
+    }
+    for s in structure.scalar::[T, f32]() {
+        return s.make(float.from_bits32(column32(col, row)))
+    }
+    for s in structure.scalar::[T, f64]() {
+        return s.make(float.from_bits64(column64(col, row)))
+    }
+    for s in structure.scalar::[T, bool]() {
+        let BufBool(raw, _) = col else {
+            fail("expected a boolean column")
+        }
+        return s.make(raw[row] != 0)
+    }
+    for s in structure.scalar::[T, String]() {
+        return s.make(result.unwrap(string.from_utf8(clone(column_bytes(col, row)))))
+    }
+    let tag = if buf_is_null(col, row) {
+        0u32
+    } else {
+        1u32
+    }
+    for v in structure.ordered::[T](tag) {
+        return option.unwrap(v.make(flat_member::[v.Type](col, row)))
+    }
+    fail("expected an optional scalar")
+}
+
+fn flat_row[T: buildable](
+    slots: List[FieldBinding],
+    cols: List[ColBuf],
+    row: u64,
+) -> Result[T, Fault] {
+    for s in structure.ordered::[T](0u32) {
+        let Some(
+            take value,
+        ) = s.make(flat_member::[s.Type](cols[slots[int.widen(s.index)].slot], row)) else {
+            return Error(Decode)
+        }
+        return Ok(take value)
+    }
+    Error(Decode)
+}
+
+fn field_rows[T: buildable](
+    layout: FieldLayout,
+    slots: List[FieldBinding],
+    d: Decoded,
+    rows: u64,
+    flat: bool,
+    group: bool,
+) -> Result[List[T], Fault] {
+    let mut out: List[T] = list.with_capacity(d.kept)
+    if flat {
+        for i in 0u64 .. rows {
+            if d.all_pass || d.row_mask[i] != 0 {
+                list.push(mut out, flat_row::[T](slots, d.cols, i)?)
+            }
+        }
+        return Ok(take out)
+    }
+    let cells: List[List[Cell]] = []
+    for i in 0u64 .. rows {
+        if d.all_pass || d.row_mask[i] != 0 {
+            list.push(mut out, decoded_field_row::[T](layout, slots, d, cells, i, rows, group)?)
+        }
+    }
+    Ok(take out)
+}
+
+fn field_read_rows[T: buildable](
+    r: FieldReader[T],
+    f: File,
+    p: Plan,
+    n: u64,
+    data: Bytes,
+    spans: Spans,
+    l: Limits,
+) -> Result[List[T], Fault] {
+    let d = decode_staged(f, p, n, data, spans, l)?
+    let rows = f.groups[p.groups[n]].rows
+    let _ = admit_output_masked(
+        d.cols,
+        rows,
+        list.len(p.columns),
+        d.all_pass,
+        d.row_mask,
+        d.kept,
+        l.output_bytes,
+    )?
+    let slots = field_projection(r, p)?
+    field_rows::[T](r.layout, slots, d, rows, r.flat, false)
+}

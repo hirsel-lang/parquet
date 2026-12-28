@@ -2360,6 +2360,8 @@ type ReadMeta: shareable + cross {
     pred_bytes: Bytes,
     has_fast: bool,
     fast_op_bytes: Bytes,
+    field_flat: bool,
+    field_slots: List[FieldBinding],
     bound_slots: List[u64],
     bound_names_bytes: Bytes,
     bound_name_lens: List[u64],
@@ -2469,6 +2471,8 @@ fn build_read_meta_untyped(f: File, p: Plan, l: Limits) -> Result[ReadMeta, Faul
         pred_bytes: take pred_bytes,
         has_fast: false,
         fast_op_bytes: list.new(),
+        field_flat: false,
+        field_slots: list.new(),
         bound_slots: list.new(),
         bound_names_bytes: list.new(),
         bound_name_lens: list.new(),
@@ -3243,27 +3247,59 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
         return Ok(list.new())
     }
     let meta = build_read_meta_typed(r, f, p, l)?
+    run_row_folds::[T, C, A](
+        tasks,
+        workers,
+        f,
+        p,
+        data,
+        spans,
+        l,
+        take meta,
+        take ctx,
+        init,
+        step,
+        fn(take winit: FoldInit[T, C, A]) -> () waits {
+            fold_worker::[T, C, A](take winit)
+        },
+        scoped fn(m: ReadMeta, idx: SpanIndex, c: C) -> Result[List[A], Fault] waits {
+            fold_rows_serial::[T, C, A](r, f, p, m, data, idx, l, c, init, step)
+        },
+    )
+}
+
+fn run_row_folds[T, C: shareable + cross, A: cross](
+    tasks: Tasks,
+    workers: u64,
+    f: File,
+    p: Plan,
+    data: Bytes,
+    spans: Spans,
+    l: Limits,
+    take meta: ReadMeta,
+    take ctx: C,
+    init: fn(u64, C) -> A,
+    step: fn(mut A, T, C) -> (),
+    worker_fn: fn(take FoldInit[T, C, A]) -> () waits,
+    serial: scoped fn(ReadMeta, SpanIndex, C) -> Result[List[A], Fault] waits,
+) -> Result[List[A], Fault] waits {
+    let ng = list.len(p.groups)
     let span_idx = build_span_index(f.size, list.len(data), spans)?
     let desired = order.min(workers, ng)
     let (plan_workers, worker_budget) = choose_pool_plan(desired)
     if plan_workers <= 1 || ng <= 1 {
-        return fold_rows_serial::[T, C, A](r, f, p, meta, data, span_idx, l, ctx, init, step)
+        return serial(meta, span_idx, ctx)
     }
     let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
     ) = conn.new::[FoldRes[A]](res_slots, bytes res_chan_bytes(res_slots)) else {
-        return fold_rows_serial::[T, C, A](r, f, p, meta, data, span_idx, l, ctx, init, step)
+        return serial(meta, span_idx, ctx)
     }
     let meta_sh = shared.new(take meta)
     let empty_data: Bytes = list.new()
     let data_sh = shared.new(take empty_data)
     let ctx_sh = shared.new(take ctx)
-    let worker_fn: fn(
-        take FoldInit[T, C, A],
-    ) -> () waits = fn(take winit: FoldInit[T, C, A]) -> () waits {
-        fold_worker::[T, C, A](take winit)
-    }
     let down_fn: fn(
         u64,
         take Option[FaultMsg],
@@ -3458,7 +3494,7 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
         let _ = task.join(take wh)
     }
     if fell_back_serial {
-        return fold_rows_serial::[T, C, A](r, f, p, meta_sh, data, span_idx, l, ctx_sh, init, step)
+        return serial(meta_sh, span_idx, ctx_sh)
     }
     if let Some(take flt) = take fatal_err {
         return Error(take flt)
@@ -3481,17 +3517,19 @@ type WireGroupOut: shareable + cross {
     wire: Bytes,
 }
 
-type WireRes: cross =
+type WireRes[
+    G: shareable + cross,
+]: cross =
     WireReady(u64, Client[Shared[GroupSpanRef]])
-    | WireOk(u64, u64, Shared[WireGroupOut])
+    | WireOk(u64, u64, Shared[G])
     | WireErr(u64, u64, FaultMsg)
     | WireDown(u64, Option[FaultMsg])
 
-fn make_wire_down(w: u64, take opt: Option[FaultMsg]) -> WireRes {
+fn make_wire_down[G: shareable + cross](w: u64, take opt: Option[FaultMsg]) -> WireRes[G] {
     WireDown(w, take opt)
 }
 
-fn drain_wire_down(rx: Inbox[WireRes], target_w: u64) -> Fault waits {
+fn drain_wire_down[G: shareable + cross](rx: Inbox[WireRes[G]], target_w: u64) -> Fault waits {
     loop {
         match conn.receive(rx) {
             Ok(WireDown(w, take opt)) => {
@@ -3505,12 +3543,12 @@ fn drain_wire_down(rx: Inbox[WireRes], target_w: u64) -> Fault waits {
     }
 }
 
-type WireInit: cross {
+type WireInit[G: shareable + cross]: cross {
     worker_id: u64,
     workers: u64,
     meta: Shared[ReadMeta],
     data: Shared[Bytes],
-    tx: Client[WireRes],
+    tx: Client[WireRes[G]],
 }
 
 fn assemble_group_wire(
@@ -3610,7 +3648,7 @@ fn assemble_group_wire(
     Ok(WireGroupOut(rows: kept, wire: take wire))
 }
 
-fn wire_read_worker[T: codec](take init: WireInit) waits {
+fn wire_read_worker[T: codec](take init: WireInit[WireGroupOut]) waits {
     let WireInit(worker_id, workers, meta: meta_sh, data: data_sh, tx) = take init
     let Ok((take wtx, take rx)) = conn.new::[Shared[GroupSpanRef]](1, bytes PAR_CONN_BYTES) else {
         return
@@ -3714,22 +3752,61 @@ pub fn read_rows_parallel[T: codec](
     }
     let meta = build_read_meta_typed(r, f, p, l)?
     let span_idx = build_span_index(f.size, list.len(data), spans)?
+    let meta_sh = shared.new(take meta)
+    let ran = run_row_reads::[WireGroupOut](
+        tasks,
+        workers,
+        f,
+        p,
+        data,
+        span_idx,
+        l,
+        meta_sh,
+        fn(take winit: WireInit[WireGroupOut]) -> () waits {
+            wire_read_worker::[T](take winit)
+        },
+        scoped fn(group: u64, sh: WireGroupOut) -> Result[(), Fault] waits {
+            let rows = decode_wire_group(r.codec, sh)?
+            emit(group, take rows)
+        },
+    )?
+    if !ran {
+        return read_rows_serial(r, f, p, meta_sh, data, span_idx, l, emit)
+    }
+    Ok(())
+}
+
+fn run_row_reads[G: shareable + cross](
+    tasks: Tasks,
+    workers: u64,
+    f: File,
+    p: Plan,
+    data: Bytes,
+    span_idx: SpanIndex,
+    l: Limits,
+    meta_sh: Shared[ReadMeta],
+    worker_fn: fn(take WireInit[G]) -> () waits,
+    deliver: scoped fn(u64, G) -> Result[(), Fault] waits,
+) -> Result[bool, Fault] waits {
+    let ng = list.len(p.groups)
     let desired = order.min(workers, ng)
     let (plan_workers, worker_budget) = choose_pool_plan(desired)
     if plan_workers <= 1 || ng <= 1 {
-        return read_rows_serial(r, f, p, meta, data, span_idx, l, emit)
+        return Ok(false)
     }
     let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
-    ) = conn.new::[WireRes](res_slots, bytes res_chan_bytes(res_slots)) else {
-        return read_rows_serial(r, f, p, meta, data, span_idx, l, emit)
+    ) = conn.new::[WireRes[G]](res_slots, bytes res_chan_bytes(res_slots)) else {
+        return Ok(false)
     }
-    let meta_sh = shared.new(take meta)
     let empty_data: Bytes = list.new()
     let data_sh = shared.new(take empty_data)
-    let worker_fn: fn(take WireInit) -> () waits = fn(take winit: WireInit) -> () waits {
-        wire_read_worker::[T](take winit)
+    let down_fn: fn(
+        u64,
+        take Option[FaultMsg],
+    ) -> WireRes[G] = fn(w: u64, take opt: Option[FaultMsg]) -> WireRes[G] {
+        make_wire_down::[G](w, take opt)
     }
     let mut watchers: List[Task[()]] = list.with_capacity(plan_workers)
     let mut failed: Option[Fault] = None
@@ -3756,7 +3833,7 @@ pub fn read_rows_parallel[T: codec](
                     take winit,
                     worker_fn,
                     conn.client(rtx),
-                    make_wire_down,
+                    down_fn,
                 ) {
                     Some((take wh, used_budget)) => {
                         budget = used_budget
@@ -3807,7 +3884,7 @@ pub fn read_rows_parallel[T: codec](
             fell_back_serial = true
         } else {
             let window = order.min(active * 2, active + 4)
-            let mut ready: List[Option[Shared[WireGroupOut]]] = list.with_capacity(ng)
+            let mut ready: List[Option[Shared[G]]] = list.with_capacity(ng)
             for _ in 0u64 .. ng {
                 list.push(mut ready, None)
             }
@@ -3836,7 +3913,7 @@ pub fn read_rows_parallel[T: codec](
                             }
                             if st != 0u8 {
                                 txs[w] = None
-                                failed = Some(drain_wire_down(rx, w))
+                                failed = Some(drain_wire_down::[G](rx, w))
                                 break
                             }
                             next_send += 1
@@ -3930,17 +4007,9 @@ pub fn read_rows_parallel[T: codec](
                     let Some(take sh) = replace(mut ready[next_emit], None) else {
                         break
                     }
-                    match decode_wire_group(r.codec, sh) {
-                        Ok(take rows) => {
-                            if let Error(take flt) = emit(p.groups[next_emit], take rows) {
-                                failed = Some(take flt)
-                                break
-                            }
-                        },
-                        Error(take flt) => {
-                            failed = Some(take flt)
-                            break
-                        },
+                    if let Error(take flt) = deliver(p.groups[next_emit], sh) {
+                        failed = Some(take flt)
+                        break
                     }
                     next_emit += 1
                 }
@@ -3952,12 +4021,12 @@ pub fn read_rows_parallel[T: codec](
         let _ = task.join(take wh)
     }
     if fell_back_serial {
-        return read_rows_serial(r, f, p, meta_sh, data, span_idx, l, emit)
+        return Ok(false)
     }
     if let Some(take flt) = take failed {
         return Error(take flt)
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Reads all surviving rows across the plan in parallel and returns them in

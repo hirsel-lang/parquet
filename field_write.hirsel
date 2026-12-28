@@ -142,16 +142,16 @@ fn write_field[T: readable](
                 advance_field(mut cur, 1)
             }
             optional = true
-        } else if let Tagged(arms) = steps[index].shape {
+        } else if let Tagged(arms, _) = steps[index].shape {
             let n = field_text_push(mut cols[cur.column], nullable, v.name)?
             advance_field(mut cur, n)
-            skip_fields(mut cols, mut cur, arms[int.widen(v.index)])
+            skip_fields(mut cols, mut cur, arms[int.widen(v.index)].start)
             optional = true
         }
         for f in v.fields() {
             write_field::[f.Type](mut cols, steps, mut cur, f.get(x), optional)?
         }
-        if let Tagged(_) = steps[index].shape {
+        if let Tagged(..) = steps[index].shape {
             skip_fields(mut cols, mut cur, steps[index].end)
         }
         return Ok(())
@@ -166,12 +166,12 @@ fn write_field[T: readable](
             let n = field_bytes_push(mut cols[cur.column], nullable, x)?
             advance_field(mut cur, n)
         },
-        JsonList(zero_width: empty) => {
+        JsonValue(zero_width: empty) => {
             if empty {
                 return Error(count_overflow())
             }
             let mut out = std.json.builder()
-            json_sequence(x, 0, mut out)?
+            json_field(x, 0, mut out)?
             let text = std.json.finish_builder(take out)
             let n = field_text_push(mut cols[cur.column], nullable, text)?
             advance_field(mut cur, n)
@@ -245,7 +245,7 @@ fn field_table[T: readable](
 ) -> Result[FieldTable[T], Fault] {
     let l = field_layout::[T]()?
     let w = writer(leaf_columns(l.leaves), compression, group_rows) ?=> |e| Rejected(e)
-    let FieldLayout(leaves: _, steps) = take l
+    let FieldLayout(steps, ..) = take l
     Ok(FieldTable(writer: take w, steps: take steps))
 }
 
@@ -278,7 +278,7 @@ fn field_table_parallel[T: readable](
     let l = field_layout::[T]()?
     let w = writer_parallel(tasks, leaf_columns(l.leaves), compression, group_rows, workers)
         ?=> |e| Rejected(e)
-    let FieldLayout(leaves: _, steps) = take l
+    let FieldLayout(steps, ..) = take l
     Ok(ParallelFieldTable(writer: take w, steps: take steps))
 }
 

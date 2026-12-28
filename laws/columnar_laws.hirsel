@@ -1258,7 +1258,7 @@ pub fn bitpack_and_hybrid_roundtrip_all_widths_0_through_32() -> Result[(), Stri
     Ok(())
 }
 
-type WideDictRow: codec {
+type WideDictRow: codec + readable + buildable {
     k32: u32,
     k64: u64,
     label: String,

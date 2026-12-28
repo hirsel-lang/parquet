@@ -207,6 +207,33 @@ fn mark_under(mut under: Map[String, bool], path: String) {
     let _ = map.insert(mut under, clone(path), true)
 }
 
+fn bind_kind(field: Field, leaf: Leaf, mode: Evolution) -> Result[Kind, Fault] {
+    let Some(kind) = field.kind else {
+        return Error(Incompatible("\(leaf.path): \(field.why)"))
+    }
+    if kind != leaf.kind {
+        let shown = "\(leaf.path): \(kind_text(kind)) into \(kind_text(leaf.kind))"
+        if widens(kind, leaf.kind) {
+            if mode == Exact {
+                return Error(Incompatible(shown))
+            }
+        } else if narrows(kind, leaf.kind) {
+            if mode != Checked {
+                return Error(Narrowing(shown))
+            }
+        } else {
+            return Error(Incompatible(shown))
+        }
+    }
+    if field.nullable && !leaf.nullable && mode != Checked {
+        return Error(Nullability("\(leaf.path) is nullable in the file"))
+    }
+    if !field.nullable && leaf.nullable && mode == Exact {
+        return Error(Nullability("\(leaf.path) is required in the file"))
+    }
+    Ok(kind)
+}
+
 /// Binds T to the columns of `f` under `mode`. Fails: MissingColumn for a
 /// leaf of T the file lacks and T cannot do without, Incompatible for a
 /// column whose kind T cannot hold (or any kind difference under Exact),
@@ -228,29 +255,7 @@ pub fn reader[T: codec](f: File, mode: Evolution) -> Result[Reader[T], Fault] {
             continue
         }
         let field = f.fields[i]
-        let Some(kind) = field.kind else {
-            return Error(Incompatible("\(leaf.path): \(field.why)"))
-        }
-        if kind != leaf.kind {
-            let shown = "\(leaf.path): \(kind_text(kind)) into \(kind_text(leaf.kind))"
-            if widens(kind, leaf.kind) {
-                if mode == Exact {
-                    return Error(Incompatible(shown))
-                }
-            } else if narrows(kind, leaf.kind) {
-                if mode != Checked {
-                    return Error(Narrowing(shown))
-                }
-            } else {
-                return Error(Incompatible(shown))
-            }
-        }
-        if field.nullable && !leaf.nullable && mode != Checked {
-            return Error(Nullability("\(leaf.path) is nullable in the file"))
-        }
-        if !field.nullable && leaf.nullable && mode == Exact {
-            return Error(Nullability("\(leaf.path) is required in the file"))
-        }
+        let _ = bind_kind(field, leaf, mode)?
         list.push(mut names, Some(clone(field.name)))
         mark_under(mut under, leaf.path)
     }

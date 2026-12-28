@@ -3,20 +3,32 @@ type FieldPosition {
     column: u64,
 }
 
+type FieldArm {
+    name: String,
+    start: FieldPosition,
+}
+
 type FieldShape =
     Product
     | Optional(presence: bool)
-    | Tagged(List[FieldPosition])
+    | Tagged(List[FieldArm], bool)
     | OctetList
     | Repeated
-    | JsonList(zero_width: bool)
+    | JsonValue(zero_width: bool)
 
 type FieldStep {
+    start: FieldPosition,
     shape: FieldShape,
     end: FieldPosition,
 }
 
+type DefaultRange {
+    start: FieldPosition,
+    end: FieldPosition,
+}
+
 type FieldLayout {
+    defaults: List[DefaultRange],
     leaves: List[Leaf],
     steps: List[FieldStep],
 }
@@ -157,7 +169,11 @@ fn expand_members(
         } else {
             clone(f.name)
         }
+        let start = position(l)
         expand_field(mut l, d, f.node, child(path, name), nullable, None)?
+        if f.has_default {
+            list.push(mut l.defaults, DefaultRange(start, end: position(l)))
+        }
     }
     Ok(())
 }
@@ -180,13 +196,20 @@ fn expand_field(
         add_field_leaf(mut l, path, take shown, kind, take encoding, nullable)
         if s == Octets {
             let end = FieldPosition(step: list.len(l.steps) + 1, column: list.len(l.leaves))
-            list.push(mut l.steps, FieldStep(shape: OctetList, end))
+            list.push(
+                mut l.steps,
+                FieldStep(
+                    start: FieldPosition(step: end.step - 1, column: end.column - 1),
+                    shape: OctetList,
+                    end,
+                ),
+            )
         }
         return Ok(())
     }
     let index = list.len(l.steps)
     let start = position(l)
-    list.push(mut l.steps, FieldStep(shape: Product, end: start))
+    list.push(mut l.steps, FieldStep(start, shape: Product, end: start))
     let form = match shape {
         Record(r) | TupleOf(r) => {
             expand_members(mut l, d, r, path, nullable)?
@@ -225,13 +248,13 @@ fn expand_field(
                 "tag",
                 nullable,
             )
-            let mut arms: List[FieldPosition] = list.new()
+            let mut arms: List[FieldArm] = list.new()
             for i in 0u32 .. r.len {
-                list.push(mut arms, position(l))
                 let v = description.variant(d, r.start + i)
+                list.push(mut arms, FieldArm(name: clone(v.name), start: position(l)))
                 expand_members(mut l, d, v.fields, child(path, v.name), true)?
             }
-            Tagged(take arms)
+            Tagged(take arms, false)
         },
         ResultOf(ok: a, err: b) => {
             add_field_leaf(
@@ -246,7 +269,7 @@ fn expand_field(
             expand_field(mut l, d, a, child(path, "Ok.0"), true, None)?
             let err = position(l)
             expand_field(mut l, d, b, child(path, "Error.0"), true, None)?
-            Tagged([ok, err])
+            Tagged([FieldArm(name: "Ok", start: ok), FieldArm(name: "Error", start: err)], true)
         },
         ArrayOf(item: item, count: n) => {
             for i in 0u64 .. n {
@@ -257,34 +280,34 @@ fn expand_field(
         ListOf(item) => {
             let shown = field_label(d, node, nominal)
             add_field_leaf(mut l, path, take shown, Text, "json", nullable)
-            JsonList(zero_width: empty_item(d, item))
+            JsonValue(zero_width: empty_item(d, item))
         },
-        Unit
-            | MapOf(..)
-            | FrozenOctets
+        Unit | MapOf(..) => {
+            add_field_leaf(mut l, path, field_label(d, node, nominal), Text, "json", nullable)
+            JsonValue(zero_width: false)
+        },
+        FrozenOctets
             | BoxOf(..)
             | Opaque(representation: None)
             | Undescribed
             | Leaf(..) => return Error(Shape("unsupported structural field")),
     }
     let end = position(l)
-    l.steps[index] = FieldStep(shape: take form, end)
+    l.steps[index] = FieldStep(start, shape: take form, end)
     Ok(())
 }
 
 fn field_layout[T]() -> Result[FieldLayout, Fault] {
     let d = description.of::[T]()
     for i in 0u32 .. description.nodes(d) {
-        if let Unit
-            | MapOf(..)
-            | FrozenOctets
+        if let FrozenOctets
             | BoxOf(..)
             | Opaque(representation: None)
             | Undescribed = description.shape(d, i) {
             return Error(Shape("unsupported structural field"))
         }
     }
-    let mut l = FieldLayout(leaves: list.new(), steps: list.new())
+    let mut l = FieldLayout(leaves: list.new(), steps: list.new(), defaults: list.new())
     expand_field(mut l, d, 0, "", false, None)?
     Ok(take l)
 }
