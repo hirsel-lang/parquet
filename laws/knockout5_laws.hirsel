@@ -729,6 +729,33 @@ fn k5_fold_dict_group(g: ColumnGroup, _ctx: u64) -> K5AggSum {
     )
 }
 
+// Columns 0 to 3 as gathered: a word and its validity for every surviving row.
+fn k5_gather_group(g: ColumnGroup, _ctx: u64) -> List[(u64, u8)] {
+    let mut out: List[(u64, u8)] = list.new()
+    for col in 0u64 .. 4 {
+        // Whatever the caller already holds stays in front.
+        let mut narrow: List[u32] = [9u32]
+        let mut wide: List[u64] = [9u64]
+        let mut valid: Bytes = [7u8]
+        if col < 2 {
+            col_gather_u32(g, col, mut narrow, mut valid)
+            for w in narrow {
+                list.push(mut wide, int.widen(w))
+            }
+            let _ = list.remove(mut wide, 0)
+        } else {
+            col_gather_u64(g, col, mut wide, mut valid)
+        }
+        if list.len(wide) != list.len(valid) {
+            fail("gathered words and validity differ in length")
+        }
+        for i in 0u64 .. list.len(wide) {
+            list.push(mut out, (wide[i], valid[i]))
+        }
+    }
+    take out
+}
+
 @test
 fn knockout5_bufdict32_and_bufdict64_fused_filter_gather_agg_oracle() -> Result[(), String] {
     // Both sides of the byte-table cutoff, with unequal page and mask
@@ -900,9 +927,17 @@ fn knockout5_bufdict32_and_bufdict64_fused_filter_gather_agg_oracle() -> Result[
             append(
                 mut tbl,
                 K5DictRec(
-                    i32c: Some((int.narrow(r) : i32) - 100i32),
+                    i32c: if r % 17 == 0 {
+                        None
+                    } else {
+                        Some((int.narrow(r) : i32) - 100i32)
+                    },
                     u32c: int.narrow(r * 7 + 3),
-                    i64c: Some((int.narrow(r) : i64) * 1000i64 - 50000i64),
+                    i64c: if r % 19 == 0 {
+                        None
+                    } else {
+                        Some((int.narrow(r) : i64) * 1000i64 - 50000i64)
+                    },
                     u64c: r * 997 + 11,
                     f32c: Some(float.from_int((int.narrow(r) : i32)) * 0.25f32),
                     f64c: Some(f64_v),
@@ -954,10 +989,40 @@ fn knockout5_bufdict32_and_bufdict64_fused_filter_gather_agg_oracle() -> Result[
             let p = plan(f, q) ?=> |_| "plan dict query failed"
             let parts = fold_column_groups(f, p, data, [], limits(), 0u64, k5_fold_dict_group)
                 ?=> |_| "fold_column_groups failed"
+            let gathered = fold_column_groups(f, p, data, [], limits(), 0u64, k5_gather_group)
+                ?=> |_| "gathering fold failed"
             // Compare EVERY planned group directly against dense cell-by-cell read_group oracle
             for n in 0u64 .. list.len(p.groups) {
                 let b = read_group(f, p, n, data, [], limits()) ?=> |_| "read_group failed"
                 let got = parts[n]
+                let mut cells: List[(u64, u8)] = list.new()
+                for col in 0u64 .. 4 {
+                    list.push(mut cells, (9u64, 7u8))
+                    for r in 0u64 .. b.rows {
+                        list.push(
+                            mut cells,
+                            match b.columns[col][r] {
+                                Signed(v) => (
+                                    if col < 2 {
+                                        int.truncate(v) & 0xffffffffu64
+                                    } else {
+                                        int.truncate(v)
+                                    },
+                                    1u8,
+                                ),
+                                Unsigned(v) => (v, 1u8),
+                                Missing => (0u64, 0u8),
+                                parquet.Flag(..)
+                                    | parquet.Real(..)
+                                    | parquet.Chars(..)
+                                    | parquet.Octets(..) => fail("not an integer cell"),
+                            },
+                        )
+                    }
+                }
+                if gathered[n] != cells {
+                    return Error("gathered columns differ from the cells of group \(n)")
+                }
                 let mut i32_cnt = 0u64
                 let mut i32_sum = 0i64
                 let mut u32_cnt = 0u64

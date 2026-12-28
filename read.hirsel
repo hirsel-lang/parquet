@@ -2025,6 +2025,77 @@ pub fn col_dict_counts(g: ColumnGroup, col: u64, mut counts: List[u64]) -> bool 
     }
 }
 
+fn gather_dict_u32(
+    dict: List[u32],
+    ids: List[u32],
+    rows: u64,
+    mut out_vals: List[u32],
+    mut out_valid: Bytes,
+) {
+    let first = list.len(out_valid)
+    list.fill(mut out_valid, rows, 1u8)
+    list.reserve(mut out_vals, rows)
+    let null: Simd[u32, 8] = simd.splat(NULL_ID)
+    let mut r = 0u64
+    while r < rows {
+        if rows - r >= 8 && simd.bitmask(simd.eq((list.lanes(ids, r) : Simd[u32, 8]), null)) == 0 {
+            let words: Simd[
+                u32,
+                8,
+            ] = simd
+                .from([
+                dict[int.widen(ids[r])],
+                dict[int.widen(ids[r + 1])],
+                dict[int.widen(ids[r + 2])],
+                dict[int.widen(ids[r + 3])],
+                dict[int.widen(ids[r + 4])],
+                dict[int.widen(ids[r + 5])],
+                dict[int.widen(ids[r + 6])],
+                dict[int.widen(ids[r + 7])],
+            ])
+            list.put_lanes(mut out_vals, words, 8)
+            r += 8
+            continue
+        }
+        for i in r .. order.min(r + 8, rows) {
+            let id = ids[i]
+            if id != NULL_ID {
+                list.push(mut out_vals, dict[int.widen(id)])
+            } else {
+                list.push(mut out_vals, 0u32)
+                out_valid[first + i] = 0u8
+            }
+        }
+        r = order.min(r + 8, rows)
+    }
+}
+
+// The decoder leaves zero in the slot of an absent value.
+fn gather_raw_u32(
+    raw: Bytes,
+    valid: Bytes,
+    rows: u64,
+    mut out_vals: List[u32],
+    mut out_valid: Bytes,
+) {
+    if list.len(valid) == 0 {
+        list.fill(mut out_valid, rows, 1u8)
+    } else {
+        list.append(mut out_valid, valid)
+    }
+    list.reserve(mut out_vals, rows)
+    let mut r = 0u64
+    while rows - r >= 8 {
+        let lanes: Simd[u8, 32] = list.lanes(raw, r * 4)
+        list.put_lanes(mut out_vals, (simd.cast(lanes) : Simd[u32, 8]), 8)
+        r += 8
+    }
+    while r < rows {
+        list.push(mut out_vals, list.word_le(raw, r * 4))
+        r += 1
+    }
+}
+
 /// Sparse masked gather of surviving rows from a 32-bit column (`Fixed32Layout`
 /// or `Dict32Layout`) into `out_vals` (raw `u32` words) and `out_valid` (`1u8`
 /// present, `0u8` NULL; `0u32` written for NULL slots).
@@ -2035,17 +2106,7 @@ pub fn col_gather_u32(g: ColumnGroup, col: u64, mut out_vals: List[u32], mut out
         BufRaw32(raw, valid, _) => {
             let hv = list.len(valid) > 0
             if all {
-                list.reserve(mut out_vals, rows)
-                list.reserve(mut out_valid, rows)
-                for r in 0u64 .. rows {
-                    if !hv || valid[r] != 0u8 {
-                        list.push(mut out_vals, list.word_le(raw, r * 4))
-                        list.push(mut out_valid, 1u8)
-                    } else {
-                        list.push(mut out_vals, 0u32)
-                        list.push(mut out_valid, 0u8)
-                    }
-                }
+                gather_raw_u32(raw, valid, rows, mut out_vals, mut out_valid)
             } else {
                 let mut cursor = 0u64
                 while let Some(r) = next_selected(g.selection, mut cursor) {
@@ -2060,18 +2121,7 @@ pub fn col_gather_u32(g: ColumnGroup, col: u64, mut out_vals: List[u32], mut out
             }
         },
         BufDict32(dict, ids, _) => if all {
-            list.reserve(mut out_vals, rows)
-            list.reserve(mut out_valid, rows)
-            for r in 0u64 .. rows {
-                let id = ids[r]
-                if id != NULL_ID {
-                    list.push(mut out_vals, dict[int.widen(id)])
-                    list.push(mut out_valid, 1u8)
-                } else {
-                    list.push(mut out_vals, 0u32)
-                    list.push(mut out_valid, 0u8)
-                }
-            }
+            gather_dict_u32(dict, ids, rows, mut out_vals, mut out_valid)
         } else {
             let mut cursor = 0u64
             while let Some(r) = next_selected(g.selection, mut cursor) {
@@ -2093,6 +2143,73 @@ pub fn col_gather_u32(g: ColumnGroup, col: u64, mut out_vals: List[u32], mut out
     }
 }
 
+fn gather_dict_u64(
+    dict: List[u64],
+    ids: List[u32],
+    rows: u64,
+    mut out_vals: List[u64],
+    mut out_valid: Bytes,
+) {
+    let first = list.len(out_valid)
+    list.fill(mut out_valid, rows, 1u8)
+    list.reserve(mut out_vals, rows)
+    let null: Simd[u32, 4] = simd.splat(NULL_ID)
+    let mut r = 0u64
+    while r < rows {
+        if rows - r >= 4 && simd.bitmask(simd.eq((list.lanes(ids, r) : Simd[u32, 4]), null)) == 0 {
+            let words: Simd[
+                u64,
+                4,
+            ] = simd
+                .from([
+                dict[int.widen(ids[r])],
+                dict[int.widen(ids[r + 1])],
+                dict[int.widen(ids[r + 2])],
+                dict[int.widen(ids[r + 3])],
+            ])
+            list.put_lanes(mut out_vals, words, 4)
+            r += 4
+            continue
+        }
+        for i in r .. order.min(r + 4, rows) {
+            let id = ids[i]
+            if id != NULL_ID {
+                list.push(mut out_vals, dict[int.widen(id)])
+            } else {
+                list.push(mut out_vals, 0u64)
+                out_valid[first + i] = 0u8
+            }
+        }
+        r = order.min(r + 4, rows)
+    }
+}
+
+// The decoder leaves zero in the slot of an absent value.
+fn gather_raw_u64(
+    raw: Bytes,
+    valid: Bytes,
+    rows: u64,
+    mut out_vals: List[u64],
+    mut out_valid: Bytes,
+) {
+    if list.len(valid) == 0 {
+        list.fill(mut out_valid, rows, 1u8)
+    } else {
+        list.append(mut out_valid, valid)
+    }
+    list.reserve(mut out_vals, rows)
+    let mut r = 0u64
+    while rows - r >= 4 {
+        let lanes: Simd[u8, 32] = list.lanes(raw, r * 8)
+        list.put_lanes(mut out_vals, (simd.cast(lanes) : Simd[u64, 4]), 4)
+        r += 4
+    }
+    while r < rows {
+        list.push(mut out_vals, list.word_le(raw, r * 8))
+        r += 1
+    }
+}
+
 /// Sparse masked gather of surviving rows from a 64-bit column (`Fixed64Layout`
 /// or `Dict64Layout`) into `out_vals` (raw `u64` words) and `out_valid`.
 pub fn col_gather_u64(g: ColumnGroup, col: u64, mut out_vals: List[u64], mut out_valid: Bytes) {
@@ -2102,17 +2219,7 @@ pub fn col_gather_u64(g: ColumnGroup, col: u64, mut out_vals: List[u64], mut out
         BufRaw64(raw, valid, _) => {
             let hv = list.len(valid) > 0
             if all {
-                list.reserve(mut out_vals, rows)
-                list.reserve(mut out_valid, rows)
-                for r in 0u64 .. rows {
-                    if !hv || valid[r] != 0u8 {
-                        list.push(mut out_vals, list.word_le(raw, r * 8))
-                        list.push(mut out_valid, 1u8)
-                    } else {
-                        list.push(mut out_vals, 0u64)
-                        list.push(mut out_valid, 0u8)
-                    }
-                }
+                gather_raw_u64(raw, valid, rows, mut out_vals, mut out_valid)
             } else {
                 let mut cursor = 0u64
                 while let Some(r) = next_selected(g.selection, mut cursor) {
@@ -2127,18 +2234,7 @@ pub fn col_gather_u64(g: ColumnGroup, col: u64, mut out_vals: List[u64], mut out
             }
         },
         BufDict64(dict, ids, _) => if all {
-            list.reserve(mut out_vals, rows)
-            list.reserve(mut out_valid, rows)
-            for r in 0u64 .. rows {
-                let id = ids[r]
-                if id != NULL_ID {
-                    list.push(mut out_vals, dict[int.widen(id)])
-                    list.push(mut out_valid, 1u8)
-                } else {
-                    list.push(mut out_vals, 0u64)
-                    list.push(mut out_valid, 0u8)
-                }
-            }
+            gather_dict_u64(dict, ids, rows, mut out_vals, mut out_valid)
         } else {
             let mut cursor = 0u64
             while let Some(r) = next_selected(g.selection, mut cursor) {
