@@ -1018,3 +1018,103 @@ pub fn rejected_order_leaves_no_partial_row() -> Result[(), String] {
     }
     Ok(())
 }
+
+pub type FieldEvent: codec =
+    Idle
+    | Mark(u64, Option[String])
+    | Change(amount: i16, flags: Inline[bool, 2])
+
+pub opaque type FieldKind: codec + readable + buildable via FieldEvent(
+    to: show_event,
+    from: wrap_event
+) {
+    event: FieldEvent,
+}
+
+fn show_event(x: FieldKind) -> View[FieldEvent] in x {
+    view x.event
+}
+
+fn wrap_event(take x: FieldEvent) -> Result[FieldKind, ()] {
+    Ok(FieldKind(event: take x))
+}
+
+pub type FieldNode: codec {
+    @wire("key") id: u64,
+    kind: FieldKind,
+    label: Option[Option[String]],
+    result: Result[Bytes, i8],
+    children: List[FieldNode],
+}
+
+fn field_node(depth: u64, i: u64) -> FieldNode {
+    FieldNode(
+        id: 0xffffffffffffffffu64 - i,
+        kind: FieldKind(
+            event: match i % 3 {
+                0 => Idle,
+                1 => Mark(i, Some("m\(i)")),
+                _ => Change(amount: -12, flags: [true, false]),
+            },
+        ),
+        label: match i % 3 {
+            0 => None,
+            1 => Some(None),
+            _ => Some(Some("a\"b\né")),
+        },
+        result: if i % 2 == 0 {
+            Ok(b"\x00\xff")
+        } else {
+            Error(-3)
+        },
+        children: if depth == 0 {
+            []
+        } else {
+            [field_node(depth - 1, i + 1)]
+        },
+    )
+}
+
+@test
+pub fn structural_fields_match_runtime_shredding() -> Result[(), String] {
+    let sample = field_node(0, 0)
+    let schema = layout([(0u16, described(sample))], "") ?=> |_| "layout"
+    let fields = field_layout::[FieldNode]() ?=> |_| "field layout"
+    if list.len(schema.leaves) != list.len(fields.leaves) {
+        return Error("leaf count")
+    }
+    for i in 0u64 .. list.len(schema.leaves) {
+        let a = schema.leaves[i]
+        let b = fields.leaves[i]
+        if a.path != b.path
+            || a.kind != b.kind
+            || a.nullable != b.nullable
+            || a.encoding != b.encoding
+            || a.type_text != b.type_text {
+            return Error("leaf \(i) differs at \(a.path)")
+        }
+    }
+    let mut reference = result.unwrap(writer(columns(schema), Uncompressed, 3))
+    let mut t = result.unwrap(field_table::[FieldNode](Uncompressed, 3))
+    for i in 0u64 .. 10 {
+        let row = field_node(i % 5, i)
+        let cells = shred(schema, 0, encoded(row)) ?=> |_| "shred"
+        push_cells(mut reference, cells)
+        field_append(mut t, row) ?=> |_| "append"
+        if rows(t.writer) != rows(reference) || buffered(t.writer) != buffered(reference) {
+            return Error("row accounting")
+        }
+        let charge = buffered(t.writer)
+        let Error(Over("json depth")) = field_append(mut t, field_node(33, i)) else {
+            return Error("depth refusal")
+        }
+        if rows(t.writer) != rows(reference) || buffered(t.writer) != charge {
+            return Error("failed row changed the writer")
+        }
+    }
+    let FieldTable(writer, ..) = take t
+    if finish(take writer) != finish(take reference) {
+        return Error("file differs")
+    }
+    Ok(())
+}

@@ -1,0 +1,186 @@
+fn field_octet[T: readable](x: T) -> u8 {
+    for s in structure.scalar::[T, u8]() {
+        return s.get(x)
+    }
+    fail("expected an octet")
+}
+
+fn json_float(mut out: std.json.Builder, value: f64) -> Result[(), Fault] {
+    if std.float.is_finite(value) {
+        let mut text = string.new()
+        std.float.push_json_f64(mut text, value)
+        return jraw(mut out, text)
+    }
+    if std.float.is_nan(value) {
+        std.json.builder_string(mut out, "NaN")
+    } else if (float.to_bits64(value) >> 63) != 0 {
+        std.json.builder_string(mut out, "-Infinity")
+    } else {
+        std.json.builder_string(mut out, "Infinity")
+    }
+    Ok(())
+}
+
+fn count_overflow() -> Fault {
+    Over("value too large to encode")
+}
+
+fn json_sequence[T: readable](x: T, depth: u64, mut out: std.json.Builder) -> Result[(), Fault] {
+    if depth >= JSON_DEPTH {
+        return Error(Over("json depth"))
+    }
+    std.json.begin_array(mut out)
+    let mut count = 0u64
+    for i in structure.items::[T](x) {
+        if count == 0xffffffff {
+            return Error(count_overflow())
+        }
+        json_field::[i.Type](i.value, depth + 1, mut out)?
+        count += 1
+    }
+    std.json.end_array(mut out)
+    Ok(())
+}
+
+fn json_field[T: readable](x: T, depth: u64, mut out: std.json.Builder) -> Result[(), Fault] {
+    for s in structure.scalar::[T, bool]() {
+        std.json.builder_bool(mut out, s.get(x))
+        return Ok(())
+    }
+    for s in structure.scalar::[T, char]() {
+        let mut text = string.new()
+        string.push_char(mut text, s.get(x))
+        std.json.builder_string(mut out, text)
+        return Ok(())
+    }
+    for s in structure.scalar::[T, String]() {
+        if string.byte_len(s.get(x)) > 0xffffffff {
+            return Error(count_overflow())
+        }
+        std.json.builder_string(mut out, s.get(x))
+        return Ok(())
+    }
+    for s in structure.scalar::[T, u8]() {
+        std.json.builder_u64(mut out, int.widen(s.get(x)))
+        return Ok(())
+    }
+    for s in structure.scalar::[T, u16]() {
+        std.json.builder_u64(mut out, int.widen(s.get(x)))
+        return Ok(())
+    }
+    for s in structure.scalar::[T, u32]() {
+        std.json.builder_u64(mut out, int.widen(s.get(x)))
+        return Ok(())
+    }
+    for s in structure.scalar::[T, u64]() {
+        let v = s.get(x)
+        std.json.builder_string(mut out, "\(v)")
+        return Ok(())
+    }
+    for s in structure.scalar::[T, i8]() {
+        std.json.builder_i64(mut out, int.widen(s.get(x)))
+        return Ok(())
+    }
+    for s in structure.scalar::[T, i16]() {
+        std.json.builder_i64(mut out, int.widen(s.get(x)))
+        return Ok(())
+    }
+    for s in structure.scalar::[T, i32]() {
+        std.json.builder_i64(mut out, int.widen(s.get(x)))
+        return Ok(())
+    }
+    for s in structure.scalar::[T, i64]() {
+        let v = s.get(x)
+        std.json.builder_string(mut out, "\(v)")
+        return Ok(())
+    }
+    for s in structure.scalar::[T, f32]() {
+        return json_float(mut out, float.widen(s.get(x)))
+    }
+    for s in structure.scalar::[T, f64]() {
+        return json_float(mut out, s.get(x))
+    }
+    let d = description.of::[T]()
+    let shape = description.shape(d, 0)
+    if let Leaf(Octets) = shape {
+        let mut raw: Bytes = []
+        for i in structure.items::[T](x) {
+            if list.len(raw) == 0xffffffff {
+                return Error(count_overflow())
+            }
+            list.push(mut raw, field_octet::[i.Type](i.value))
+        }
+        let mut text = string.new()
+        std.base64.encode(mut text, raw)
+        std.json.builder_string(mut out, text)
+        return Ok(())
+    }
+    if let ListOf(item) = shape {
+        if empty_item(d, item) {
+            return Error(count_overflow())
+        }
+        return json_sequence(x, depth, mut out)
+    }
+    if let ArrayOf(..) = shape {
+        return json_sequence(x, depth, mut out)
+    }
+    for v in structure.cases::[T](x) {
+        if v.is_opaque {
+            for f in v.fields() {
+                json_field::[f.Type](f.get(x), depth, mut out)?
+            }
+            return Ok(())
+        }
+        let tagged = v.name != ""
+        let mut named = if let Record(..) = shape {
+            true
+        } else {
+            false
+        }
+        let mut inner = depth + 1
+        if tagged {
+            if let OptionOf(_) = shape {
+                if v.index == 0 {
+                    std.json.begin_object(mut out)
+                    jopen(mut out, "None")
+                    std.json.end_array(mut out)
+                    std.json.end_object(mut out)
+                    return Ok(())
+                }
+            }
+            inner += 1
+            if let Sum(r) = shape {
+                let fields = description.variant(d, r.start + v.index).fields
+                named = fields.len > 0 && description.field(d, fields.start).name != ""
+            }
+        }
+        if inner > JSON_DEPTH {
+            return Error(Over("json depth"))
+        }
+        if tagged {
+            std.json.begin_object(mut out)
+            std.json.builder_key(mut out, v.name)
+        }
+        if named {
+            std.json.begin_object(mut out)
+        } else {
+            std.json.begin_array(mut out)
+        }
+        for f in v.fields() {
+            if named {
+                std.json.builder_key(mut out, f.name)
+            }
+            json_field::[f.Type](f.get(x), inner, mut out)?
+        }
+        if named {
+            std.json.end_object(mut out)
+        } else {
+            std.json.end_array(mut out)
+        }
+        if tagged {
+            std.json.end_object(mut out)
+        }
+        return Ok(())
+    }
+    Error(Shape("unsupported structural JSON value"))
+}

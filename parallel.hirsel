@@ -558,7 +558,14 @@ fn validate_compression(c: Compression) -> Result[(), Fault] {
     }
 }
 
-type GenWriteInit[T, C: shareable + cross]: cross {
+type GroupEncoder[T, S] {
+    writer: Writer,
+    state: S,
+    push: fn(mut Writer, mut S, T) -> Result[(), Fault],
+}
+
+type GenWriteInit[T, C: shareable + cross, S]: cross {
+    start: fn(Compression, u64) -> Result[GroupEncoder[T, S], Fault],
     worker_id: u64,
     compression: u8,
     group_rows: u64,
@@ -591,8 +598,8 @@ fn drain_gen_write_down(rx: Inbox[GenWriteRes], target_w: u64) -> Fault waits {
     }
 }
 
-fn gen_write_worker[T: codec, C: shareable + cross](take init: GenWriteInit[T, C]) waits {
-    let GenWriteInit(worker_id, compression, group_rows, ctx, fill, tx) = take init
+fn gen_write_worker[T, C: shareable + cross, S](take init: GenWriteInit[T, C, S]) waits {
+    let GenWriteInit(start, worker_id, compression, group_rows, ctx, fill, tx) = take init
     let Ok((take wtx, take rx)) = conn.new::[u64](1, bytes 1024) else {
         return
     }
@@ -600,7 +607,7 @@ fn gen_write_worker[T: codec, C: shareable + cross](take init: GenWriteInit[T, C
         return
     }
     let comp = unpack_compression(compression)
-    let mut tbl = match table::[T](comp, group_rows) {
+    let mut tbl = match start(comp, group_rows) {
         Ok(take t) => take t,
         Error(take f) => {
             let msg = pack_fault(f)
@@ -643,7 +650,7 @@ fn gen_write_worker[T: codec, C: shareable + cross](take init: GenWriteInit[T, C
             g,
             ctx,
             scoped fn(x: T) -> Result[(), Fault] {
-                append(mut tbl, x)
+                (tbl.push)(mut tbl.writer, mut tbl.state, x)
             },
         )
         match filled {
@@ -665,7 +672,8 @@ fn gen_write_worker[T: codec, C: shareable + cross](take init: GenWriteInit[T, C
     }
 }
 
-fn write_groups_serial[T: codec, C: shareable + cross](
+fn write_groups_serial[T, C: shareable + cross, S](
+    start: fn(Compression, u64) -> Result[GroupEncoder[T, S], Fault],
     groups: u64,
     compression: Compression,
     group_rows: u64,
@@ -674,28 +682,29 @@ fn write_groups_serial[T: codec, C: shareable + cross](
     fill: fn(u64, C, scoped fn(T) -> Result[(), Fault]) -> Result[(), Fault],
     emit: scoped fn(Bytes) -> Result[(), Fault] waits,
 ) -> Result[u64, Fault] waits {
-    let mut t: Table[T] = table(compression, group_rows)?
+    let mut t = start(compression, group_rows)?
     for (k, v) in notes {
-        table_note(mut t, clone(k), clone(v))
+        note(mut t.writer, clone(k), clone(v))
     }
     for g in 0u64 .. groups {
         fill(
             g,
             ctx,
             scoped fn(x: T) -> Result[(), Fault] {
-                append(mut t, x)
+                (t.push)(mut t.writer, mut t.state, x)
             },
         )?
         flush_group(mut t.writer)
         if g + 1 < groups {
-            let chunk = table_release(mut t)
+            let chunk = release(mut t.writer)
             if list.len(chunk) > 0 {
                 emit(chunk)?
             }
         }
     }
-    let total = table_rows(t)
-    let tail = table_finish(take t)
+    let total = rows(t.writer)
+    let GroupEncoder(writer, ..) = take t
+    let tail = finish(take writer)
     emit(tail)?
     Ok(total)
 }
@@ -719,7 +728,43 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
 ) -> Result[u64, Fault] waits {
     let c: std.codec.Codec[T] = std.codec.of()
     let l = layout_of(c)?
-    let cols = columns(l)
+    generate_groups::[T, C, CodecFields[T]](
+        tasks,
+        workers,
+        groups,
+        compression,
+        group_rows,
+        notes,
+        take ctx,
+        fill,
+        emit,
+        columns(l),
+        fn(c: Compression, n: u64) -> Result[GroupEncoder[T, CodecFields[T]], Fault] {
+            let Table(writer, state) = table::[T](c, n)?
+            Ok(GroupEncoder(
+                writer: take writer,
+                state: take state,
+                push: fn(mut w: Writer, mut state: CodecFields[T], x: T) -> Result[(), Fault] {
+                    append_codec(mut w, mut state, x)
+                },
+            ))
+        },
+    )
+}
+
+fn generate_groups[T, C: shareable + cross, S](
+    tasks: Tasks,
+    workers: u64,
+    groups: u64,
+    compression: Compression,
+    group_rows: u64,
+    notes: List[(String, String)],
+    take ctx: C,
+    fill: fn(u64, C, scoped fn(T) -> Result[(), Fault]) -> Result[(), Fault],
+    emit: scoped fn(Bytes) -> Result[(), Fault] waits,
+    take cols: List[Column],
+    start: fn(Compression, u64) -> Result[GroupEncoder[T, S], Fault],
+) -> Result[u64, Fault] waits {
     if list.len(cols) == 0 {
         return Error(Rejected(NoColumns))
     }
@@ -730,20 +775,20 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
     let desired_workers = order.min(workers, groups)
     let (plan_workers, worker_budget) = choose_pool_plan(desired_workers)
     if plan_workers <= 1 || groups <= 1 {
-        return write_groups_serial(groups, compression, group_rows, notes, ctx, fill, emit)
+        return write_groups_serial(start, groups, compression, group_rows, notes, ctx, fill, emit)
     }
     let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
     ) = conn.new::[GenWriteRes](res_slots, bytes res_chan_bytes(res_slots)) else {
-        return write_groups_serial(groups, compression, group_rows, notes, ctx, fill, emit)
+        return write_groups_serial(start, groups, compression, group_rows, notes, ctx, fill, emit)
     }
     let shared_ctx = shared.new(take ctx)
     let comp_code = pack_compression(compression)
     let worker_fn: fn(
-        take GenWriteInit[T, C],
-    ) -> () waits = fn(take init: GenWriteInit[T, C]) -> () waits {
-        gen_write_worker::[T, C](take init)
+        take GenWriteInit[T, C, S],
+    ) -> () waits = fn(take init: GenWriteInit[T, C, S]) -> () waits {
+        gen_write_worker::[T, C, S](take init)
     }
     let mut watchers: List[Task[()]] = list.with_capacity(plan_workers)
     let mut all_groups: List[Group] = list.with_capacity(groups)
@@ -759,6 +804,7 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
             let mut budget = worker_budget
             for w in 0u64 .. plan_workers {
                 let init = GenWriteInit(
+                    start,
                     worker_id: w,
                     compression: comp_code,
                     group_rows,
@@ -1063,7 +1109,8 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
         let _ = task.join(take wh)
     }
     if fell_back_serial {
-        return write_groups_serial::[T, C](
+        return write_groups_serial::[T, C, S](
+            start,
             groups,
             compression,
             group_rows,
@@ -1920,6 +1967,10 @@ pub fn push_null_parallel(mut w: ParallelWriter) waits {
 }
 
 pub fn push_cells_parallel(mut w: ParallelWriter, cells: List[Cell]) waits {
+    if let Some(mut sw) = w.serial_fallback {
+        push_cells(mut sw, cells)
+        return
+    }
     for c in cells {
         match c {
             Missing => push_null_parallel(mut w),

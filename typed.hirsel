@@ -20,9 +20,13 @@ pub type Evolution: send + key = Exact | Widen | Checked
 
 /// A streaming writer of T values.
 pub opaque type Table[T] {
+    writer: Writer,
+    state: CodecFields[T],
+}
+
+type CodecFields[T] {
     codec: std.codec.Codec[T],
     layout: Layout,
-    writer: Writer,
     scratch: Bytes,
     fast_shred: Option[List[FastShredOp]],
 }
@@ -50,11 +54,13 @@ pub fn table[T: codec](compression: Compression, group_rows: u64) -> Result[Tabl
     let fast_shred = compile_fast_shred(l.versions[0].1, l)
     let w = writer(columns(l), compression, group_rows) ?=> |e| Rejected(e)
     Ok(Table(
-        codec: c,
-        layout: take l,
         writer: take w,
-        scratch: list.with_capacity(128),
-        fast_shred: take fast_shred,
+        state: CodecFields(
+            codec: c,
+            layout: take l,
+            scratch: list.with_capacity(128),
+            fast_shred: take fast_shred,
+        ),
     ))
 }
 
@@ -66,13 +72,17 @@ pub fn table_layout[T: codec]() -> Result[Layout, Fault] {
 
 /// Appends one value as one row.
 pub fn append[T](mut t: Table[T], x: T) -> Result[(), Fault] {
+    append_codec(mut t.writer, mut t.state, x)
+}
+
+fn append_codec[T](mut w: Writer, mut t: CodecFields[T], x: T) -> Result[(), Fault] {
     list.clear(mut t.scratch)
     std.codec.encode(t.codec, mut t.scratch, x) ?=> |_| Over("value too large to encode")
     if let Some(ops) = t.fast_shred {
-        return fast_shred_push(mut t.writer, ops, t.scratch)
+        return fast_shred_push(mut w, ops, t.scratch)
     }
     let cells = shred(t.layout, 0, t.scratch)?
-    push_cells(mut t.writer, cells)
+    push_cells(mut w, cells)
     Ok(())
 }
 
@@ -98,7 +108,7 @@ pub fn table_release[T](mut t: Table[T]) -> Bytes {
 
 /// Completes the file; see `finish`.
 pub fn table_finish[T](take t: Table[T]) -> Bytes {
-    let Table(codec: _, layout: _, writer, scratch: _, fast_shred: _) = take t
+    let Table(writer, state: _) = take t
     finish(take writer)
 }
 

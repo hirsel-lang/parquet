@@ -216,17 +216,7 @@ fn json_atom(op: u8, raw: Bytes, mut pos: u64, mut out: std.json.Builder) -> Res
         } else {
             jraw(mut out, "\(value)")?
         },
-        Real(value) => if std.float.is_finite(value) {
-            let mut text = string.new()
-            std.float.push_json_f64(mut text, value)
-            jraw(mut out, text)?
-        } else if std.float.is_nan(value) {
-            std.json.builder_string(mut out, "NaN")
-        } else if (float.to_bits64(value) >> 63) != 0 {
-            std.json.builder_string(mut out, "-Infinity")
-        } else {
-            std.json.builder_string(mut out, "Infinity")
-        },
+        Real(value) => json_float(mut out, value)?,
         Chars(value) => std.json.builder_string(mut out, value),
         parquet.Missing | parquet.Octets(..) => return Error(bad()),
     }
@@ -881,8 +871,12 @@ pub fn layout(versions: List[(u16, std.codec.Schema)], root: String) -> Result[L
 
 /// The writer columns of a layout, in layout order.
 pub fn columns(l: Layout) -> List[Column] {
-    let mut out: List[Column] = list.with_capacity(list.len(l.leaves))
-    for leaf in l.leaves {
+    leaf_columns(l.leaves)
+}
+
+fn leaf_columns(leaves: List[Leaf]) -> List[Column] {
+    let mut out: List[Column] = list.with_capacity(list.len(leaves))
+    for leaf in leaves {
         list.push(mut out, Column(name: clone(leaf.path), kind: leaf.kind, nullable: leaf.nullable))
     }
     take out

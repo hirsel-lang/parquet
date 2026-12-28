@@ -273,6 +273,38 @@ fn check_parallel_writes_for(tasks: Tasks, comp: Compression) -> Result[(), Stri
 pub fn parallel_write_is_bit_identical_to_serial(tasks: Tasks) -> Result[(), String] waits {
     check_parallel_writes_for(tasks, Zstd(3))?
     check_parallel_writes_for(tasks, Uncompressed)?
+    let cols: List[
+        Column,
+    ] = [
+        Column(name: "id", kind: Uint(32), nullable: false),
+        Column(name: "x", kind: Float, nullable: true),
+        Column(name: "y", kind: Double, nullable: false),
+    ]
+    let mut serial = result.unwrap(writer(clone(cols), Uncompressed, 2))
+    for i in 0u64 .. 3 {
+        push_u64(mut serial, i)
+        if i == 1 {
+            push_null(mut serial)
+        } else {
+            push_f32(mut serial, 1.25)
+        }
+        push_f64(mut serial, 1.00000000001)
+    }
+    let expected = finish(take serial)
+    for workers in [1u64, 2u64] {
+        let mut w = result.unwrap(writer_parallel(tasks, clone(cols), Uncompressed, 2, workers))
+        for i in 0u64 .. 3 {
+            let x: Cell = if i == 1 {
+                Missing
+            } else {
+                Real(1.25)
+            }
+            push_cells_parallel(mut w, [Unsigned(i), take x, Real(1.00000000001)])
+        }
+        if finish_parallel(take w) != expected {
+            return Error("mixed float cells differ from serial for workers=\(workers)")
+        }
+    }
     Ok(())
 }
 

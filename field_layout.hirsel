@@ -1,0 +1,290 @@
+type FieldPosition {
+    step: u64,
+    column: u64,
+}
+
+type FieldShape =
+    Product
+    | Optional(presence: bool)
+    | Tagged(List[FieldPosition])
+    | OctetList
+    | Repeated
+    | JsonList(zero_width: bool)
+
+type FieldStep {
+    shape: FieldShape,
+    end: FieldPosition,
+}
+
+type FieldLayout {
+    leaves: List[Leaf],
+    steps: List[FieldStep],
+}
+
+fn position(l: FieldLayout) -> FieldPosition {
+    FieldPosition(step: list.len(l.steps), column: list.len(l.leaves))
+}
+
+fn atom_shape(s: description.Scalar) -> (String, Kind, String) {
+    match s {
+        Bool => ("bool", Bool, "boolean"),
+        Char => ("char", Text, "utf8"),
+        U8 => ("u8", Uint(8), "unsigned"),
+        U16 => ("u16", Uint(16), "unsigned"),
+        U32 => ("u32", Uint(32), "unsigned"),
+        U64 => ("u64", Uint(64), "unsigned"),
+        I8 => ("i8", Int(8), "signed"),
+        I16 => ("i16", Int(16), "signed"),
+        I32 => ("i32", Int(32), "signed"),
+        I64 => ("i64", Int(64), "signed"),
+        F32 => ("f32", Float, "float"),
+        F64 => ("f64", Double, "float"),
+        Str => ("String", Text, "utf8"),
+        Octets => ("Bytes", Blob, "bytes"),
+    }
+}
+
+fn field_text(d: description.Description, node: u32) -> String {
+    match description.shape(d, node) {
+        Leaf(s) => clone(atom_shape(s).0),
+        Record(..) | Sum(..) | Opaque(..) => description.path(d, node),
+        ListOf(item) => "List[\(field_text(d, item))]",
+        OptionOf(item) => "Option[\(field_text(d, item))]",
+        ResultOf(ok: a, err: b) => "Result[\(field_text(d, a)), \(field_text(d, b))]",
+        MapOf(k: k, v: v) => "Map[\(field_text(d, k)), \(field_text(d, v))]",
+        TupleOf(r) => {
+            let mut out = "("
+            for i in 0u32 .. r.len {
+                if i != 0 {
+                    string.push(mut out, ", ")
+                }
+                string.push(mut out, field_text(d, description.field(d, r.start + i).node))
+            }
+            string.push(mut out, ")")
+            take out
+        },
+        ArrayOf(item: item, count: n) => {
+            if n == 0 {
+                return "Inline[(), 0]"
+            }
+            let name = field_text(d, item)
+            if n == 1 {
+                return "Inline[\(name), 1]"
+            }
+            let mut out = "(\(name)"
+            for _ in 1u64 .. n {
+                string.push(mut out, ", \(name)")
+            }
+            string.push(mut out, ")")
+            take out
+        },
+        Unit => "()",
+        FrozenOctets | BoxOf(..) | Undescribed => "Bytes",
+    }
+}
+
+fn field_label(d: description.Description, node: u32, nominal: Option[String]) -> String {
+    match nominal {
+        Some(name) => clone(name),
+        None => field_text(d, node),
+    }
+}
+
+fn field_present(d: description.Description, node: u32) -> bool {
+    match description.shape(d, node) {
+        OptionOf(..)
+            | ResultOf(..)
+            | ArrayOf(..)
+            | TupleOf(..)
+            | Record(..)
+            | Sum(..)
+            | Opaque(..) => true,
+        Unit | Leaf(..) | FrozenOctets | ListOf(..) | MapOf(..) | BoxOf(..) | Undescribed => false,
+    }
+}
+
+fn empty_item(d: description.Description, node: u32) -> bool {
+    match description.shape(d, node) {
+        Unit => true,
+        TupleOf(r) | Record(r) => {
+            for i in 0u32 .. r.len {
+                if !empty_item(d, description.field(d, r.start + i).node) {
+                    return false
+                }
+            }
+            true
+        },
+        Opaque(representation: Some(item)) => empty_item(d, item),
+        ArrayOf(item: item, count: n) => n == 0 || empty_item(d, item),
+        Opaque(representation: None)
+            | Sum(..)
+            | ResultOf(..)
+            | OptionOf(..)
+            | Leaf(..)
+            | ListOf(..)
+            | MapOf(..)
+            | BoxOf(..)
+            | FrozenOctets
+            | Undescribed => false,
+    }
+}
+
+fn add_field_leaf(
+    mut l: FieldLayout,
+    path: String,
+    take shown: String,
+    kind: Kind,
+    take encoding: String,
+    nullable: bool,
+) {
+    list.push(
+        mut l.leaves,
+        Leaf(path: leaf_name(path), type_text: take shown, encoding: take encoding, kind, nullable),
+    )
+}
+
+fn expand_members(
+    mut l: FieldLayout,
+    d: description.Description,
+    fields: description.Rows,
+    path: String,
+    nullable: bool,
+) -> Result[(), Fault] {
+    for i in 0u32 .. fields.len {
+        let f = description.field(d, fields.start + i)
+        let name = if string.is_empty(f.name) {
+            "\(i)"
+        } else {
+            clone(f.name)
+        }
+        expand_field(mut l, d, f.node, child(path, name), nullable, None)?
+    }
+    Ok(())
+}
+
+fn expand_field(
+    mut l: FieldLayout,
+    d: description.Description,
+    node: u32,
+    path: String,
+    nullable: bool,
+    nominal: Option[String],
+) -> Result[(), Fault] {
+    let shape = description.shape(d, node)
+    if let Leaf(s) = shape {
+        let (name, kind, encoding) = atom_shape(s)
+        let shown = match nominal {
+            Some(n) => clone(n),
+            None => clone(name)
+        }
+        add_field_leaf(mut l, path, take shown, kind, take encoding, nullable)
+        if s == Octets {
+            let end = FieldPosition(step: list.len(l.steps) + 1, column: list.len(l.leaves))
+            list.push(mut l.steps, FieldStep(shape: OctetList, end))
+        }
+        return Ok(())
+    }
+    let index = list.len(l.steps)
+    let start = position(l)
+    list.push(mut l.steps, FieldStep(shape: Product, end: start))
+    let form = match shape {
+        Record(r) | TupleOf(r) => {
+            expand_members(mut l, d, r, path, nullable)?
+            Product
+        },
+        Opaque(representation: Some(item)) => {
+            expand_field(mut l, d, item, path, nullable, Some(field_label(d, node, nominal)))?
+            Product
+        },
+        OptionOf(item) => {
+            let present = field_present(d, item)
+            if present {
+                add_field_leaf(
+                    mut l,
+                    child(path, "$present"),
+                    field_label(d, node, nominal),
+                    Bool,
+                    "presence",
+                    true,
+                )
+            }
+            let inner = if let OptionOf(_) = description.shape(d, item) {
+                child(path, "Some")
+            } else {
+                clone(path)
+            }
+            expand_field(mut l, d, item, inner, true, None)?
+            Optional(presence: present)
+        },
+        Sum(r) => {
+            add_field_leaf(
+                mut l,
+                child(path, "$tag"),
+                field_label(d, node, nominal),
+                Text,
+                "tag",
+                nullable,
+            )
+            let mut arms: List[FieldPosition] = list.new()
+            for i in 0u32 .. r.len {
+                list.push(mut arms, position(l))
+                let v = description.variant(d, r.start + i)
+                expand_members(mut l, d, v.fields, child(path, v.name), true)?
+            }
+            Tagged(take arms)
+        },
+        ResultOf(ok: a, err: b) => {
+            add_field_leaf(
+                mut l,
+                child(path, "$tag"),
+                field_label(d, node, nominal),
+                Text,
+                "tag",
+                nullable,
+            )
+            let ok = position(l)
+            expand_field(mut l, d, a, child(path, "Ok.0"), true, None)?
+            let err = position(l)
+            expand_field(mut l, d, b, child(path, "Error.0"), true, None)?
+            Tagged([ok, err])
+        },
+        ArrayOf(item: item, count: n) => {
+            for i in 0u64 .. n {
+                expand_field(mut l, d, item, child(path, "\(i)"), nullable, None)?
+            }
+            Repeated
+        },
+        ListOf(item) => {
+            let shown = field_label(d, node, nominal)
+            add_field_leaf(mut l, path, take shown, Text, "json", nullable)
+            JsonList(zero_width: empty_item(d, item))
+        },
+        Unit
+            | MapOf(..)
+            | FrozenOctets
+            | BoxOf(..)
+            | Opaque(representation: None)
+            | Undescribed
+            | Leaf(..) => return Error(Shape("unsupported structural field")),
+    }
+    let end = position(l)
+    l.steps[index] = FieldStep(shape: take form, end)
+    Ok(())
+}
+
+fn field_layout[T]() -> Result[FieldLayout, Fault] {
+    let d = description.of::[T]()
+    for i in 0u32 .. description.nodes(d) {
+        if let Unit
+            | MapOf(..)
+            | FrozenOctets
+            | BoxOf(..)
+            | Opaque(representation: None)
+            | Undescribed = description.shape(d, i) {
+            return Error(Shape("unsupported structural field"))
+        }
+    }
+    let mut l = FieldLayout(leaves: list.new(), steps: list.new())
+    expand_field(mut l, d, 0, "", false, None)?
+    Ok(take l)
+}

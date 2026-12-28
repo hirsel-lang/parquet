@@ -1,0 +1,336 @@
+type FieldCursor {
+    step: u64,
+    column: u64,
+    added: u64,
+}
+
+fn advance_field(mut cur: FieldCursor, n: u64) {
+    cur.added += n
+    cur.column += 1
+}
+
+fn skip_fields(mut cols: List[ColData], mut cur: FieldCursor, to: FieldPosition) {
+    while cur.column < to.column {
+        col_push_null(mut cols[cur.column])
+        advance_field(mut cur, 1)
+    }
+    cur.step = to.step
+}
+
+fn field_text_push(mut col: ColData, nullable: bool, text: String) -> Result[u64, Fault] {
+    let n = string.byte_len(text)
+    if n > 0xffffffff {
+        return Error(count_overflow())
+    }
+    if n > 0x7fffff00 {
+        fail("Parquet byte value exceeds V1 page size")
+    }
+    col_push_var(mut col, nullable, string.as_bytes(text))
+    Ok(n + 4)
+}
+
+fn field_bytes_push[T: readable](mut col: ColData, nullable: bool, x: T) -> Result[u64, Fault] {
+    if let ColVar(mut data, mut offsets, mut valid, _, mut rows) = col {
+        let start = list.len(data)
+        for i in structure.items::[T](x) {
+            list.push(mut data, field_octet::[i.Type](i.value))
+        }
+        let n = list.len(data) - start
+        if n > 0xffffffff {
+            list.truncate(mut data, start)
+            return Error(count_overflow())
+        }
+        if n > 0x7fffff00 {
+            fail("Parquet byte value exceeds V1 page size")
+        }
+        if nullable {
+            list.push(mut valid, 1u8)
+        }
+        list.push(mut offsets, list.len(data))
+        rows += 1
+        Ok(n + 4)
+    } else {
+        fail("expected byte column")
+    }
+}
+
+fn write_field[T: readable](
+    mut cols: List[ColData],
+    steps: List[FieldStep],
+    mut cur: FieldCursor,
+    x: T,
+    nullable: bool,
+) -> Result[(), Fault] {
+    for s in structure.scalar::[T, bool]() {
+        col_push_bool(mut cols[cur.column], nullable, s.get(x))
+        advance_field(mut cur, 1)
+        return Ok(())
+    }
+    for s in structure.scalar::[T, char]() {
+        let n = col_push_char(mut cols[cur.column], nullable, s.get(x))
+        advance_field(mut cur, n)
+        return Ok(())
+    }
+    for s in structure.scalar::[T, String]() {
+        let n = field_text_push(mut cols[cur.column], nullable, s.get(x))?
+        advance_field(mut cur, n)
+        return Ok(())
+    }
+    for s in structure.scalar::[T, u8]() {
+        col_push_32(mut cols[cur.column], nullable, int.widen(s.get(x)))
+        advance_field(mut cur, 4)
+        return Ok(())
+    }
+    for s in structure.scalar::[T, u16]() {
+        col_push_32(mut cols[cur.column], nullable, int.widen(s.get(x)))
+        advance_field(mut cur, 4)
+        return Ok(())
+    }
+    for s in structure.scalar::[T, u32]() {
+        col_push_32(mut cols[cur.column], nullable, s.get(x))
+        advance_field(mut cur, 4)
+        return Ok(())
+    }
+    for s in structure.scalar::[T, u64]() {
+        col_push_64(mut cols[cur.column], nullable, s.get(x))
+        advance_field(mut cur, 8)
+        return Ok(())
+    }
+    for s in structure.scalar::[T, i8]() {
+        let v: i32 = int.widen(s.get(x))
+        col_push_32(mut cols[cur.column], nullable, int.truncate(v))
+        advance_field(mut cur, 4)
+        return Ok(())
+    }
+    for s in structure.scalar::[T, i16]() {
+        let v: i32 = int.widen(s.get(x))
+        col_push_32(mut cols[cur.column], nullable, int.truncate(v))
+        advance_field(mut cur, 4)
+        return Ok(())
+    }
+    for s in structure.scalar::[T, i32]() {
+        col_push_32(mut cols[cur.column], nullable, int.truncate(s.get(x)))
+        advance_field(mut cur, 4)
+        return Ok(())
+    }
+    for s in structure.scalar::[T, i64]() {
+        col_push_64(mut cols[cur.column], nullable, int.truncate(s.get(x)))
+        advance_field(mut cur, 8)
+        return Ok(())
+    }
+    for s in structure.scalar::[T, f32]() {
+        col_push_32(mut cols[cur.column], nullable, float.to_bits32(s.get(x)))
+        advance_field(mut cur, 4)
+        return Ok(())
+    }
+    for s in structure.scalar::[T, f64]() {
+        col_push_64(mut cols[cur.column], nullable, float.to_bits64(s.get(x)))
+        advance_field(mut cur, 8)
+        return Ok(())
+    }
+    let index = cur.step
+    cur.step += 1
+    for v in structure.cases::[T](x) {
+        let mut optional = nullable
+        if let Optional(presence: present) = steps[index].shape {
+            if v.index == 0 {
+                skip_fields(mut cols, mut cur, steps[index].end)
+                return Ok(())
+            }
+            if present {
+                col_push_bool(mut cols[cur.column], true, true)
+                advance_field(mut cur, 1)
+            }
+            optional = true
+        } else if let Tagged(arms) = steps[index].shape {
+            let n = field_text_push(mut cols[cur.column], nullable, v.name)?
+            advance_field(mut cur, n)
+            skip_fields(mut cols, mut cur, arms[int.widen(v.index)])
+            optional = true
+        }
+        for f in v.fields() {
+            write_field::[f.Type](mut cols, steps, mut cur, f.get(x), optional)?
+        }
+        if let Tagged(_) = steps[index].shape {
+            skip_fields(mut cols, mut cur, steps[index].end)
+        }
+        return Ok(())
+    }
+    match steps[index].shape {
+        Repeated => {
+            for i in structure.items::[T](x) {
+                write_field::[i.Type](mut cols, steps, mut cur, i.value, nullable)?
+            }
+        },
+        OctetList => {
+            let n = field_bytes_push(mut cols[cur.column], nullable, x)?
+            advance_field(mut cur, n)
+        },
+        JsonList(zero_width: empty) => {
+            if empty {
+                return Error(count_overflow())
+            }
+            let mut out = std.json.builder()
+            json_sequence(x, 0, mut out)?
+            let text = std.json.finish_builder(take out)
+            let n = field_text_push(mut cols[cur.column], nullable, text)?
+            advance_field(mut cur, n)
+        },
+        Product | Optional(..) | Tagged(..) => return Error(Decode),
+    }
+    Ok(())
+}
+
+fn undo_valid(mut valid: Bytes, mut nulls: u64, mut rows: u64) -> bool {
+    rows -= 1
+    if let Some(0) = list.pop(mut valid) {
+        nulls -= 1
+        return false
+    }
+    true
+}
+
+fn undo_field(mut c: ColData) {
+    match c {
+        ColBool(mut vals, mut valid, mut nulls, mut rows) => {
+            if undo_valid(mut valid, mut nulls, mut rows) {
+                let _ = list.pop(mut vals)
+            }
+        },
+        ColFixed32(mut vals, mut valid, mut nulls, mut rows) => {
+            if undo_valid(mut valid, mut nulls, mut rows) {
+                let _ = list.pop(mut vals)
+            }
+        },
+        ColFixed64(mut vals, mut valid, mut nulls, mut rows) => {
+            if undo_valid(mut valid, mut nulls, mut rows) {
+                let _ = list.pop(mut vals)
+            }
+        },
+        ColVar(mut data, mut offsets, mut valid, mut nulls, mut rows) => {
+            if undo_valid(mut valid, mut nulls, mut rows) {
+                let _ = list.pop(mut offsets)
+                list.truncate(mut data, offsets[list.len(offsets) - 1])
+            }
+        },
+    }
+}
+
+fn write_fields[T: readable](
+    mut cols: List[ColData],
+    steps: List[FieldStep],
+    x: T,
+) -> Result[u64, Fault] {
+    let mut cur = FieldCursor(step: 0, column: 0, added: 0)
+    if let Error(take fault) = write_field(mut cols, steps, mut cur, x, false) {
+        for i in 0u64 .. cur.column {
+            undo_field(mut cols[i])
+        }
+        return Error(take fault)
+    }
+    if cur.column != list.len(cols) || cur.step != list.len(steps) {
+        fail("field layout mismatch")
+    }
+    Ok(cur.added)
+}
+
+type FieldTable[T] {
+    writer: Writer,
+    steps: List[FieldStep],
+}
+
+fn field_table[T: readable](
+    compression: Compression,
+    group_rows: u64,
+) -> Result[FieldTable[T], Fault] {
+    let l = field_layout::[T]()?
+    let w = writer(leaf_columns(l.leaves), compression, group_rows) ?=> |e| Rejected(e)
+    let FieldLayout(leaves: _, steps) = take l
+    Ok(FieldTable(writer: take w, steps: take steps))
+}
+
+fn append_fields[T: readable](mut w: Writer, steps: List[FieldStep], x: T) -> Result[(), Fault] {
+    let n = write_fields(mut w.cols, steps, x)?
+    w.pending_bytes += n
+    w.pending_rows += 1
+    w.total_rows += 1
+    if w.pending_rows == w.group_rows {
+        finish_group(mut w)
+    }
+    Ok(())
+}
+
+fn field_append[T: readable](mut t: FieldTable[T], x: T) -> Result[(), Fault] {
+    append_fields(mut t.writer, t.steps, x)
+}
+
+type ParallelFieldTable[T] {
+    writer: ParallelWriter,
+    steps: List[FieldStep],
+}
+
+fn field_table_parallel[T: readable](
+    tasks: Tasks,
+    workers: u64,
+    compression: Compression,
+    group_rows: u64,
+) -> Result[ParallelFieldTable[T], Fault] waits {
+    let l = field_layout::[T]()?
+    let w = writer_parallel(tasks, leaf_columns(l.leaves), compression, group_rows, workers)
+        ?=> |e| Rejected(e)
+    let FieldLayout(leaves: _, steps) = take l
+    Ok(ParallelFieldTable(writer: take w, steps: take steps))
+}
+
+fn field_append_parallel[T: readable](
+    mut t: ParallelFieldTable[T],
+    x: T,
+) -> Result[(), Fault] waits {
+    if let Some(mut sw) = t.writer.serial_fallback {
+        return append_fields(mut sw, t.steps, x)
+    }
+    let n = write_fields(mut t.writer.cols, t.steps, x)?
+    t.writer.pending_bytes += n
+    t.writer.pending_rows += 1
+    t.writer.total_rows += 1
+    if t.writer.pending_rows == t.writer.group_rows {
+        submit_group_parallel(mut t.writer)
+    }
+    Ok(())
+}
+
+fn write_field_groups_parallel[T: readable, C: shareable + cross](
+    tasks: Tasks,
+    workers: u64,
+    groups: u64,
+    compression: Compression,
+    group_rows: u64,
+    notes: List[(String, String)],
+    take ctx: C,
+    fill: fn(u64, C, scoped fn(T) -> Result[(), Fault]) -> Result[(), Fault],
+    emit: scoped fn(Bytes) -> Result[(), Fault] waits,
+) -> Result[u64, Fault] waits {
+    let l = field_layout::[T]()?
+    generate_groups::[T, C, List[FieldStep]](
+        tasks,
+        workers,
+        groups,
+        compression,
+        group_rows,
+        notes,
+        take ctx,
+        fill,
+        emit,
+        leaf_columns(l.leaves),
+        fn(c: Compression, n: u64) -> Result[GroupEncoder[T, List[FieldStep]], Fault] {
+            let FieldTable(writer, steps) = field_table::[T](c, n)?
+            Ok(GroupEncoder(
+                writer: take writer,
+                state: take steps,
+                push: fn(mut w: Writer, mut steps: List[FieldStep], x: T) -> Result[(), Fault] {
+                    append_fields(mut w, steps, x)
+                },
+            ))
+        },
+    )
+}
