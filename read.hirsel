@@ -1152,19 +1152,6 @@ fn fetched[C: shareable + cross](src: ChunkSource[C]) -> View[Bytes] in src {
     }
 }
 
-// Lets go of a buffer that a larger page of an earlier chunk needed. The next chunk has `stored`
-// bytes, and the workers of a pool together would keep many such buffers.
-fn trim_source[C: shareable + cross](mut src: ChunkSource[C], stored: u64) {
-    match src {
-        InBuffer(_) => (),
-        InRanges(_, _, mut buf) => {
-            if list.capacity(buf) > order.max(stored, 2 * LOAD_BYTES) {
-                buf = list.new()
-            }
-        },
-    }
-}
-
 // What to load of a chunk at a time, unless a page needs more.
 const LOAD_BYTES: u64 = 131072
 
@@ -1185,7 +1172,6 @@ fn decode_source_chunk[C: shareable + cross](
     page_stats: Option[List[PageStatsEntry]],
     materialize_col: bool,
 ) -> Result[(ColBuf, bool), Fault] waits {
-    trim_source(mut src, s.raw_len)
     let mut part = new_column_part()
     let mut done = 0u64
     let mut window = match src {
