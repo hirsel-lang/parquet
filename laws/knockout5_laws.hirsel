@@ -1980,6 +1980,77 @@ fn disjoint_projection_reads_single_spans_in_projection_order(
     Ok(())
 }
 
+// A pool outlives its calls, so whatever a worker still holds of a call's arguments after its last
+// answer stays charged to the caller. The schema is wide to give the workers much else to drop.
+@test
+fn a_returned_pool_call_leaves_none_of_its_arguments_held(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (take schema, take cols) = k5_make_wide_table(800, 64)
+    let data = write_columns(clone(schema), Uncompressed, 64, [], cols) ?=> |_| "write"
+    let f = open(data, limits()) ?=> |_| "open"
+    let some = Query(columns: None, groups: None, filter: Some(Ge("i_0", Signed(-480))))
+    let plans = [plan(f, everything()) ?=> |_| "plan all", plan(f, some) ?=> |_| "plan filtered"]
+    let mut folds = open_fold_pool_parallel::[Bytes, K5MorselAcc](tasks, 4) ?=> |_| "open folds"
+    let mut held = ""
+    for round in 0u64 .. 40 {
+        let free = probe_available_bytes()
+        let got = pool_fold_morsels_io_parallel(
+            mut folds,
+            f,
+            plans[round % 2],
+            limits(),
+            clone(data),
+            k5_load_range,
+            k5_fold_morsel_step,
+        )
+        let ok = result.is_ok(got)
+        let _ = take got
+        let left = probe_available_bytes()
+        if !ok || left < free {
+            held = "fold \(round): ok \(ok), \(free) bytes free before, \(left) after"
+            break
+        }
+    }
+    close_fold_pool_parallel(take folds)
+    if held != "" {
+        return Error(take held)
+    }
+    let mut writes = open_parquet_pool_parallel(tasks, 4) ?=> |_| "open writes"
+    for round in 0u64 .. 60 {
+        let free = probe_available_bytes()
+        let none = scoped fn(_: Bytes) -> Result[(), Fault] waits {
+            Ok(())
+        }
+        let got = if round % 3 == 2 {
+            let batch = share_columns(clone(schema), clone(cols)) ?=> |_| "share"
+            pool_write_columns_shared_parallel(mut writes, batch, Uncompressed, 64, [], none)
+        } else {
+            pool_transcode_shared_parallel(
+                mut writes,
+                f,
+                plans[round % 3],
+                shared.new(clone(data)),
+                Uncompressed,
+                [],
+                limits(),
+                none,
+            )
+        }
+        let ok = result.is_ok(got)
+        let left = probe_available_bytes()
+        if !ok || left < free {
+            held = "write \(round): ok \(ok), \(free) bytes free before, \(left) after"
+            break
+        }
+    }
+    close_parquet_pool_parallel(take writes)
+    if held != "" {
+        return Error(take held)
+    }
+    Ok(())
+}
+
 @test
 fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[(), String] waits {
     // Regime A: Multi-RG (10 RGs x 8 cols)
