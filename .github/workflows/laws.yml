@@ -168,4 +168,8 @@ jobs:
           ./check-consumer
           hirsel audit . --frozen --json > audit.json
           cd ..
+          # The pinned consumer policy predates this package's major-3 cutover.
+          # Keep its dependency-policy assertions while applying the version
+          # migration to the checked-out policy source.
+          find ci-testing/tools/consumer -type f -name '*.hirsel' -exec sed -i 's/hirsel.ai\/parquet@2/hirsel.ai\/parquet@3/g' {} +
           hirsel run ci-testing/tools/consumer --frozen --dir consumer -- parquet

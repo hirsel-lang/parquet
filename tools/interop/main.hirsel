@@ -131,9 +131,9 @@ fn zstd_level(level: u64) -> Bytes {
     parquet.finish(take w)
 }
 
-type Size: codec = Small | Crate(u16, u16) | Custom(String)
+pub type Size: codec + readable + buildable = Small | Crate(u16, u16) | Custom(String)
 
-type Shipment: codec {
+pub type Shipment: codec + readable + buildable {
     id: u64,
     weight: f32,
     label: String,
@@ -188,7 +188,7 @@ fn typed_fixture() -> Result[Bytes, parquet.Fault] {
     Ok(take out)
 }
 
-type Foreign: codec {
+pub type Foreign: codec + readable + buildable {
     id: u64,
     small: Option[i16],
     tiny: u8,
