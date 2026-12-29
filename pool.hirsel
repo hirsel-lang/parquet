@@ -242,7 +242,7 @@ fn stage_group_shard_ref(
     for k in 0u64 .. width {
         if k >= col_lo && k < col_hi {
             let info = g.chunks[p.decode[k]]
-            let pos = span_index_at(span_idx, info.offset, info.length)?
+            let pos = chunk_at(span_idx, info)?
             list.push(mut chunk_meta, info.codec)
             list.push(mut chunk_meta, info.values)
             list.push(mut chunk_meta, info.offset)
@@ -518,7 +518,7 @@ fn transcode_serial_stream(
             for k in 0u64 .. proj_count {
                 let fi = p.columns[k]
                 let info = g.chunks[fi]
-                let pos = span_index_at(span_idx, info.offset, info.length)?
+                let pos = chunk_at(span_idx, info)?
                 let raw_view = list.slice(data, pos, pos + info.length)
                 let kind = readable(f, fi)?
                 let cb = decode_chunk_buf(
@@ -621,7 +621,7 @@ fn transcode_io_serial_stream(
             for k in 0u64 .. proj_count {
                 let fi = p.columns[k]
                 let info = g.chunks[fi]
-                let pos = span_index_at(span_idx, info.offset, info.length)?
+                let pos = chunk_at(span_idx, info)?
                 let raw_view = list.slice(raw, pos, pos + info.length)
                 let kind = readable(f, fi)?
                 let cb = decode_chunk_buf(

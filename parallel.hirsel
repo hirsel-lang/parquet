@@ -2522,7 +2522,7 @@ fn stage_group_ref(
     let mut idx_spans: List[u64] = list.with_capacity(width * 4)
     for i in p.decode {
         let info = g.chunks[i]
-        let pos = span_index_at(span_idx, info.offset, info.length)?
+        let pos = chunk_at(span_idx, info)?
         list.push(mut chunk_meta, info.codec)
         list.push(mut chunk_meta, info.values)
         list.push(mut chunk_meta, info.offset)
@@ -2597,7 +2597,7 @@ fn stage_group_inline(
     let mut src_col_idx: List[(u64, u64)] = list.with_capacity(width)
     for i in p.decode {
         let info = g.chunks[i]
-        let pos = span_index_at(span_idx, info.offset, info.length)?
+        let pos = chunk_at(span_idx, info)?
         list.push(mut src_pos, pos)
         total += info.length
         let oi = match info.offset_index {

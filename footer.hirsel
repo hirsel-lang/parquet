@@ -209,6 +209,14 @@ fn span_index_at(idx: SpanIndex, offset: u64, length: u64) -> Result[u64, Fault]
     Error(MissingRange(offset, length))
 }
 
+/// Where a chunk's bytes begin in the mapped data. An empty chunk has none to map.
+fn chunk_at(idx: SpanIndex, c: ChunkInfo) -> Result[u64, Fault] {
+    if c.length == 0 {
+        return Ok(0)
+    }
+    span_index_at(idx, c.offset, c.length)
+}
+
 fn check_spans(size: u64, data: Bytes, spans: Spans) -> Result[(), Fault] {
     let _ = build_span_index(size, list.len(data), spans)?
     Ok(())
@@ -1060,10 +1068,14 @@ fn parse_footer(size: u64, footer_at: u64, meta: Bytes, l: Limits) -> Result[Fil
                 Some(d) if d >= 4 && (d < data_at || c.values == 0) => d,
                 Some(_) => return Error(corrupt("dictionary offset")),
             }
-            if offset < 4
-                || offset > footer_at
-                || c.stored > footer_at - offset
-                || (c.values > 0 && data_at - offset >= c.stored) {
+            // An empty chunk without pages stands nowhere: some writers give it offset zero.
+            if (c.values > 0 || c.stored > 0)
+                && (
+                    offset < 4
+                        || offset > footer_at
+                        || c.stored > footer_at - offset
+                        || (c.values > 0 && data_at - offset >= c.stored)
+                ) {
                 return Error(corrupt("column chunk range"))
             }
             if c.values < g.rows || (!paths[i].repeated && c.values != g.rows) {

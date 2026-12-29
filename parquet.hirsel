@@ -1154,7 +1154,7 @@ pub fn transcode(
         for k in 0u64 .. nc {
             let fi = p.columns[k]
             let info = rg.chunks[fi]
-            let pos = span_index_at(span_idx, info.offset, info.length)?
+            let pos = chunk_at(span_idx, info)?
             let raw_view = list.slice(data, pos, pos + info.length)
             let cb = decode_chunk_buf(
                 raw_view,

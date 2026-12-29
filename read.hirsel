@@ -781,6 +781,9 @@ fn checked_ranges(f: File, p: Plan, n: u64, l: Limits) -> Result[Ranges, Fault] 
         if c.length > l.chunk_bytes {
             return Error(Over("chunk_bytes"))
         }
+        if c.length == 0 && c.values == 0 {
+            continue
+        }
         if c.offset < 4 || c.offset > f.size || c.length > f.size - c.offset {
             return Error(corrupt("column chunk range"))
         }
@@ -1444,7 +1447,7 @@ fn decode_staged_with_index(
     let mut names: List[String] = list.with_capacity(width)
     for i in p.decode {
         let info = g.chunks[i]
-        let pos = span_index_at(span_idx, info.offset, info.length)?
+        let pos = chunk_at(span_idx, info)?
         let (off_idx_off, off_idx_len) = match info.offset_index {
             Some((ioff, ilen)) => match span_index_at(span_idx, ioff, ilen) {
                 Ok(p0) => (p0, ilen),

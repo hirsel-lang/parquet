@@ -446,6 +446,11 @@ def generate(root):
     for name, options in foreign_variants():
         pq.write_table(table, out / f"{name}.parquet", **options)
         names.append(f"{name}.parquet")
+    # PyArrow gives the chunks of an empty group no page and offset zero.
+    with pq.ParquetWriter(out / "arrow-empty-group.parquet", table.schema, use_dictionary=False) as writer:
+        for part in (table[:GROUP], table[:0], table[GROUP:]):
+            writer.write_table(part)
+    names.append("arrow-empty-group.parquet")
     connection = duckdb.connect()
     connection.execute("SET TimeZone = 'UTC'")
     connection.register("source", table)
@@ -496,7 +501,7 @@ REQUIRED_IN_FOREIGN = ("id", "tiny", "score", "at", "big")
 def check_foreign(root):
     out = root / "foreign"
     names = out.joinpath("list.txt").read_text().split()
-    assert len(names) == 21, names
+    assert len(names) == 22, names
     for name in names:
         path = out / name
         assert not root.joinpath(f"dump-{name}.refused").exists(), f"Hirsel refused {name}"
