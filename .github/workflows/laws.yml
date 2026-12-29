@@ -151,7 +151,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hirsel-lang/testing
-          ref: f0a92eadf2a96d309d30ddfdfb11a39955874bc4
+          ref: 7c5263b6c0ca8f61b3df9289f88886d0157bd1bb
           path: ci-testing
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
@@ -169,8 +169,4 @@ jobs:
           ./check-consumer
           hirsel audit . --frozen --json > audit.json
           cd ..
-          # The pinned consumer policy predates this package's major-3 cutover.
-          # Keep its dependency-policy assertions while applying the version
-          # migration to the checked-out policy source.
-          find ci-testing/tools/consumer -type f -name '*.hirsel' -exec sed -i 's/hirsel.ai\/parquet@2/hirsel.ai\/parquet@3/g' {} +
           hirsel run ci-testing/tools/consumer --frozen --dir consumer -- parquet
