@@ -1033,238 +1033,6 @@ fn extract_256(w0: u64, w1: u64, w2: u64, w3: u64, bit: u64, width: u64, mask: u
 
 fn unpack_literal_tail(b: Bytes, p: u64, width: u64, mask: u64) -> Simd[u32, 8] noalloc {
     match width {
-        1 => {
-            let x: u32 = int.widen(b[p])
-            simd
-                .from([
-                x & 1u32,
-                (x >> 1) & 1u32,
-                (x >> 2) & 1u32,
-                (x >> 3) & 1u32,
-                (x >> 4) & 1u32,
-                (x >> 5) & 1u32,
-                (x >> 6) & 1u32,
-                (x >> 7) & 1u32,
-            ])
-        },
-        2 => {
-            let w16: u16 = list.word_le(b, p)
-            let x: u32 = int.widen(w16)
-            simd
-                .from([
-                x & 3u32,
-                (x >> 2) & 3u32,
-                (x >> 4) & 3u32,
-                (x >> 6) & 3u32,
-                (x >> 8) & 3u32,
-                (x >> 10) & 3u32,
-                (x >> 12) & 3u32,
-                (x >> 14) & 3u32,
-            ])
-        },
-        3 => {
-            let lo16: u16 = list.word_le(b, p)
-            let x: u32 = int.widen(lo16) | (int.widen(b[p + 2]) << 16)
-            simd
-                .from([
-                x & 7u32,
-                (x >> 3) & 7u32,
-                (x >> 6) & 7u32,
-                (x >> 9) & 7u32,
-                (x >> 12) & 7u32,
-                (x >> 15) & 7u32,
-                (x >> 18) & 7u32,
-                (x >> 21) & 7u32,
-            ])
-        },
-        5 => {
-            let lo32: u32 = list.word_le(b, p)
-            let hi32: u32 = list.word_le(b, p + 1)
-            let w: u64 = int.widen(lo32) | (int.widen(hi32) << 8)
-            simd
-                .from([
-                int.narrow(w & 0x1fu64),
-                int.narrow((w >> 5) & 0x1fu64),
-                int.narrow((w >> 10) & 0x1fu64),
-                int.narrow((w >> 15) & 0x1fu64),
-                int.narrow((w >> 20) & 0x1fu64),
-                int.narrow((w >> 25) & 0x1fu64),
-                int.narrow((w >> 30) & 0x1fu64),
-                int.narrow((w >> 35) & 0x1fu64),
-            ])
-        },
-        6 => {
-            let lo32: u32 = list.word_le(b, p)
-            let hi32: u32 = list.word_le(b, p + 2)
-            let w: u64 = int.widen(lo32) | (int.widen(hi32) << 16)
-            simd
-                .from([
-                int.narrow(w & 0x3fu64),
-                int.narrow((w >> 6) & 0x3fu64),
-                int.narrow((w >> 12) & 0x3fu64),
-                int.narrow((w >> 18) & 0x3fu64),
-                int.narrow((w >> 24) & 0x3fu64),
-                int.narrow((w >> 30) & 0x3fu64),
-                int.narrow((w >> 36) & 0x3fu64),
-                int.narrow((w >> 42) & 0x3fu64),
-            ])
-        },
-        7 => {
-            let lo32: u32 = list.word_le(b, p)
-            let hi32: u32 = list.word_le(b, p + 3)
-            let w: u64 = int.widen(lo32) | (int.widen(hi32) << 24)
-            simd
-                .from([
-                int.narrow(w & 0x7fu64),
-                int.narrow((w >> 7) & 0x7fu64),
-                int.narrow((w >> 14) & 0x7fu64),
-                int.narrow((w >> 21) & 0x7fu64),
-                int.narrow((w >> 28) & 0x7fu64),
-                int.narrow((w >> 35) & 0x7fu64),
-                int.narrow((w >> 42) & 0x7fu64),
-                int.narrow((w >> 49) & 0x7fu64),
-            ])
-        },
-        8 => {
-            let w: u64 = list.word_le(b, p)
-            simd
-                .from([
-                int.narrow(w & 0xffu64),
-                int.narrow((w >> 8) & 0xffu64),
-                int.narrow((w >> 16) & 0xffu64),
-                int.narrow((w >> 24) & 0xffu64),
-                int.narrow((w >> 32) & 0xffu64),
-                int.narrow((w >> 40) & 0xffu64),
-                int.narrow((w >> 48) & 0xffu64),
-                int.narrow((w >> 56) & 0xffu64),
-            ])
-        },
-        9 => {
-            let lo: u64 = list.word_le(b, p)
-            let hi: u64 = int.widen(b[p + 8])
-            simd
-                .from([
-                int.narrow(lo & 0x1ffu64),
-                int.narrow((lo >> 9) & 0x1ffu64),
-                int.narrow((lo >> 18) & 0x1ffu64),
-                int.narrow((lo >> 27) & 0x1ffu64),
-                int.narrow((lo >> 36) & 0x1ffu64),
-                int.narrow((lo >> 45) & 0x1ffu64),
-                int.narrow((lo >> 54) & 0x1ffu64),
-                int.narrow(((lo >> 63) | (hi << 1)) & 0x1ffu64),
-            ])
-        },
-        10 => {
-            let lo: u64 = list.word_le(b, p)
-            let hi16: u16 = list.word_le(b, p + 8)
-            let hi: u64 = int.widen(hi16)
-            simd
-                .from([
-                int.narrow(lo & 0x3ffu64),
-                int.narrow((lo >> 10) & 0x3ffu64),
-                int.narrow((lo >> 20) & 0x3ffu64),
-                int.narrow((lo >> 30) & 0x3ffu64),
-                int.narrow((lo >> 40) & 0x3ffu64),
-                int.narrow((lo >> 50) & 0x3ffu64),
-                int.narrow(((lo >> 60) | (hi << 4)) & 0x3ffu64),
-                int.narrow((hi >> 6) & 0x3ffu64),
-            ])
-        },
-        11 => {
-            let lo: u64 = list.word_le(b, p)
-            let hi_raw: u64 = list.word_le(b, p + 3)
-            let hi: u64 = hi_raw >> 40
-            simd
-                .from([
-                int.narrow(lo & 0x7ffu64),
-                int.narrow((lo >> 11) & 0x7ffu64),
-                int.narrow((lo >> 22) & 0x7ffu64),
-                int.narrow((lo >> 33) & 0x7ffu64),
-                int.narrow((lo >> 44) & 0x7ffu64),
-                int.narrow(((lo >> 55) | (hi << 9)) & 0x7ffu64),
-                int.narrow((hi >> 2) & 0x7ffu64),
-                int.narrow((hi >> 13) & 0x7ffu64),
-            ])
-        },
-        12 => {
-            let lo: u64 = list.word_le(b, p)
-            let hi32: u32 = list.word_le(b, p + 8)
-            let hi: u64 = int.widen(hi32)
-            simd
-                .from([
-                int.narrow(lo & 0xfffu64),
-                int.narrow((lo >> 12) & 0xfffu64),
-                int.narrow((lo >> 24) & 0xfffu64),
-                int.narrow((lo >> 36) & 0xfffu64),
-                int.narrow((lo >> 48) & 0xfffu64),
-                int.narrow(((lo >> 60) | (hi << 4)) & 0xfffu64),
-                int.narrow((hi >> 8) & 0xfffu64),
-                int.narrow((hi >> 20) & 0xfffu64),
-            ])
-        },
-        13 => {
-            let lo: u64 = list.word_le(b, p)
-            let hi_raw: u64 = list.word_le(b, p + 5)
-            let hi: u64 = hi_raw >> 24
-            simd
-                .from([
-                int.narrow(lo & 0x1fffu64),
-                int.narrow((lo >> 13) & 0x1fffu64),
-                int.narrow((lo >> 26) & 0x1fffu64),
-                int.narrow((lo >> 39) & 0x1fffu64),
-                int.narrow(((lo >> 52) | (hi << 12)) & 0x1fffu64),
-                int.narrow((hi >> 1) & 0x1fffu64),
-                int.narrow((hi >> 14) & 0x1fffu64),
-                int.narrow((hi >> 27) & 0x1fffu64),
-            ])
-        },
-        14 => {
-            let lo: u64 = list.word_le(b, p)
-            let hi_raw: u64 = list.word_le(b, p + 6)
-            let hi: u64 = hi_raw >> 16
-            simd
-                .from([
-                int.narrow(lo & 0x3fffu64),
-                int.narrow((lo >> 14) & 0x3fffu64),
-                int.narrow((lo >> 28) & 0x3fffu64),
-                int.narrow((lo >> 42) & 0x3fffu64),
-                int.narrow(((lo >> 56) | (hi << 8)) & 0x3fffu64),
-                int.narrow((hi >> 6) & 0x3fffu64),
-                int.narrow((hi >> 20) & 0x3fffu64),
-                int.narrow((hi >> 34) & 0x3fffu64),
-            ])
-        },
-        15 => {
-            let lo: u64 = list.word_le(b, p)
-            let hi_raw: u64 = list.word_le(b, p + 7)
-            let hi: u64 = hi_raw >> 8
-            simd
-                .from([
-                int.narrow(lo & 0x7fffu64),
-                int.narrow((lo >> 15) & 0x7fffu64),
-                int.narrow((lo >> 30) & 0x7fffu64),
-                int.narrow((lo >> 45) & 0x7fffu64),
-                int.narrow(((lo >> 60) | (hi << 4)) & 0x7fffu64),
-                int.narrow((hi >> 11) & 0x7fffu64),
-                int.narrow((hi >> 26) & 0x7fffu64),
-                int.narrow((hi >> 41) & 0x7fffu64),
-            ])
-        },
-        16 => {
-            let lo: u64 = list.word_le(b, p)
-            let hi: u64 = list.word_le(b, p + 8)
-            simd
-                .from([
-                int.narrow(lo & 0xffffu64),
-                int.narrow((lo >> 16) & 0xffffu64),
-                int.narrow((lo >> 32) & 0xffffu64),
-                int.narrow((lo >> 48) & 0xffffu64),
-                int.narrow(hi & 0xffffu64),
-                int.narrow((hi >> 16) & 0xffffu64),
-                int.narrow((hi >> 32) & 0xffffu64),
-                int.narrow((hi >> 48) & 0xffffu64),
-            ])
-        },
         17 => {
             let w0: u64 = list.word_le(b, p)
             let w1: u64 = list.word_le(b, p + 8)
@@ -1402,46 +1170,82 @@ fn unpack_literal_tail(b: Bytes, p: u64, width: u64, mask: u64) -> Simd[u32, 8] 
     }
 }
 
-fn unpack_nibbles(
+// Where each of the eight values of one group starts, for the widths 0 through 16: the bytes that
+// hold value `i` go to lane `i`, and the multiplier lifts its first bit to bit 7 of the lane.
+const LANE_BYTES: Inline[u8, 544] = lane_bytes()
+
+const LANE_LIFT: Inline[u32, 136] = lane_lift()
+
+fn lane_bytes() -> Inline[u8, 544] noalloc {
+    let mut t: Inline[u8, 544] = [255; 544]
+    for width in 0u64 ..= 16 {
+        for i in 0u64 .. 8 {
+            for k in 0u64 .. 3 {
+                t[width * 32 + i * 4 + k] = int.narrow(i * width / 8 + k)
+            }
+        }
+    }
+    t
+}
+
+fn lane_lift() -> Inline[u32, 136] noalloc {
+    let mut t: Inline[u32, 136] = [0; 136]
+    for width in 0u64 ..= 16 {
+        for i in 0u64 .. 8 {
+            t[width * 8 + i] = int.narrow(128u64 >> (i * width % 8))
+        }
+    }
+    t
+}
+
+fn unpack_narrow(
     b: Bytes,
     at: u64,
+    width: u64,
     count: u64,
     dlen: u64,
     mut out: List[u32],
 ) -> Result[(), Fault] {
-    let mut p = at
-    let mut left = count
-    let limit: Simd[u32, 8] = simd.splat(int.truncate(dlen))
+    let pick: Simd[u8, 32] = inline.lanes(LANE_BYTES, width * 32)
+    let lift: Simd[u32, 8] = inline.lanes(LANE_LIFT, width * 8)
+    let mask: Simd[u32, 8] = simd.splat((1u32 << int.narrow(width)) - 1)
+    let mut high: Simd[u32, 8] = simd.splat(0)
+    // Whole groups with 16 readable bytes from their first.
+    let room = if width == 0 || list.len(b) - at < 16 {
+        0
+    } else {
+        (list.len(b) - at - 16) / width + 1
+    }
+    let whole = order.min(count / 8, room)
+    let base = list.len(out)
+    list.fill(mut out, whole * 8, 0)
+    for i in 0 .. whole {
+        let group: Simd[u8, 16] = list.lanes(b, at + i * width)
+        let spread: Simd[u32, 8] = simd.cast(simd.swizzle(group, pick))
+        let v = (simd.wrapping_mul(spread, lift) >> 7) & mask
+        high = simd.max(high, v)
+        list.set_lanes(mut out, base + i * 8, v)
+    }
+    let mut p = at + whole * width
+    let mut left = count - whole * 8
     while left != 0 {
-        let w: u32 = list.word_le(b, p)
-        let v: Simd[
-            u32,
-            8,
-        ] = simd
-            .from([
-            w & 15,
-            (w >> 4) & 15,
-            (w >> 8) & 15,
-            (w >> 12) & 15,
-            (w >> 16) & 15,
-            (w >> 20) & 15,
-            (w >> 24) & 15,
-            w >> 28,
-        ])
-        let n = if left < 8 {
-            left
-        } else {
-            8u64
+        let mut last: Inline[u8, 16] = [0; 16]
+        for i in 0 .. order.min(list.len(b) - p, 16) {
+            last[i] = b[p + i]
         }
-        if dlen < 16 {
-            let live = (1u64 << n) - 1
-            if (simd.bitmask(simd.lt(v, limit)) & live) != live {
-                return Error(corrupt("dictionary index"))
-            }
-        }
+        let n = order.min(left, 8)
+        let lane: Simd[u32, 8] = simd.from([0, 1, 2, 3, 4, 5, 6, 7])
+        let spread: Simd[u32, 8] = simd.cast(simd.swizzle(simd.from(last), pick))
+        let v = (simd.wrapping_mul(spread, lift) >> 7)
+            & mask
+            & simd.lt(lane, simd.splat(int.narrow(n)))
+        high = simd.max(high, v)
         list.put_lanes(mut out, v, n)
-        p += 4
+        p += width
         left -= n
+    }
+    if dlen < (1u64 << width) && simd.bitmask(simd.lt(high, simd.splat(int.narrow(dlen)))) != 0xff {
+        return Error(corrupt("dictionary index"))
     }
     Ok(())
 }
@@ -1455,8 +1259,8 @@ fn unpack_checked_literals(
     dlen: u64,
     mut out: List[u32],
 ) -> Result[(), Fault] {
-    if width == 4 {
-        return unpack_nibbles(b, at, take_values, dlen, mut out)
+    if width <= 16 {
+        return unpack_narrow(b, at, width, take_values, dlen, mut out)
     }
     let check = (1u64 << width) > dlen
     let limit: Simd[u32, 8] = simd.splat(int.truncate(dlen))
@@ -1464,358 +1268,6 @@ fn unpack_checked_literals(
     let rem = take_values - full * 8
     let mut p = at
     match width {
-        1 => for _ in 0u64 .. full {
-            let x: u32 = int.widen(b[p])
-            let v: Simd[
-                u32,
-                8,
-            ] = simd
-                .from([
-                x & 1u32,
-                (x >> 1) & 1u32,
-                (x >> 2) & 1u32,
-                (x >> 3) & 1u32,
-                (x >> 4) & 1u32,
-                (x >> 5) & 1u32,
-                (x >> 6) & 1u32,
-                (x >> 7) & 1u32,
-            ])
-            if check && simd.bitmask(simd.lt(v, limit)) != 0xff {
-                return Error(corrupt("dictionary index"))
-            }
-            list.put_lanes(mut out, v, 8)
-            p += 1
-        },
-        2 => for _ in 0u64 .. full {
-            let w16: u16 = list.word_le(b, p)
-            let x: u32 = int.widen(w16)
-            let v: Simd[
-                u32,
-                8,
-            ] = simd
-                .from([
-                x & 3u32,
-                (x >> 2) & 3u32,
-                (x >> 4) & 3u32,
-                (x >> 6) & 3u32,
-                (x >> 8) & 3u32,
-                (x >> 10) & 3u32,
-                (x >> 12) & 3u32,
-                (x >> 14) & 3u32,
-            ])
-            if check && simd.bitmask(simd.lt(v, limit)) != 0xff {
-                return Error(corrupt("dictionary index"))
-            }
-            list.put_lanes(mut out, v, 8)
-            p += 2
-        },
-        3 => for _ in 0u64 .. full {
-            let lo16: u16 = list.word_le(b, p)
-            let x: u32 = int.widen(lo16) | (int.widen(b[p + 2]) << 16)
-            let v: Simd[
-                u32,
-                8,
-            ] = simd
-                .from([
-                x & 7u32,
-                (x >> 3) & 7u32,
-                (x >> 6) & 7u32,
-                (x >> 9) & 7u32,
-                (x >> 12) & 7u32,
-                (x >> 15) & 7u32,
-                (x >> 18) & 7u32,
-                (x >> 21) & 7u32,
-            ])
-            if check && simd.bitmask(simd.lt(v, limit)) != 0xff {
-                return Error(corrupt("dictionary index"))
-            }
-            list.put_lanes(mut out, v, 8)
-            p += 3
-        },
-        5 => for _ in 0u64 .. full {
-            let lo32: u32 = list.word_le(b, p)
-            let hi32: u32 = list.word_le(b, p + 1)
-            let w: u64 = int.widen(lo32) | (int.widen(hi32) << 8)
-            let v: Simd[
-                u32,
-                8,
-            ] = simd
-                .from([
-                int.narrow(w & 0x1fu64),
-                int.narrow((w >> 5) & 0x1fu64),
-                int.narrow((w >> 10) & 0x1fu64),
-                int.narrow((w >> 15) & 0x1fu64),
-                int.narrow((w >> 20) & 0x1fu64),
-                int.narrow((w >> 25) & 0x1fu64),
-                int.narrow((w >> 30) & 0x1fu64),
-                int.narrow((w >> 35) & 0x1fu64),
-            ])
-            if check && simd.bitmask(simd.lt(v, limit)) != 0xff {
-                return Error(corrupt("dictionary index"))
-            }
-            list.put_lanes(mut out, v, 8)
-            p += 5
-        },
-        6 => for _ in 0u64 .. full {
-            let lo32: u32 = list.word_le(b, p)
-            let hi32: u32 = list.word_le(b, p + 2)
-            let w: u64 = int.widen(lo32) | (int.widen(hi32) << 16)
-            let v: Simd[
-                u32,
-                8,
-            ] = simd
-                .from([
-                int.narrow(w & 0x3fu64),
-                int.narrow((w >> 6) & 0x3fu64),
-                int.narrow((w >> 12) & 0x3fu64),
-                int.narrow((w >> 18) & 0x3fu64),
-                int.narrow((w >> 24) & 0x3fu64),
-                int.narrow((w >> 30) & 0x3fu64),
-                int.narrow((w >> 36) & 0x3fu64),
-                int.narrow((w >> 42) & 0x3fu64),
-            ])
-            if check && simd.bitmask(simd.lt(v, limit)) != 0xff {
-                return Error(corrupt("dictionary index"))
-            }
-            list.put_lanes(mut out, v, 8)
-            p += 6
-        },
-        7 => for _ in 0u64 .. full {
-            let lo32: u32 = list.word_le(b, p)
-            let hi32: u32 = list.word_le(b, p + 3)
-            let w: u64 = int.widen(lo32) | (int.widen(hi32) << 24)
-            let v: Simd[
-                u32,
-                8,
-            ] = simd
-                .from([
-                int.narrow(w & 0x7fu64),
-                int.narrow((w >> 7) & 0x7fu64),
-                int.narrow((w >> 14) & 0x7fu64),
-                int.narrow((w >> 21) & 0x7fu64),
-                int.narrow((w >> 28) & 0x7fu64),
-                int.narrow((w >> 35) & 0x7fu64),
-                int.narrow((w >> 42) & 0x7fu64),
-                int.narrow((w >> 49) & 0x7fu64),
-            ])
-            if check && simd.bitmask(simd.lt(v, limit)) != 0xff {
-                return Error(corrupt("dictionary index"))
-            }
-            list.put_lanes(mut out, v, 8)
-            p += 7
-        },
-        8 => for _ in 0u64 .. full {
-            let w: u64 = list.word_le(b, p)
-            let v: Simd[
-                u32,
-                8,
-            ] = simd
-                .from([
-                int.narrow(w & 0xffu64),
-                int.narrow((w >> 8) & 0xffu64),
-                int.narrow((w >> 16) & 0xffu64),
-                int.narrow((w >> 24) & 0xffu64),
-                int.narrow((w >> 32) & 0xffu64),
-                int.narrow((w >> 40) & 0xffu64),
-                int.narrow((w >> 48) & 0xffu64),
-                int.narrow((w >> 56) & 0xffu64),
-            ])
-            if check && simd.bitmask(simd.lt(v, limit)) != 0xff {
-                return Error(corrupt("dictionary index"))
-            }
-            list.put_lanes(mut out, v, 8)
-            p += 8
-        },
-        9 => for _ in 0u64 .. full {
-            let lo: u64 = list.word_le(b, p)
-            let hi: u64 = int.widen(b[p + 8])
-            let v: Simd[
-                u32,
-                8,
-            ] = simd
-                .from([
-                int.narrow(lo & 0x1ffu64),
-                int.narrow((lo >> 9) & 0x1ffu64),
-                int.narrow((lo >> 18) & 0x1ffu64),
-                int.narrow((lo >> 27) & 0x1ffu64),
-                int.narrow((lo >> 36) & 0x1ffu64),
-                int.narrow((lo >> 45) & 0x1ffu64),
-                int.narrow((lo >> 54) & 0x1ffu64),
-                int.narrow(((lo >> 63) | (hi << 1)) & 0x1ffu64),
-            ])
-            if check && simd.bitmask(simd.lt(v, limit)) != 0xff {
-                return Error(corrupt("dictionary index"))
-            }
-            list.put_lanes(mut out, v, 8)
-            p += 9
-        },
-        10 => for _ in 0u64 .. full {
-            let lo: u64 = list.word_le(b, p)
-            let hi16: u16 = list.word_le(b, p + 8)
-            let hi: u64 = int.widen(hi16)
-            let v: Simd[
-                u32,
-                8,
-            ] = simd
-                .from([
-                int.narrow(lo & 0x3ffu64),
-                int.narrow((lo >> 10) & 0x3ffu64),
-                int.narrow((lo >> 20) & 0x3ffu64),
-                int.narrow((lo >> 30) & 0x3ffu64),
-                int.narrow((lo >> 40) & 0x3ffu64),
-                int.narrow((lo >> 50) & 0x3ffu64),
-                int.narrow(((lo >> 60) | (hi << 4)) & 0x3ffu64),
-                int.narrow((hi >> 6) & 0x3ffu64),
-            ])
-            if check && simd.bitmask(simd.lt(v, limit)) != 0xff {
-                return Error(corrupt("dictionary index"))
-            }
-            list.put_lanes(mut out, v, 8)
-            p += 10
-        },
-        11 => for _ in 0u64 .. full {
-            let lo: u64 = list.word_le(b, p)
-            let hi_raw: u64 = list.word_le(b, p + 3)
-            let hi: u64 = hi_raw >> 40
-            let v: Simd[
-                u32,
-                8,
-            ] = simd
-                .from([
-                int.narrow(lo & 0x7ffu64),
-                int.narrow((lo >> 11) & 0x7ffu64),
-                int.narrow((lo >> 22) & 0x7ffu64),
-                int.narrow((lo >> 33) & 0x7ffu64),
-                int.narrow((lo >> 44) & 0x7ffu64),
-                int.narrow(((lo >> 55) | (hi << 9)) & 0x7ffu64),
-                int.narrow((hi >> 2) & 0x7ffu64),
-                int.narrow((hi >> 13) & 0x7ffu64),
-            ])
-            if check && simd.bitmask(simd.lt(v, limit)) != 0xff {
-                return Error(corrupt("dictionary index"))
-            }
-            list.put_lanes(mut out, v, 8)
-            p += 11
-        },
-        12 => for _ in 0u64 .. full {
-            let lo: u64 = list.word_le(b, p)
-            let hi32: u32 = list.word_le(b, p + 8)
-            let hi: u64 = int.widen(hi32)
-            let v: Simd[
-                u32,
-                8,
-            ] = simd
-                .from([
-                int.narrow(lo & 0xfffu64),
-                int.narrow((lo >> 12) & 0xfffu64),
-                int.narrow((lo >> 24) & 0xfffu64),
-                int.narrow((lo >> 36) & 0xfffu64),
-                int.narrow((lo >> 48) & 0xfffu64),
-                int.narrow(((lo >> 60) | (hi << 4)) & 0xfffu64),
-                int.narrow((hi >> 8) & 0xfffu64),
-                int.narrow((hi >> 20) & 0xfffu64),
-            ])
-            if check && simd.bitmask(simd.lt(v, limit)) != 0xff {
-                return Error(corrupt("dictionary index"))
-            }
-            list.put_lanes(mut out, v, 8)
-            p += 12
-        },
-        13 => for _ in 0u64 .. full {
-            let lo: u64 = list.word_le(b, p)
-            let hi_raw: u64 = list.word_le(b, p + 5)
-            let hi: u64 = hi_raw >> 24
-            let v: Simd[
-                u32,
-                8,
-            ] = simd
-                .from([
-                int.narrow(lo & 0x1fffu64),
-                int.narrow((lo >> 13) & 0x1fffu64),
-                int.narrow((lo >> 26) & 0x1fffu64),
-                int.narrow((lo >> 39) & 0x1fffu64),
-                int.narrow(((lo >> 52) | (hi << 12)) & 0x1fffu64),
-                int.narrow((hi >> 1) & 0x1fffu64),
-                int.narrow((hi >> 14) & 0x1fffu64),
-                int.narrow((hi >> 27) & 0x1fffu64),
-            ])
-            if check && simd.bitmask(simd.lt(v, limit)) != 0xff {
-                return Error(corrupt("dictionary index"))
-            }
-            list.put_lanes(mut out, v, 8)
-            p += 13
-        },
-        14 => for _ in 0u64 .. full {
-            let lo: u64 = list.word_le(b, p)
-            let hi_raw: u64 = list.word_le(b, p + 6)
-            let hi: u64 = hi_raw >> 16
-            let v: Simd[
-                u32,
-                8,
-            ] = simd
-                .from([
-                int.narrow(lo & 0x3fffu64),
-                int.narrow((lo >> 14) & 0x3fffu64),
-                int.narrow((lo >> 28) & 0x3fffu64),
-                int.narrow((lo >> 42) & 0x3fffu64),
-                int.narrow(((lo >> 56) | (hi << 8)) & 0x3fffu64),
-                int.narrow((hi >> 6) & 0x3fffu64),
-                int.narrow((hi >> 20) & 0x3fffu64),
-                int.narrow((hi >> 34) & 0x3fffu64),
-            ])
-            if check && simd.bitmask(simd.lt(v, limit)) != 0xff {
-                return Error(corrupt("dictionary index"))
-            }
-            list.put_lanes(mut out, v, 8)
-            p += 14
-        },
-        15 => for _ in 0u64 .. full {
-            let lo: u64 = list.word_le(b, p)
-            let hi_raw: u64 = list.word_le(b, p + 7)
-            let hi: u64 = hi_raw >> 8
-            let v: Simd[
-                u32,
-                8,
-            ] = simd
-                .from([
-                int.narrow(lo & 0x7fffu64),
-                int.narrow((lo >> 15) & 0x7fffu64),
-                int.narrow((lo >> 30) & 0x7fffu64),
-                int.narrow((lo >> 45) & 0x7fffu64),
-                int.narrow(((lo >> 60) | (hi << 4)) & 0x7fffu64),
-                int.narrow((hi >> 11) & 0x7fffu64),
-                int.narrow((hi >> 26) & 0x7fffu64),
-                int.narrow((hi >> 41) & 0x7fffu64),
-            ])
-            if check && simd.bitmask(simd.lt(v, limit)) != 0xff {
-                return Error(corrupt("dictionary index"))
-            }
-            list.put_lanes(mut out, v, 8)
-            p += 15
-        },
-        16 => for _ in 0u64 .. full {
-            let lo: u64 = list.word_le(b, p)
-            let hi: u64 = list.word_le(b, p + 8)
-            let v: Simd[
-                u32,
-                8,
-            ] = simd
-                .from([
-                int.narrow(lo & 0xffffu64),
-                int.narrow((lo >> 16) & 0xffffu64),
-                int.narrow((lo >> 32) & 0xffffu64),
-                int.narrow((lo >> 48) & 0xffffu64),
-                int.narrow(hi & 0xffffu64),
-                int.narrow((hi >> 16) & 0xffffu64),
-                int.narrow((hi >> 32) & 0xffffu64),
-                int.narrow((hi >> 48) & 0xffffu64),
-            ])
-            if check && simd.bitmask(simd.lt(v, limit)) != 0xff {
-                return Error(corrupt("dictionary index"))
-            }
-            list.put_lanes(mut out, v, 8)
-            p += 16
-        },
         17 => for _ in 0u64 .. full {
             let w0: u64 = list.word_le(b, p)
             let w1: u64 = list.word_le(b, p + 8)

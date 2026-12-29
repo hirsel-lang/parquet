@@ -1955,6 +1955,42 @@ pub fn col_dict_entry_count(g: ColumnGroup, col: u64) -> u64 {
     }
 }
 
+// Adds the ids of whole blocks of eight rows to `counts`, which has fewer than 256 entries, and
+// returns the rows read. Neighbouring rows often repeat a value: four tables keep their additions
+// apart. NULL_ID falls on entry 255, which no value uses.
+fn count_low_ids(ids: List[u32], rows: u64, mut counts: List[u64]) -> u64 {
+    let mut t0: Inline[u64, 256] = [0; 256]
+    let mut t1: Inline[u64, 256] = [0; 256]
+    let mut t2: Inline[u64, 256] = [0; 256]
+    let mut t3: Inline[u64, 256] = [0; 256]
+    let mut r = 0u64
+    while rows - r >= 8 {
+        let lanes: Simd[u32, 8] = list.lanes(ids, r)
+        let first = low_id(ids[r])
+        if simd.bitmask(simd.eq(lanes, simd.splat(ids[r]))) == 0xff {
+            t0[first] += 8
+        } else {
+            t0[first] += 1
+            t1[low_id(ids[r + 1])] += 1
+            t2[low_id(ids[r + 2])] += 1
+            t3[low_id(ids[r + 3])] += 1
+            t0[low_id(ids[r + 4])] += 1
+            t1[low_id(ids[r + 5])] += 1
+            t2[low_id(ids[r + 6])] += 1
+            t3[low_id(ids[r + 7])] += 1
+        }
+        r += 8
+    }
+    for id in 0 .. list.len(counts) {
+        counts[id] = t0[id] + t1[id] + t2[id] + t3[id]
+    }
+    r
+}
+
+fn low_id(id: u32) -> u64 noalloc {
+    int.widen(id & 255)
+}
+
 /// Counts surviving non-null occurrences per dictionary ID for a dictionary
 /// column (`Dict32Layout`, `Dict64Layout`, `DictVarLayout`) into `counts`
 /// (cleared and resized to `col_dict_entry_count`). Returns `false` if `col`
@@ -1986,14 +2022,9 @@ pub fn col_dict_counts(g: ColumnGroup, col: u64, mut counts: List[u64]) -> bool 
                         counts[1] = n1
                     }
                 } else {
-                    // Neighbouring rows often repeat a value: four tables keep their
-                    // additions apart, unless the tables would outgrow the cache.
-                    let apart = if dlen <= 512 && rows >= 1024 {
-                        dlen
-                    } else {
-                        0u64
+                    if dlen < 256 && rows >= 1024 {
+                        r = count_low_ids(ids, rows, mut counts)
                     }
-                    list.fill(mut counts, apart * 3, 0u64)
                     while rows - r >= 8 {
                         let first = ids[r]
                         let lanes: Simd[u32, 8] = list.lanes(ids, r)
@@ -2004,34 +2035,13 @@ pub fn col_dict_counts(g: ColumnGroup, col: u64, mut counts: List[u64]) -> bool 
                             r += 8
                             continue
                         }
-                        for _ in 0u64 .. 2 {
-                            let id0 = ids[r]
-                            if id0 != NULL_ID {
-                                counts[int.widen(id0)] += 1
+                        for _ in 0u64 .. 8 {
+                            let id = ids[r]
+                            if id != NULL_ID {
+                                counts[int.widen(id)] += 1
                             }
-                            let id1 = ids[r + 1]
-                            if id1 != NULL_ID {
-                                counts[apart + int.widen(id1)] += 1
-                            }
-                            let id2 = ids[r + 2]
-                            if id2 != NULL_ID {
-                                counts[apart * 2 + int.widen(id2)] += 1
-                            }
-                            let id3 = ids[r + 3]
-                            if id3 != NULL_ID {
-                                counts[apart * 3 + int.widen(id3)] += 1
-                            }
-                            r += 4
+                            r += 1
                         }
-                    }
-                    if apart != 0 {
-                        for id in 0u64 .. dlen {
-                            let n = counts[id + dlen]
-                                + counts[id + 2 * dlen]
-                                + counts[id + 3 * dlen]
-                            counts[id] += n
-                        }
-                        list.truncate(mut counts, dlen)
                     }
                 }
                 while r < rows {

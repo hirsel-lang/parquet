@@ -905,9 +905,9 @@ fn knockout5_bufdict32_and_bufdict64_fused_filter_gather_agg_oracle() -> Result[
     ]
 
     for comp in [Uncompressed, Zstd(3)] {
-        let mut tbl: Table[K5DictRec] = table(comp, 300u64) ?=> |_| "table init failed"
-        // Group 0: 300 rows pure dict
-        for r in 0u64 .. 300 {
+        let mut tbl: Table[K5DictRec] = table(comp, 1100u64) ?=> |_| "table init failed"
+        // Group 0: 1100 rows pure dict
+        for r in 0u64 .. 1100 {
             let i32c = if (r % 6) == 0 {
                 None
             } else {
@@ -947,8 +947,8 @@ fn knockout5_bufdict32_and_bufdict64_fused_filter_gather_agg_oracle() -> Result[
             )
                 ?=> |_| "append g0"
         }
-        // Group 1: 300 rows unique values (triggers PLAIN fallback!)
-        for r in 0u64 .. 300 {
+        // Group 1: 1100 rows unique values (triggers PLAIN fallback!)
+        for r in 0u64 .. 1100 {
             let f64_v = if (r % 11) == 0 {
                 f64_nan
             } else if (r % 13) == 0 {
