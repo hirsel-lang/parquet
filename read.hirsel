@@ -396,13 +396,34 @@ fn must_match(f: File, group: u64, p: Pred) -> bool {
 pub fn plan(f: File, q: Query) -> Result[Plan, Fault] {
     let mut columns: List[u64] = list.new()
     match q.columns {
-        Some(names) => for name in names {
-            let i = column_of(f, name)?
-            let _ = readable(f, i)?
-            if std.list.contains(columns, i) {
-                return Error(Shape("\(name) is projected twice"))
+        Some(names) => {
+            let wide = list.len(names) > 32
+            let mut first: Map[String, u64] = map.new()
+            if wide {
+                for i in 0u64 .. list.len(f.fields) {
+                    if !map.contains(first, f.fields[i].name) {
+                        let _ = map.insert(mut first, clone(f.fields[i].name), i)
+                    }
+                }
             }
-            list.push(mut columns, i)
+            let mut seen: List[bool] = list.with_capacity(list.len(f.fields))
+            list.fill(mut seen, list.len(f.fields), false)
+            for name in names {
+                let found = if wide {
+                    option.copied(map.get(first, name))
+                } else {
+                    field_index(f, name)
+                }
+                let Some(i) = found else {
+                    return Error(NoColumn(clone(name)))
+                }
+                let _ = readable(f, i)?
+                if seen[i] {
+                    return Error(Shape("\(name) is projected twice"))
+                }
+                seen[i] = true
+                list.push(mut columns, i)
+            }
         },
         None => for i in 0u64 .. list.len(f.fields) {
             let _ = readable(f, i)?
