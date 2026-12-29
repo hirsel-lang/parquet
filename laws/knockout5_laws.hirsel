@@ -472,6 +472,38 @@ fn knockout5_bulk_var_and_masked_decode_oracle_with_utf8_rejection() -> Result[(
             ?=> |_| "parse_var_entries rejected valid Blob bytes"
     }
 
+    // One bad byte anywhere in a page of otherwise plain ASCII text is refused.
+    let mut page: Bytes = list.new()
+    for _ in 0u64 .. 33 {
+        k5_put_u32_le(mut page, 5u32)
+        list.append(mut page, b"valid")
+    }
+    for at in 0u64 .. list.len(page) + 1 {
+        let whole = at == list.len(page)
+        if !whole && at % 9 < 4 {
+            continue
+        }
+        let mut body = clone(page)
+        if !whole {
+            body[at] = 0xff
+        }
+        let mut gd: Bytes = list.new()
+        let mut go: List[u64] = [0u64]
+        let read = parse_var_entries(
+            body,
+            0u64,
+            list.len(body),
+            33u64,
+            true,
+            string.from("t"),
+            mut gd,
+            mut go,
+        )
+        if result.is_ok(read) != whole {
+            return Error("bad byte at \(at) of an ASCII page")
+        }
+    }
+
     // 3. Nullable & required masked PLAIN varlen decode (sparse & dense masks) vs unmasked oracle.
     let rows = 1200u64
     let cols_schema: List[

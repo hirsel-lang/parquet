@@ -2349,10 +2349,10 @@ pub fn col_fold_u32[A](g: ColumnGroup, col: u64, take init: A, step: scoped fn(A
             }
         },
         BufDict32(dict, ids, _) => if all {
-            for r in 0u64 .. rows {
-                let id = ids[r]
+            let table = list.slice(dict, 0, list.len(dict))
+            for id in list.slice(ids, 0, rows) {
                 if id != NULL_ID {
-                    acc = step(acc, dict[int.widen(id)])
+                    acc = step(acc, table[int.widen(id)])
                 }
             }
         } else {
@@ -2407,10 +2407,10 @@ pub fn col_fold_u64[A](g: ColumnGroup, col: u64, take init: A, step: scoped fn(A
             }
         },
         BufDict64(dict, ids, _) => if all {
-            for r in 0u64 .. rows {
-                let id = ids[r]
+            let table = list.slice(dict, 0, list.len(dict))
+            for id in list.slice(ids, 0, rows) {
                 if id != NULL_ID {
-                    acc = step(acc, dict[int.widen(id)])
+                    acc = step(acc, table[int.widen(id)])
                 }
             }
         } else {

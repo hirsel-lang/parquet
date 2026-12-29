@@ -2460,6 +2460,31 @@ fn validate_word32(w: u32, kind: Kind, name: String) -> Result[(), Fault] {
     }
 }
 
+// Whether every byte is below 128. Lengths and values of such a page need no UTF-8 check of
+// their own.
+fn all_ascii(z: Bytes) -> bool noalloc {
+    let n = list.len(z)
+    let mut i = 0u64
+    let mut high: Simd[u8, 32] = simd.splat(0u8)
+    while i + 128 <= n {
+        let a: Simd[u8, 32] = list.lanes(z, i)
+        let b: Simd[u8, 32] = list.lanes(z, i + 32)
+        let c: Simd[u8, 32] = list.lanes(z, i + 64)
+        let d: Simd[u8, 32] = list.lanes(z, i + 96)
+        high = high | a | b | c | d
+        if simd.bitmask(high) != 0 {
+            return false
+        }
+        i += 128
+    }
+    let mut rest = 0u8
+    while i < n {
+        rest = rest | z[i]
+        i += 1
+    }
+    rest < 128
+}
+
 fn parse_var_offsets(
     body: Bytes,
     start: u64,
@@ -2470,6 +2495,7 @@ fn parse_var_offsets(
     base_data: u64,
     mut offsets: List[u64],
 ) -> Result[u64, Fault] {
+    let unproven = is_text && !all_ascii(list.slice(body, start, end))
     let mut at = start
     list.reserve(mut offsets, count)
     for _ in 0u64 .. count {
@@ -2483,7 +2509,7 @@ fn parse_var_offsets(
             return Error(Truncated)
         }
         let next_at = payload_at + n
-        if is_text && !option.is_some(string.view_utf8(list.slice(body, payload_at, next_at))) {
+        if unproven && !option.is_some(string.view_utf8(list.slice(body, payload_at, next_at))) {
             return Error(Corrupt(joined("invalid UTF-8 in ", name)))
         }
         list.push(mut offsets, base_data + (next_at - start))
@@ -2503,6 +2529,7 @@ fn parse_var_rows(
     base_data: u64,
     mut offsets: List[u64],
 ) -> Result[u64, Fault] {
+    let unproven = is_text && !all_ascii(list.slice(body, start, end))
     let mut at = start
     list.reserve(mut offsets, list.len(present))
     for p in present {
@@ -2517,7 +2544,8 @@ fn parse_var_rows(
                 return Error(Truncated)
             }
             let next_at = payload_at + n
-            if is_text && !option.is_some(string.view_utf8(list.slice(body, payload_at, next_at))) {
+            if unproven
+                && !option.is_some(string.view_utf8(list.slice(body, payload_at, next_at))) {
                 return Error(Corrupt(joined("invalid UTF-8 in ", name)))
             }
             at = next_at
