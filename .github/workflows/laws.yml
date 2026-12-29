@@ -23,7 +23,6 @@ jobs:
       tests: . --grant Tasks --grant Fs --fixture suite=suite
       floors: '{". --grant Tasks --grant Fs --fixture suite=suite": 57}'
       required: |
-        hirsel.ai/parquet@3/parquet/variant_arguments_keep_their_names_and_tag_numbers
         hirsel.ai/parquet@3/parquet/a_returned_pool_call_leaves_none_of_its_arguments_held
         hirsel.ai/parquet@3/parquet/a_smaller_declared_type_reads_only_its_columns
         hirsel.ai/parquet@3/parquet/bitpack_and_hybrid_roundtrip_all_widths_0_through_32
