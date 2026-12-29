@@ -184,7 +184,7 @@ fn typed_file[T: codec + readable](
     table_finish(take t)
 }
 
-fn read_typed[T: codec + buildable](data: Bytes, mode: Evolution) -> Result[List[T], Fault] {
+fn read_typed[T: buildable](data: Bytes, mode: Evolution) -> Result[List[T], Fault] {
     let f = whole(data)?
     let r: Reader[T] = reader(f, mode)?
     let p = plan(f, typed_query(r, None, None))?
@@ -704,6 +704,240 @@ pub fn evolution_widens_and_refuses_by_rule() -> Result[(), String] {
 
 // Sum definition with two tombstones and three live tags. The two Pair
 // fields have the same type so interchanging their values would still decode.
+// Sum definition with two tombstones and three live tags. The two Pair
+// fields have the same type so interchanging their values would still decode.
+fn variant_definition() -> Bytes {
+    let mut def = b"\x01\x05\x00\x00\x00"
+    list.append(mut def, b"\x01\x04\x00\x00\x00Gone\x01\x00\x00\x00\x03")
+    list.append(
+        mut def,
+        b"\x02\x04\x00\x00\x00Pair\x02\x00\x00\x00\x01\x00\x00\x00x\x03\x01\x00\x00\x00y\x03",
+    )
+    list.append(mut def, b"\x03\x04\x00\x00\x00Lost\x01\x00\x00\x00\x03\x00\x00\x00old\x03")
+    list.append(mut def, b"\x02\x04\x00\x00\x00Solo\x01\x00\x00\x00\x01\x00\x00\x00v\x03")
+    list.append(mut def, b"\x00\x03\x00\x00\x00Pos\x01\x00\x00\x00\x03")
+    take def
+}
+
+fn variant_cells(
+    s: std.codec.Schema,
+    def: Bytes,
+    mut l: Layout,
+    raw: Option[Bytes],
+) -> Result[List[Cell], Fault] {
+    let mut w = Walk(pos: 0, active: active_ids(), defaults: map.new())
+    let mut cells: List[Cell] = list.new()
+    for _ in l.leaves {
+        list.push(mut cells, Missing)
+    }
+    walk_definition(
+        s,
+        0,
+        def,
+        "Choice",
+        raw,
+        mut w,
+        "v",
+        false,
+        scoped fn(
+            path: String,
+            shown: String,
+            encoding: String,
+            kind: Kind,
+            opt: bool,
+            cell: Cell,
+        ) -> Result[(), Fault] {
+            if option.is_some(raw) {
+                let Some(i) = map.get(l.by_path, path) else {
+                    return Error(Shape(clone(path)))
+                }
+                cells[clone(i)] = clone(cell)
+            } else {
+                let _ = map.insert(mut l.by_path, clone(path), list.len(l.leaves))
+                list.push(
+                    mut l.leaves,
+                    Leaf(
+                        path: clone(path),
+                        type_text: clone(shown),
+                        encoding: clone(encoding),
+                        kind: clone(kind),
+                        nullable: opt,
+                    ),
+                )
+            }
+            Ok(())
+        },
+    )?
+    Ok(take cells)
+}
+
+type Choice: buildable + key = Pair(x: u8, y: u8) | Solo(v: u8) | Pos(u8)
+
+type Choices: buildable {
+    json: List[Choice]
+}
+
+fn read_choices(text: String) -> Result[List[Choices], Fault] {
+    let mut w = result
+        .unwrap(writer([Column(name: "json", kind: Text, nullable: false)], Uncompressed, 1))
+    push_text(mut w, text)
+    read_typed::[Choices](finish(take w), Exact)
+}
+
+@test
+pub fn variant_arguments_keep_their_names_and_tag_numbers() -> Result[(), String] {
+    let s = std.codec.restore_schema(b"\x03\x00\x00\x00\x00\x03", []) ?=> |_| "scalar schema"
+    let def = variant_definition()
+    let mut l = Layout(root: "v", leaves: [], by_path: map.new(), versions: [], defaults: map.new())
+    let _ = variant_cells(s, def, mut l, None) ?=> |_| "layout"
+    let paths = ["v.$tag", "v.Pair.x", "v.Pair.y", "v.Solo.v", "v.Pos.0"]
+    if list.len(l.leaves) != 5 {
+        return Error("tombstone column")
+    }
+    for i in 0u64 .. 5 {
+        if l.leaves[i].path != paths[i]
+            || l.leaves[i].nullable != (i != 0)
+            || l.leaves[i].kind
+                != (
+                    if i == 0 {
+                        Text
+                    } else {
+                        Uint(8)
+                    }
+                ) {
+            return Error("column \(i)")
+        }
+    }
+    let raw = [b"\x01\x00\x00\x00\x07\x09", b"\x03\x00\x00\x00\x0b", b"\x04\x00\x00\x00\x0d"]
+    let want: List[
+        List[Cell],
+    ] = [
+        [Chars("Pair"), Unsigned(7), Unsigned(9), Missing, Missing],
+        [Chars("Solo"), Missing, Missing, Unsigned(11), Missing],
+        [Chars("Pos"), Missing, Missing, Missing, Unsigned(13)],
+    ]
+    let json = ["{\"Pair\":{\"x\":7,\"y\":9}}", "{\"Solo\":{\"v\":11}}", "{\"Pos\":[13]}"]
+    let events: List[
+        List[std.codec_walk.Step],
+    ] = [
+        [
+            Variant(0, 20, 1),
+            Record(0, 2),
+            Field(0, 32),
+            Scalar(3, 4),
+            Field(0, 38),
+            Scalar(3, 5),
+            Close,
+            Close,
+        ],
+        [Variant(0, 66, 1), Record(0, 1), Field(0, 78), Scalar(3, 4), Close, Close],
+        [Variant(0, 85, 1), Scalar(3, 4), Close],
+    ]
+    let mut cols = columns(l)
+    list.push(mut cols, Column(name: "json", kind: Text, nullable: false))
+    let mut w = writer(take cols, Uncompressed, 3) ?=> |_| "writer"
+    for r in 0u64 .. 3 {
+        let cells = variant_cells(s, def, mut l, Some(clone(raw[r]))) ?=> |_| "shred"
+        let mut frames: List[JsonFrame] = list.new()
+        let mut depth = 0u64
+        let mut out = std.json.builder()
+        for step in events[r] {
+            json_step(def, raw[r], step, mut frames, mut depth, mut out) ?=> |_| "JSON write"
+        }
+        for cell in cells {
+            push_cell(mut w, cell)
+        }
+        push_text(mut w, std.json.finish_builder(take out))
+    }
+    let data = finish(take w)
+    let f = whole(data) ?=> |_| "open"
+    let p = plan(f, everything()) ?=> |_| "plan"
+    let b = read_group(f, p, 0, data, [], limits()) ?=> |_| "read"
+    if b.rows != 3 {
+        return Error("rows")
+    }
+    for r in 0u64 .. 3 {
+        for i in 0u64 .. 5 {
+            if !same_cell(b.columns[i][r], want[r][i]) {
+                return Error("row \(r) column \(i)")
+            }
+        }
+        let Chars(text) = b.columns[5][r] else {
+            return Error("missing JSON")
+        }
+        if text != json[r] {
+            return Error("JSON \(r)")
+        }
+    }
+    let expected: List[Choice] = [Pair(x: 7, y: 9), Solo(v: 11), Pos(13)]
+    let actual = read_choices("[\(json[0]),\(json[1]),\(json[2])]") ?=> |_| "typed variants"
+    if list.len(actual) != 1 || actual[0].json != expected {
+        return Error("variant arguments")
+    }
+    for trailing in ["[] true", "[\(json[1])]x"] {
+        let Error(Corrupt(reason)) = read_choices(trailing) else {
+            return Error("trailing text")
+        }
+        if reason != "JSON in json" {
+            return Error(reason)
+        }
+    }
+    for rest in [",]", ",{}", ",\(json[0])]"] {
+        let Error(OutOfRange(name)) = read_choices("[{\"Pos\":[256]}\(rest)") else {
+            return Error("range fault lost to later JSON")
+        }
+        if name != "value" {
+            return Error(name)
+        }
+    }
+    for removed in [b"\x00\x00\x00\x00\x01", b"\x02\x00\x00\x00\x01"] {
+        if let Ok(_) = variant_cells(s, def, mut l, Some(clone(removed))) {
+            return Error("removed tag")
+        }
+    }
+    for invalid in [
+        "{\"Gone\":[1]}",
+        "{\"Lost\":{\"old\":1}}",
+        "{\"Solo\":[11]}",
+        "{\"Solo\":{\"x\":11}}",
+        "{\"Pair\":{\"x\":7,\"x\":9}}",
+        "{\"Pos\":{\"v\":13}}",
+        "{\"Pair\":{\"y\":9,\"x\":7}}",
+        "{\"Pos\":[13,14]}",
+        "{\"Pos\":[13],\"Solo\":{\"v\":11}}",
+    ] {
+        if let Ok(_) = read_choices("[\(invalid)]") {
+            return Error("accepted \(invalid)")
+        }
+    }
+    let mut unknown = clone(def)
+    unknown[44] = 4
+    match variant_cells(s, unknown, mut l, None) {
+        Error(Unsupported(msg)) if msg == "codec entry marker 4" => Ok(()),
+        Ok(..)
+            | Error(
+                parquet.NotParquet
+                    | parquet.Truncated
+                    | parquet.Corrupt(..)
+                    | parquet.Unsupported(..)
+                    | parquet.Over(..)
+                    | parquet.MissingRange(..)
+                    | parquet.NoColumn(..)
+                    | parquet.MissingColumn(..)
+                    | parquet.Incompatible(..)
+                    | parquet.Nullability(..)
+                    | parquet.Narrowing(..)
+                    | parquet.UnexpectedNull(..)
+                    | parquet.OutOfRange(..)
+                    | parquet.Partial(..)
+                    | parquet.Predicate(..)
+                    | parquet.Shape(..)
+                    | parquet.Rejected(..)
+                    | parquet.Decode,
+            ) => Error("unknown marker"),
+    }
+}
+
 type OrderStatus: codec + readable + buildable = Open | Shipped(u32) | Cancelled(String)
 
 type OrderRow: codec + readable + buildable {
@@ -729,8 +963,8 @@ pub fn rejected_order_leaves_no_partial_row() -> Result[(), String] {
             status: Cancelled("reason 2"),
         ),
     ]
-    let layout = table_layout::[OrderRow]() ?=> |_| "layout"
-    let w = writer(columns(layout), Uncompressed, 3) ?=> |_| "writer"
+    let layout = field_layout::[OrderRow]() ?=> |_| "layout"
+    let w = writer(leaf_columns(layout.leaves), Uncompressed, 3) ?=> |_| "writer"
     let bounds = WriteLimits(
         row_bytes: 82,
         group_bytes: 4096,
@@ -870,17 +1104,22 @@ fn compare_field_reads[T: codec + buildable](values: List[T]) -> Result[(), Stri
     }
     let data = finish(take w)
     let f = whole(data) ?=> |_| "open"
-    let r = field_reader::[T](f, Exact) ?=> |_| "bind fields"
-    let reference = reader::[T](f, Exact) ?=> |_| "bind schema"
-    let p = plan(f, field_query(r, None, None)) ?=> |_| "plan"
+    let r = reader::[T](f, Exact) ?=> |_| "bind fields"
+    let p = plan(f, typed_query(r, None, None)) ?=> |_| "plan"
+    let mut at = 0u64
     for n in 0u64 .. list.len(p.groups) {
-        let expected = read_rows(reference, f, p, n, data, [], limits()) ?=> |_| "schema rows"
-        let actual = field_read_rows(r, f, p, n, data, [], limits()) ?=> |_| "field rows"
+        let end = at + f.groups[p.groups[n]].rows
+        let expected = list.slice(values, at, end)
+        at = end
+        let actual = read_rows(r, f, p, n, data, [], limits()) ?=> |_| "field rows"
         let batch = read_group(f, p, n, data, [], limits()) ?=> |_| "batch"
-        let decoded = field_decode_batch(r, batch) ?=> |_| "field batch"
+        let decoded = decode_batch(r, batch) ?=> |_| "field batch"
         if !same_values(expected, actual) || !same_values(expected, decoded) {
             return Error("field values differ in group \(n)")
         }
+    }
+    if at != list.len(values) {
+        return Error("missing rows")
     }
     Ok(())
 }
@@ -895,15 +1134,6 @@ pub fn structural_fields_match_runtime_shredding() -> Result[(), String] {
     compare_field_reads::[Figure]([Dot, Box(7, 42), Named("owned", Some(-1)), Named("", None)])?
     compare_field_reads(wides(7))?
     compare_field_reads([field_node(0, 0), field_node(1, 1)])?
-    let wide_rows = wides(7)
-    let mut wide_table = result.unwrap(field_table::[Wide](Uncompressed, 3))
-    for value in wide_rows {
-        field_append(mut wide_table, value) ?=> |_| "wide append"
-    }
-    let FieldTable(writer: wide_writer, ..) = take wide_table
-    if finish(take wide_writer) != typed_file(take wide_rows, Uncompressed, 3) {
-        return Error("wide file differs")
-    }
     let sample = field_node(0, 0)
     let schema = layout([(0u16, described(sample))], "") ?=> |_| "layout"
     let fields = field_layout::[FieldNode]() ?=> |_| "field layout"
@@ -922,25 +1152,24 @@ pub fn structural_fields_match_runtime_shredding() -> Result[(), String] {
         }
     }
     let mut reference = result.unwrap(writer(columns(schema), Uncompressed, 3))
-    let mut t = result.unwrap(field_table::[FieldNode](Uncompressed, 3))
+    let mut t = result.unwrap(table::[FieldNode](Uncompressed, 3))
     for i in 0u64 .. 10 {
         let row = field_node(i % 5, i)
         let cells = shred(schema, 0, encoded(row)) ?=> |_| "shred"
         push_cells(mut reference, cells)
-        field_append(mut t, row) ?=> |_| "append"
-        if rows(t.writer) != rows(reference) || buffered(t.writer) != buffered(reference) {
+        append(mut t, row) ?=> |_| "append"
+        if table_rows(t) != rows(reference) || table_buffered(t) != buffered(reference) {
             return Error("row accounting")
         }
-        let charge = buffered(t.writer)
-        let Error(Over("json depth")) = field_append(mut t, field_node(33, i)) else {
+        let charge = table_buffered(t)
+        let Error(Over("json depth")) = append(mut t, field_node(33, i)) else {
             return Error("depth refusal")
         }
-        if rows(t.writer) != rows(reference) || buffered(t.writer) != charge {
+        if table_rows(t) != rows(reference) || table_buffered(t) != charge {
             return Error("failed row changed the writer")
         }
     }
-    let FieldTable(writer, ..) = take t
-    if finish(take writer) != finish(take reference) {
+    if table_finish(take t) != finish(take reference) {
         return Error("file differs")
     }
     Ok(())

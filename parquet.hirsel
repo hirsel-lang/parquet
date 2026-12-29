@@ -3,8 +3,8 @@
 //! The writer emits V1 data pages with PLAIN or dictionary encoding and an
 //! uncompressed or Zstandard body. The reader borrows complete or staged
 //! bytes and plans only the footer and column chunks a query
-//! selects. Typed tables derive their columns from a `codec` declaration; see
-//! `layout.hirsel` and `typed.hirsel`.
+//! selects. Typed tables derive their columns from readable fields
+//! and construct buildable rows from the selected columns.
 
 /// A column's logical type. `Int(bits)` and `Uint(bits)` take 8, 16, 32 or 64
 /// bits; widths up to 32 are stored as INT32 and 64 as INT64. `Micros` is a UTC

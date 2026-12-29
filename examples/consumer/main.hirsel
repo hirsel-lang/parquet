@@ -3,9 +3,9 @@
 // type, and a projection of two columns filtered by amount, which skips the
 // row groups whose statistics rule out a match.
 
-pub type Status: codec + readable + buildable = Open | Shipped(u32) | Cancelled(String)
+pub type Status: readable + buildable = Open | Shipped(u32) | Cancelled(String)
 
-pub type Order: codec + readable + buildable {
+pub type Order: readable + buildable {
     id: u64,
     customer: String,
     amount: u32,
@@ -14,7 +14,7 @@ pub type Order: codec + readable + buildable {
 }
 
 // The columns a report needs, read without the rest.
-pub type Amount: codec + readable + buildable {
+pub type Amount: readable + buildable {
     id: u64,
     amount: u32,
 }

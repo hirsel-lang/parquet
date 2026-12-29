@@ -16,27 +16,17 @@ pub opaque type Table[T] {
 
 /// A reader of T values bound to one file's columns.
 pub opaque type Reader[T] {
-    fields: FieldReader[T],
-}
-
-// The runtime schema route still exposes a codec layout for callers that choose
-// columns by schema at run time. Typed value writes and reads do not use it.
-fn layout_of[T: codec](c: std.codec.Codec[T]) -> Result[Layout, Fault] {
-    let s = std.codec.describe(c) ?=> |_| Shape("the type has no codec description")
-    layout([(0u16, take s)], "")
+    layout: FieldLayout,
+    flat: bool,
+    bound: List[FieldBinding],
 }
 
 /// A table writer of T, cutting a row group every `group_rows` rows.
 pub fn table[T: readable](compression: Compression, group_rows: u64) -> Result[Table[T], Fault] {
-    let FieldTable(writer, steps) = field_table::[T](compression, group_rows)?
-    Ok(Table(writer: take writer, steps: take steps))
-}
-
-/// The runtime schema layout for T. This is retained for callers using the
-/// explicit schema and cell APIs.
-pub fn table_layout[T: codec]() -> Result[Layout, Fault] {
-    let c: std.codec.Codec[T] = std.codec.of()
-    layout_of(c)
+    let layout = field_layout::[T]()?
+    let w = writer(leaf_columns(layout.leaves), compression, group_rows) ?=> |e| Rejected(e)
+    let FieldLayout(steps, ..) = take layout
+    Ok(Table(writer: take w, steps: take steps))
 }
 
 /// Appends one value as one row.
@@ -181,37 +171,4 @@ fn bind_kind(field: Field, leaf: Leaf, mode: Evolution) -> Result[Kind, Fault] {
         return Error(Nullability("\(leaf.path) is required in the file"))
     }
     Ok(kind)
-}
-
-/// Binds T to the columns of `f` under `mode`.
-pub fn reader[T: buildable](f: File, mode: Evolution) -> Result[Reader[T], Fault] {
-    Ok(Reader(fields: field_reader::[T](f, mode)?))
-}
-
-/// The file columns a reader decodes, in layout order.
-pub fn bound_columns[T](r: Reader[T]) -> List[String] {
-    field_bound_columns(r.fields)
-}
-
-/// The query that reads exactly a reader's columns from `groups`.
-pub fn typed_query[T](r: Reader[T], groups: Option[List[u64]], filter: Option[Pred]) -> Query {
-    field_query(r.fields, groups, filter)
-}
-
-/// The T values of a batch read through `typed_query(r, ...)`.
-pub fn decode_batch[T: buildable](r: Reader[T], b: Batch) -> Result[List[T], Fault] {
-    field_decode_batch(r.fields, b)
-}
-
-/// Reads the plan's `n`th row group as T values.
-pub fn read_rows[T: buildable](
-    r: Reader[T],
-    f: File,
-    p: Plan,
-    n: u64,
-    data: Bytes,
-    spans: Spans,
-    l: Limits,
-) -> Result[List[T], Fault] {
-    field_read_rows(r.fields, f, p, n, data, spans, l)
 }

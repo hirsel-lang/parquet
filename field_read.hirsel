@@ -47,11 +47,6 @@ type FieldBinding: plain + cross {
     default_index: u32,
 }
 
-type FieldReader[T] {
-    layout: FieldLayout,
-    bound: List[FieldBinding],
-}
-
 fn field_conversion(kind: Kind, target: Kind) -> Conversion {
     if kind == target || (kind == Micros && target == Int(64)) {
         return Identity
@@ -67,7 +62,8 @@ fn field_conversion(kind: Kind, target: Kind) -> Conversion {
     ConvertValue
 }
 
-fn field_reader[T: buildable](f: File, mode: Evolution) -> Result[FieldReader[T], Fault] {
+/// Binds T to the columns of `f` under `mode`.
+pub fn reader[T: buildable](f: File, mode: Evolution) -> Result[Reader[T], Fault] {
     let layout = field_layout::[T]()?
     let mut flat = flat_product::[T]()
     let mut bound: List[FieldBinding] = list.with_capacity(list.len(layout.leaves))
@@ -134,10 +130,11 @@ fn field_reader[T: buildable](f: File, mode: Evolution) -> Result[FieldReader[T]
             }
         }
     }
-    Ok(FieldReader(layout: take layout, bound: take bound))
+    Ok(Reader(layout: take layout, flat, bound: take bound))
 }
 
-fn field_bound_columns[T](r: FieldReader[T]) -> List[String] {
+/// The file columns a reader decodes, in layout order.
+pub fn bound_columns[T](r: Reader[T]) -> List[String] {
     let mut names: List[String] = list.with_capacity(list.len(r.bound))
     for j in 0u64 .. list.len(r.bound) {
         if r.bound[j].slot != PAR_NONE_SLOT {
@@ -147,11 +144,12 @@ fn field_bound_columns[T](r: FieldReader[T]) -> List[String] {
     take names
 }
 
-fn field_query[T](r: FieldReader[T], groups: Option[List[u64]], filter: Option[Pred]) -> Query {
-    Query(columns: Some(field_bound_columns(r)), groups: clone(groups), filter: clone(filter))
+/// The query that reads exactly a reader's columns from `groups`.
+pub fn typed_query[T](r: Reader[T], groups: Option[List[u64]], filter: Option[Pred]) -> Query {
+    Query(columns: Some(bound_columns(r)), groups: clone(groups), filter: clone(filter))
 }
 
-fn field_projection[T](r: FieldReader[T], p: Plan) -> Result[List[FieldBinding], Fault] {
+fn field_projection[T](r: Reader[T], p: Plan) -> Result[List[FieldBinding], Fault] {
     let mut slots: List[FieldBinding] = list.with_capacity(list.len(r.bound))
     for j in 0u64 .. list.len(r.bound) {
         let mut b = r.bound[j]
@@ -290,698 +288,129 @@ fn field_string(take c: Cell, path: String, allow_blob: bool) -> Result[String, 
     }
 }
 
-fn field_json_slice(text: String, mut c: std.json.Cursor) -> Result[String, Fault] {
-    let start = std.json.cursor_offset(c)
-    std.json.skip_value(text, mut c) ?=> |_| Decode
-    let end = std.json.cursor_offset(c)
-    let value: String = string.from_utf8(clone(list.slice(string.as_bytes(text), start, end)))
-        ?=> |_| Decode
-    Ok(value)
+// Structural slots cannot be captured by a visitor. Keep wire order, including
+// duplicate keys, and move decoded strings into the slots after the visit.
+type JsonPart =
+    OpenArray
+    | OpenObject
+    | Close
+    | Member(String)
+    | Literal(String)
+    | NumberSpan(std.json.Span)
+    | Truth(bool)
+    | NullValue
+
+type JsonInput {
+    parts: List[JsonPart],
+    at: u64,
+    rejected: bool,
 }
 
-fn field_json_items(text: String, mut c: std.json.Cursor) -> Result[List[String], Fault] {
-    let mut out: List[String] = list.new()
-    let mut failed: Option[Fault] = None
-    let mut unused: List[()] = list.new()
-    let read = std.json.list_of(
-        mut unused,
-        text,
-        mut c,
-        scoped fn(t: String, mut k: std.json.Cursor) -> Result[(), std.json.Error] {
-            match field_json_slice(t, mut k) {
-                Ok(take value) => {
-                    list.push(mut out, take value)
-                    Ok(())
-                },
-                Error(take fault) => {
-                    failed = Some(take fault)
-                    Error(Depth)
-                },
-            }
-        },
-    )
-    match read {
-        Ok(()) => Ok(take out),
-        Error(_) => match take failed {
-            Some(take fault) => Error(take fault),
-            None => Error(Decode),
-        },
-    }
-}
-
-fn field_json_members(
+fn visit_field(
     text: String,
     mut c: std.json.Cursor,
-) -> Result[List[(String, String)], Fault] {
-    let mut out: List[(String, String)] = list.new()
-    let mut failed: Option[Fault] = None
-    let read = std.json.record_of(
-        text,
-        mut c,
-        0u64,
-        scoped fn(
-            key: String,
-            t: String,
-            mut k: std.json.Cursor,
-            mut n: u64,
-        ) -> Result[(), std.json.Error] {
-            let Ok(take value) = field_json_slice(t, mut k) else {
-                failed = Some(Decode)
-                return Error(Depth)
-            }
-            list.push(mut out, (clone(key), clone(value)))
-            n += 1
-            Ok(())
-        },
-    )
-    match read {
-        Ok(_) => Ok(take out),
-        Error(_) => match take failed {
-            Some(take fault) => Error(take fault),
-            None => Error(Decode),
-        },
-    }
-}
-
-fn field_json_items_text(text: String) -> Result[List[String], Fault] {
-    let mut out: Option[List[String]] = None
-    let mut failed: Option[Fault] = None
-    let read = std.json.decode(
-        text,
-        scoped fn(t: String, mut c: std.json.Cursor) -> Result[(), std.json.Error] {
-            match field_json_items(t, mut c) {
-                Ok(take values) => {
-                    out = Some(take values)
-                    Ok(())
+    mut parts: List[JsonPart],
+) -> Result[(), std.json.Error] {
+    match std.json.peek(text, c)? {
+        JsonArray => {
+            list.push(mut parts, OpenArray)
+            std.json.visit_array(
+                text,
+                mut c,
+                scoped fn(
+                    _i: u64,
+                    t: String,
+                    mut k: std.json.Cursor,
+                ) -> Result[std.json.VisitControl, std.json.Error] {
+                    visit_field(t, mut k, mut parts)?
+                    Ok(Continue)
                 },
-                Error(take fault) => {
-                    failed = Some(take fault)
-                    Error(Depth)
-                },
-            }
+            )?
+            list.push(mut parts, Close)
         },
-    )
-    if let Error(_) = read {
-        return match take failed {
-            Some(take fault) => Error(take fault),
-            None => Error(Decode),
-        }
+        JsonObject => {
+            list.push(mut parts, OpenObject)
+            std.json.visit_object(
+                text,
+                mut c,
+                scoped fn(
+                    key: String,
+                    t: String,
+                    mut k: std.json.Cursor,
+                ) -> Result[std.json.VisitControl, std.json.Error] {
+                    list.push(mut parts, Member(clone(key)))
+                    visit_field(t, mut k, mut parts)?
+                    Ok(Continue)
+                },
+            )?
+            list.push(mut parts, Close)
+        },
+        JsonNull => {
+            std.json.skip_value(text, mut c)?
+            list.push(mut parts, NullValue)
+        },
+        JsonBool => list.push(mut parts, Truth(std.json.read_bool(text, mut c)?)),
+        JsonString => {
+            let mut s = string.new()
+            std.json.read_string(mut s, text, mut c)?
+            list.push(mut parts, Literal(take s))
+        },
+        JsonNumber => list.push(mut parts, NumberSpan(std.json.read_raw_span(text, mut c)?)),
     }
-    match take out {
-        Some(take values) => Ok(take values),
-        None => Error(Decode),
-    }
+    Ok(())
 }
 
-fn field_json_text(text: String, mut c: std.json.Cursor) -> Result[String, Fault] {
-    let mut out = string.new()
-    std.json.read_string(mut out, text, mut c) ?=> |_| Decode
-    Ok(take out)
-}
-
-fn field_json_product[T: buildable](
-    text: String,
-    mut c: std.json.Cursor,
-    depth: u64,
-    object: bool,
-) -> Result[Option[T], Fault] {
-    let mut values: List[String] = list.new()
-    let mut names: List[String] = list.new()
-    if object {
-        let members = field_json_members(text, mut c)?
-        for pair in members {
-            list.push(mut names, clone(pair.0))
-            list.push(mut values, clone(pair.1))
-        }
-    } else {
-        values = field_json_items(text, mut c)?
-    }
-    for s in structure.slots::[T](0u32) {
-        let mut i = 0u64
-        for f in s.fields() {
-            if i >= list.len(values) {
-                return Error(Decode)
-            }
-            if object && names[i] != f.name {
-                return Error(Decode)
-            }
-            let value = match field_json_decode::[f.Type](values[i], depth + 1) {
-                Ok(Some(take value)) => take value,
-                Ok(None) => return Error(Decode),
-                Error(take fault) => return Error(take fault),
-            }
-            if !f.put(take value) {
-                return Error(Decode)
-            }
-            i += 1
-        }
-        if i != list.len(values) {
-            return Error(Decode)
-        }
-        return Ok(s.finish())
-    }
-    Error(Decode)
-}
-
-fn field_json_case[T: buildable](
-    text: String,
-    mut c: std.json.Cursor,
-    depth: u64,
-) -> Result[Option[T], Fault] {
-    let members = field_json_members(text, mut c)?
-    if list.len(members) != 1 {
+fn next_part(mut input: JsonInput) -> Result[JsonPart, Fault] {
+    if input.at >= list.len(input.parts) {
         return Error(Decode)
     }
-    let key = clone(members[0].0)
-    let body = clone(members[0].1)
-    let d = description.of::[T]()
-    let mut tag = 0u32
-    let mut found = false
-    match description.shape(d, 0) {
-        Sum(r) => {
-            for i in 0u32 .. r.len {
-                if description.variant(d, r.start + i).name == key {
-                    tag = i
-                    found = true
-                }
-            }
-        },
-        OptionOf(..) => {
-            if key == "Some" {
-                tag = 1
-                found = true
-            } else if key == "None" {
-                found = true
-            }
-        },
-        ResultOf(..) => {
-            if key == "Error" {
-                tag = 1
-                found = true
-            } else if key == "Ok" {
-                found = true
-            }
-        },
-        Opaque(representation: Some(node)) => match description.shape(d, node) {
-            Sum(r) => {
-                for i in 0u32 .. r.len {
-                    if description.variant(d, r.start + i).name == key {
-                        tag = i
-                        found = true
-                    }
-                }
-            },
-            OptionOf(..) | ResultOf(..) => {
-                found = key == "Some" || key == "None" || key == "Ok" || key == "Error"
-            },
-            Record(..)
-                | TupleOf(..)
-                | ArrayOf(..)
-                | ListOf(..)
-                | MapOf(..)
-                | Unit
-                | Leaf(..)
-                | FrozenOctets
-                | BoxOf(..)
-                | Opaque(..)
-                | Undescribed => (),
-        },
-        Record(..)
-            | TupleOf(..)
-            | ArrayOf(..)
-            | ListOf(..)
-            | MapOf(..)
-            | Unit
-            | Leaf(..)
-            | FrozenOctets
-            | BoxOf(..)
-            | Opaque(representation: None)
-            | Undescribed => (),
+    let i = input.at
+    input.at += 1
+    Ok(replace(mut input.parts[i], Close))
+}
+
+fn at_end(input: JsonInput) -> bool {
+    if input.at < list.len(input.parts) {
+        if let Close = input.parts[input.at] {
+            return true
+        }
     }
-    if !found {
+    false
+}
+
+fn json_close(mut input: JsonInput) -> Result[(), Fault] {
+    if !at_end(input) {
         return Error(Decode)
     }
-    for s in structure.slots::[T](tag) {
-        let mut fields: List[String] = list.new()
-        let mut field_names: List[String] = list.new()
-        for f in s.fields() {
-            list.push(mut field_names, clone(f.name))
-        }
-        let named = list.len(field_names) != 0 && !string.is_empty(field_names[0])
-        if named {
-            let members = field_json_members_text(body)?
-            for pair in members {
-                if list.len(fields) >= list.len(field_names)
-                    || field_names[list.len(fields)] != pair.0 {
-                    return Error(Decode)
-                }
-                list.push(mut fields, clone(pair.1))
-            }
-        } else {
-            fields = field_json_items_text(body)?
-        }
-        let mut i = 0u64
-        for f in s.fields() {
-            if i >= list.len(fields) {
-                return Error(Decode)
-            }
-            let Some(take value) = field_json_decode::[f.Type](fields[i], depth + 1)? else {
-                return Error(Decode)
-            }
-            if !f.put(take value) {
-                return Error(Decode)
-            }
-            i += 1
-        }
-        if i != list.len(fields) {
-            return Error(Decode)
-        }
-        return Ok(s.finish())
-    }
-    Error(Decode)
+    input.at += 1
+    Ok(())
 }
 
-fn field_json_members_text(text: String) -> Result[List[(String, String)], Fault] {
-    let mut out: Option[List[(String, String)]] = None
-    let mut failed: Option[Fault] = None
-    let read = std.json.decode(
-        text,
-        scoped fn(t: String, mut c: std.json.Cursor) -> Result[(), std.json.Error] {
-            match field_json_members(t, mut c) {
-                Ok(take values) => {
-                    out = Some(take values)
-                    Ok(())
-                },
-                Error(take fault) => {
-                    failed = Some(take fault)
-                    Error(Depth)
-                },
-            }
-        },
-    )
-    if let Error(_) = read {
-        return match take failed {
-            Some(take fault) => Error(take fault),
-            None => Error(Decode),
-        }
+fn field_json_text(mut input: JsonInput) -> Result[String, Fault] {
+    let Literal(take s) = next_part(mut input)? else {
+        return Error(Decode)
     }
-    match take out {
-        Some(take values) => Ok(take values),
-        None => Error(Decode),
-    }
+    Ok(take s)
 }
 
-fn field_json_decode[T: buildable](text: String, depth: u64) -> Result[Option[T], Fault] {
-    let mut out: Option[T] = None
-    let mut failed: Option[Fault] = None
-    let read = std.json.decode(
-        text,
-        scoped fn(t: String, mut c: std.json.Cursor) -> Result[(), std.json.Error] {
-            match field_json_value::[T](t, mut c, depth) {
-                Ok(Some(take value)) => {
-                    out = Some(take value)
-                    Ok(())
-                },
-                Ok(None) => {
-                    failed = Some(Decode)
-                    Error(Depth)
-                },
-                Error(take fault) => {
-                    failed = Some(take fault)
-                    Error(Depth)
-                },
-            }
-        },
-    )
-    if let Error(_) = read {
-        return match take failed {
-            Some(take fault) => Error(take fault),
-            None => Error(Decode),
-        }
+fn field_json_integer[I: integer](text: String, mut input: JsonInput) -> Result[I, Fault] {
+    let NumberSpan(span) = next_part(mut input)? else {
+        return Error(Decode)
     }
-    match take out {
-        Some(take value) => Ok(Some(take value)),
-        None => Error(Decode),
+    let value = string.slice(text, span.start, span.end)
+    if value == "-0" {
+        return Error(Decode)
     }
+    let x: I = int.parse(value) ?=> |_| Decode
+    Ok(x)
 }
 
-fn field_json_opaque[T: buildable](text: String, depth: u64) -> Result[Option[Option[T]], Fault] {
-    for s in structure.slots::[T](0u32) {
-        if s.is_opaque {
-            for f in s.fields() {
-                let Some(take value) = field_json_decode::[f.Type](clone(text), depth)? else {
-                    return Error(Decode)
-                }
-                if !f.put(take value) {
-                    return Error(Decode)
-                }
-            }
-            return Ok(Some(s.finish()))
-        }
+fn field_json_real(text: String, mut input: JsonInput) -> Result[f64, Fault] {
+    let part = next_part(mut input)?
+    if let NumberSpan(span) = part {
+        return Ok(std.float.parse64(string.slice(text, span.start, span.end)) ?=> |_| Decode)
     }
-    Ok(None)
-}
-
-fn field_json_value[T: buildable](
-    text: String,
-    mut c: std.json.Cursor,
-    depth: u64,
-) -> Result[Option[T], Fault] {
-    if depth > JSON_DEPTH {
-        return Error(Over("json depth"))
-    }
-    let wrapped = field_json_opaque::[T](clone(text), depth)?
-    if let Some(take value) = wrapped {
-        std.json.skip_value(text, mut c) ?=> |_| Decode
-        return Ok(take value)
-    }
-    for s in structure.scalar::[T, ()]() {
-        if std.json.peek(text, c) ?=> |_| Decode != JsonNull {
-            return Error(Decode)
-        }
-        std.json.skip_value(text, mut c) ?=> |_| Decode
-        return Ok(Some(s.make(())))
-    }
-    for s in structure.scalar::[T, Bytes]() {
-        let t = field_json_text(text, mut c)?
-        let mut b: Bytes = list.new()
-        if !std.base64.decode(mut b, string.as_bytes(t)) {
-            return Error(Decode)
-        }
-        return Ok(Some(s.make(take b)))
-    }
-    for s in structure.scalar::[T, bool]() {
-        return Ok(Some(s.make(std.json.read_bool(text, mut c) ?=> |_| Decode)))
-    }
-    for s in structure.scalar::[T, char]() {
-        let t = field_json_text(text, mut c)?
-        let Some((ch, end)) = string.next_scalar(t, 0) else {
-            return Error(Decode)
-        }
-        if end != string.byte_len(t) {
-            return Error(Decode)
-        }
-        return Ok(Some(s.make(ch)))
-    }
-    for s in structure.scalar::[T, String]() {
-        return Ok(Some(s.make(field_json_text(text, mut c)?)))
-    }
-    for s in structure.scalar::[T, u8]() {
-        let x: u64 = std.json.read_u64(text, mut c) ?=> |_| Decode
-        if x > 0xff {
-            return Error(range_at(""))
-        }
-        return Ok(Some(s.make(int.truncate(x))))
-    }
-    for s in structure.scalar::[T, u16]() {
-        let x: u64 = std.json.read_u64(text, mut c) ?=> |_| Decode
-        if x > 0xffff {
-            return Error(range_at(""))
-        }
-        return Ok(Some(s.make(int.truncate(x))))
-    }
-    for s in structure.scalar::[T, u32]() {
-        let x: u64 = std.json.read_u64(text, mut c) ?=> |_| Decode
-        if x > 0xffffffff {
-            return Error(range_at(""))
-        }
-        return Ok(Some(s.make(int.truncate(x))))
-    }
-    for s in structure.scalar::[T, u64]() {
-        let t = field_json_text(text, mut c)?
-        let x: u64 = int.parse(t) ?=> |_| Decode
-        return Ok(Some(s.make(x)))
-    }
-    for s in structure.scalar::[T, i8]() {
-        let x: i64 = std.json.read_i64(text, mut c) ?=> |_| Decode
-        if x < -128 || x >= 128 {
-            return Error(range_at(""))
-        }
-        return Ok(Some(s.make(int.truncate(x))))
-    }
-    for s in structure.scalar::[T, i16]() {
-        let x: i64 = std.json.read_i64(text, mut c) ?=> |_| Decode
-        if x < -32768 || x >= 32768 {
-            return Error(range_at(""))
-        }
-        return Ok(Some(s.make(int.truncate(x))))
-    }
-    for s in structure.scalar::[T, i32]() {
-        let x: i64 = std.json.read_i64(text, mut c) ?=> |_| Decode
-        if x < -2147483648 || x >= 2147483648 {
-            return Error(range_at(""))
-        }
-        return Ok(Some(s.make(int.truncate(x))))
-    }
-    for s in structure.scalar::[T, i64]() {
-        let t = field_json_text(text, mut c)?
-        let x: i64 = int.parse(t) ?=> |_| Decode
-        return Ok(Some(s.make(x)))
-    }
-    for s in structure.scalar::[T, f32]() {
-        let x = field_json_real(text, mut c)?
-        return Ok(Some(s.make(field_float(x, "")?)))
-    }
-    for s in structure.scalar::[T, f64]() {
-        return Ok(Some(s.make(field_json_real(text, mut c)?)))
-    }
-    let d = description.of::[T]()
-    match description.shape(d, 0) {
-        ListOf(..) => {
-            if depth >= JSON_DEPTH {
-                return Error(Over("json depth"))
-            }
-            for b in structure.list::[T]() {
-                let mut values: List[b.Type] = list.new()
-                let mut unused: List[()] = list.new()
-                let mut failed: Option[Fault] = None
-                let read = std.json.list_of(
-                    mut unused,
-                    text,
-                    mut c,
-                    scoped fn(
-                        value_text: String,
-                        mut value_cursor: std.json.Cursor,
-                    ) -> Result[(), std.json.Error] {
-                        match field_json_value::[b.Type](value_text, mut value_cursor, depth + 1) {
-                            Ok(Some(take item)) => {
-                                list.push(mut values, take item)
-                                Ok(())
-                            },
-                            Ok(None) => {
-                                failed = Some(Decode)
-                                Error(Depth)
-                            },
-                            Error(take fault) => {
-                                failed = Some(take fault)
-                                Error(Depth)
-                            },
-                        }
-                    },
-                )
-                if let Error(_) = read {
-                    return match take failed {
-                        Some(take fault) => Error(take fault),
-                        None => Error(Decode),
-                    }
-                }
-                b.reserve(list.len(values))
-                for take item in take values {
-                    b.push(take item)
-                }
-                return Ok(Some(b.finish()))
-            }
-        },
-        MapOf(..) => {
-            if depth >= JSON_DEPTH {
-                return Error(Over("json depth"))
-            }
-            for b in structure.map::[T]() {
-                let mut pairs: List[(b.Key, b.Value)] = list.new()
-                let mut unused: List[()] = list.new()
-                let mut failed: Option[Fault] = None
-                let read = std.json.list_of(
-                    mut unused,
-                    text,
-                    mut c,
-                    scoped fn(
-                        _pair_text: String,
-                        mut pair_cursor: std.json.Cursor,
-                    ) -> Result[(), std.json.Error] {
-                        let mut pair_index = 0u64
-                        let mut pair_key: Option[b.Key] = None
-                        let mut pair_value: Option[b.Value] = None
-                        let mut pair_unused: List[()] = list.new()
-                        let pair_read = std.json.list_of(
-                            mut pair_unused,
-                            text,
-                            mut pair_cursor,
-                            scoped fn(
-                                value_text: String,
-                                mut value_cursor: std.json.Cursor,
-                            ) -> Result[(), std.json.Error] {
-                                if pair_index == 0 {
-                                    match field_json_value::[b.Key](
-                                        value_text,
-                                        mut value_cursor,
-                                        depth + 2,
-                                    ) {
-                                        Ok(Some(take value)) => {
-                                            pair_key = Some(take value)
-                                        },
-                                        Ok(None) => {
-                                            failed = Some(Decode)
-                                            return Error(Depth)
-                                        },
-                                        Error(take fault) => {
-                                            failed = Some(take fault)
-                                            return Error(Depth)
-                                        },
-                                    }
-                                } else if pair_index == 1 {
-                                    match field_json_value::[b.Value](
-                                        value_text,
-                                        mut value_cursor,
-                                        depth + 2,
-                                    ) {
-                                        Ok(Some(take value)) => {
-                                            pair_value = Some(take value)
-                                        },
-                                        Ok(None) => {
-                                            failed = Some(Decode)
-                                            return Error(Depth)
-                                        },
-                                        Error(take fault) => {
-                                            failed = Some(take fault)
-                                            return Error(Depth)
-                                        },
-                                    }
-                                } else {
-                                    failed = Some(Decode)
-                                    return Error(Depth)
-                                }
-                                pair_index += 1
-                                Ok(())
-                            },
-                        )
-                        if let Error(_) = pair_read {
-                            return Error(Depth)
-                        }
-                        if pair_index != 2 {
-                            failed = Some(Decode)
-                            return Error(Depth)
-                        }
-                        let Some(take key) = pair_key else {
-                            failed = Some(Decode)
-                            return Error(Depth)
-                        }
-                        let Some(take value) = pair_value else {
-                            failed = Some(Decode)
-                            return Error(Depth)
-                        }
-                        list.push(mut pairs, (take key, take value))
-                        Ok(())
-                    },
-                )
-                if let Error(_) = read {
-                    return match take failed {
-                        Some(take fault) => Error(take fault),
-                        None => Error(Decode),
-                    }
-                }
-                b.reserve(list.len(pairs))
-                for pair in take pairs {
-                    let key = clone(pair.0)
-                    let value = clone(pair.1)
-                    if let Some(_) = b.insert(take key, take value) {
-                        return Error(Decode)
-                    }
-                }
-                return Ok(Some(b.finish()))
-            }
-        },
-        Record(..) => return field_json_product::[T](text, mut c, depth, true),
-        TupleOf(..) => return field_json_product::[T](text, mut c, depth, false),
-        Sum(..) | OptionOf(..) | ResultOf(..) => return field_json_case(text, mut c, depth),
-        Opaque(representation: Some(node)) => match description.shape(d, node) {
-            Record(..) => return field_json_product::[T](text, mut c, depth, true),
-            TupleOf(..) => return field_json_product::[T](text, mut c, depth, false),
-            Sum(..) | OptionOf(..) | ResultOf(..) => return field_json_case(text, mut c, depth),
-            ListOf(..)
-                | MapOf(..)
-                | ArrayOf(..)
-                | Unit
-                | Leaf(..)
-                | FrozenOctets
-                | BoxOf(..)
-                | Opaque(..)
-                | Undescribed => (),
-        },
-        ArrayOf(..) => {
-            for b in structure.array::[T]() {
-                let limit = b.len
-                let mut values: List[b.Type] = list.new()
-                let mut failed: Option[Fault] = None
-                let mut unused: List[()] = list.new()
-                let read = std.json.list_of(
-                    mut unused,
-                    text,
-                    mut c,
-                    scoped fn(
-                        value_text: String,
-                        mut value_cursor: std.json.Cursor,
-                    ) -> Result[(), std.json.Error] {
-                        if list.len(values) >= limit {
-                            failed = Some(Decode)
-                            return Error(Depth)
-                        }
-                        match field_json_value::[b.Type](value_text, mut value_cursor, depth + 1) {
-                            Ok(Some(take item)) => list.push(mut values, take item),
-                            Ok(None) => {
-                                failed = Some(Decode)
-                                return Error(Depth)
-                            },
-                            Error(take fault) => {
-                                failed = Some(take fault)
-                                return Error(Depth)
-                            },
-                        }
-                        Ok(())
-                    },
-                )
-                if let Error(_) = read {
-                    return match take failed {
-                        Some(take fault) => Error(take fault),
-                        None => Error(Decode),
-                    }
-                }
-                if list.len(values) != limit {
-                    return Error(Decode)
-                }
-                for take item in take values {
-                    if !b.push(take item) {
-                        return Error(Decode)
-                    }
-                }
-                return match b.finish() {
-                    Some(take value) => Ok(Some(take value)),
-                    None => Error(Decode),
-                }
-            }
-        },
-        Unit
-            | Leaf(..)
-            | FrozenOctets
-            | BoxOf(..)
-            | Opaque(representation: None)
-            | Undescribed => (),
-    }
-    Error(Decode)
-}
-
-fn field_json_real(text: String, mut c: std.json.Cursor) -> Result[f64, Fault] {
-    if std.json.peek(text, c) ?=> |_| Decode == JsonString {
-        let t = field_json_text(text, mut c)?
+    if let Literal(t) = part {
         if t == "NaN" {
             return Ok(float.from_bits64(0x7ff8000000000000))
         }
@@ -991,10 +420,434 @@ fn field_json_real(text: String, mut c: std.json.Cursor) -> Result[f64, Fault] {
         if t == "-Infinity" {
             return Ok(float.from_bits64(0xfff0000000000000))
         }
+    }
+    Error(Decode)
+}
+
+fn field_json_decode[T: buildable](text: String, path: String) -> Result[Option[T], Fault] {
+    let mut failed: Option[Fault] = None
+    let parsed = std.json.decode(
+        text,
+        scoped fn(t: String, mut c: std.json.Cursor) -> Result[Option[T], std.json.Error] {
+            cursor_item::[T](t, mut c, 0, mut failed)
+        },
+    )
+    match take parsed {
+        Ok(take v) => Ok(take v),
+        Error(_) => match take failed {
+            Some(take fault) => Error(take fault),
+            None => Error(Corrupt("JSON in \(leaf_name(path))")),
+        },
+    }
+}
+
+fn cursor_item[T: buildable](
+    text: String,
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut failed: Option[Fault],
+) -> Result[Option[T], std.json.Error] {
+    match cursor_value::[T](text, mut c, depth) {
+        Ok(take v) => Ok(take v),
+        Error(take fault) => {
+            failed = Some(take fault)
+            Error(Depth)
+        },
+    }
+}
+
+fn cursor_list[T: buildable](
+    text: String,
+    mut c: std.json.Cursor,
+    depth: u64,
+) -> Result[List[Option[T]], Fault] {
+    let mut failed: Option[Fault] = None
+    let mut values: List[Option[T]] = list.new()
+    let read = std.json.list_of(
+        mut values,
+        text,
+        mut c,
+        scoped fn(t: String, mut k: std.json.Cursor) -> Result[Option[T], std.json.Error] {
+            cursor_item::[T](t, mut k, depth, mut failed)
+        },
+    )
+    if let Some(take fault) = take failed {
+        return Error(take fault)
+    }
+    read ?=> |_| Decode
+    Ok(take values)
+}
+
+fn cursor_entries[K: buildable, V: buildable](
+    text: String,
+    mut c: std.json.Cursor,
+    depth: u64,
+) -> Result[List[(Option[K], Option[V])], Fault] {
+    let mut failed: Option[Fault] = None
+    let mut pairs: List[(Option[K], Option[V])] = list.new()
+    let read = std.json.list_of(
+        mut pairs,
+        text,
+        mut c,
+        scoped fn(
+            t: String,
+            mut k: std.json.Cursor,
+        ) -> Result[(Option[K], Option[V]), std.json.Error] {
+            let mut key: Option[K] = None
+            let mut value: Option[V] = None
+            let mut count = 0u64
+            std.json.visit_array(
+                t,
+                mut k,
+                scoped fn(
+                    i: u64,
+                    u: String,
+                    mut m: std.json.Cursor,
+                ) -> Result[std.json.VisitControl, std.json.Error] {
+                    if i == 0 {
+                        key = cursor_item::[K](u, mut m, depth, mut failed)?
+                    } else if i == 1 {
+                        value = cursor_item::[V](u, mut m, depth, mut failed)?
+                    } else {
+                        return Error(Depth)
+                    }
+                    count += 1
+                    Ok(Continue)
+                },
+            )?
+            if count != 2 {
+                return Error(Depth)
+            }
+            Ok((take key, take value))
+        },
+    )
+    if let Some(take fault) = take failed {
+        return Error(take fault)
+    }
+    read ?=> |_| Decode
+    Ok(take pairs)
+}
+
+fn cursor_value[T: buildable](
+    text: String,
+    mut c: std.json.Cursor,
+    depth: u64,
+) -> Result[Option[T], Fault] {
+    if depth > JSON_DEPTH {
+        return Error(Over("json depth"))
+    }
+    for s in structure.scalar::[T, String]() {
+        let mut value = string.new()
+        std.json.read_string(mut value, text, mut c) ?=> |_| Decode
+        return Ok(Some(s.make(take value)))
+    }
+    for s in structure.scalar::[T, u64]() {
+        let mut value = string.new()
+        std.json.read_string(mut value, text, mut c) ?=> |_| Decode
+        let x: u64 = int.parse(value) ?=> |_| Decode
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, i64]() {
+        let mut value = string.new()
+        std.json.read_string(mut value, text, mut c) ?=> |_| Decode
+        let x: i64 = int.parse(value) ?=> |_| Decode
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, Bytes]() {
+        let mut value = string.new()
+        std.json.read_string(mut value, text, mut c) ?=> |_| Decode
+        let mut data: Bytes = []
+        if !std.base64.decode(mut data, string.as_bytes(value)) {
+            return Error(Decode)
+        }
+        return Ok(Some(s.make(take data)))
+    }
+    for b in structure.list::[T]() {
+        let values = cursor_list::[b.Type](text, mut c, depth + 1)?
+        for take item in take values {
+            let Some(take v) = take item else {
+                return Ok(None)
+            }
+            b.push(take v)
+        }
+        return Ok(Some(b.finish()))
+    }
+    for b in structure.map::[T]() {
+        let entries = cursor_entries::[b.Key, b.Value](text, mut c, depth + 2)?
+        for take pair in take entries {
+            let (Some(take k), Some(take v)) = take pair else {
+                return Ok(None)
+            }
+            if let Some(_) = b.insert(take k, take v) {
+                return Ok(None)
+            }
+        }
+        return Ok(Some(b.finish()))
+    }
+    let mut parts: List[JsonPart] = list.new()
+    let parsed = visit_field(text, mut c, mut parts)
+    let mut input = JsonInput(parts: take parts, at: 0, rejected: false)
+    let value = field_json_value::[T](text, mut input, depth)?
+    parsed ?=> |_| Decode
+    if input.rejected {
+        return Ok(None)
+    }
+    Ok(take value)
+}
+
+fn field_json_value[T: buildable](
+    text: String,
+    mut input: JsonInput,
+    depth: u64,
+) -> Result[Option[T], Fault] {
+    if depth > JSON_DEPTH {
+        return Error(Over("json depth"))
+    }
+    for s in structure.scalar::[T, ()]() {
+        let NullValue = next_part(mut input)? else {
+            return Error(Decode)
+        }
+        return Ok(Some(s.make(())))
+    }
+    for s in structure.scalar::[T, Bytes]() {
+        let t = field_json_text(mut input)?
+        let mut b: Bytes = list.new()
+        if !std.base64.decode(mut b, string.as_bytes(t)) {
+            return Error(Decode)
+        }
+        return Ok(Some(s.make(take b)))
+    }
+    for s in structure.scalar::[T, bool]() {
+        let Truth(x) = next_part(mut input)? else {
+            return Error(Decode)
+        }
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, char]() {
+        let t = field_json_text(mut input)?
+        let Some((ch, end)) = string.next_scalar(t, 0) else {
+            return Error(Decode)
+        }
+        if end != string.byte_len(t) {
+            return Error(Decode)
+        }
+        return Ok(Some(s.make(ch)))
+    }
+    for s in structure.scalar::[T, String]() {
+        return Ok(Some(s.make(field_json_text(mut input)?)))
+    }
+    for s in structure.scalar::[T, u8]() {
+        let x: u64 = field_json_integer(text, mut input)?
+        if x > 0xff {
+            return Error(range_at(""))
+        }
+        return Ok(Some(s.make(int.truncate(x))))
+    }
+    for s in structure.scalar::[T, u16]() {
+        let x: u64 = field_json_integer(text, mut input)?
+        if x > 0xffff {
+            return Error(range_at(""))
+        }
+        return Ok(Some(s.make(int.truncate(x))))
+    }
+    for s in structure.scalar::[T, u32]() {
+        let x: u64 = field_json_integer(text, mut input)?
+        if x > 0xffffffff {
+            return Error(range_at(""))
+        }
+        return Ok(Some(s.make(int.truncate(x))))
+    }
+    for s in structure.scalar::[T, u64]() {
+        let t = field_json_text(mut input)?
+        let x: u64 = int.parse(t) ?=> |_| Decode
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, i8]() {
+        let x: i64 = field_json_integer(text, mut input)?
+        if x < -128 || x >= 128 {
+            return Error(range_at(""))
+        }
+        return Ok(Some(s.make(int.truncate(x))))
+    }
+    for s in structure.scalar::[T, i16]() {
+        let x: i64 = field_json_integer(text, mut input)?
+        if x < -32768 || x >= 32768 {
+            return Error(range_at(""))
+        }
+        return Ok(Some(s.make(int.truncate(x))))
+    }
+    for s in structure.scalar::[T, i32]() {
+        let x: i64 = field_json_integer(text, mut input)?
+        if x < -2147483648 || x >= 2147483648 {
+            return Error(range_at(""))
+        }
+        return Ok(Some(s.make(int.truncate(x))))
+    }
+    for s in structure.scalar::[T, i64]() {
+        let t = field_json_text(mut input)?
+        let x: i64 = int.parse(t) ?=> |_| Decode
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, f32]() {
+        let x = field_json_real(text, mut input)?
+        return Ok(Some(s.make(field_float(x, "")?)))
+    }
+    for s in structure.scalar::[T, f64]() {
+        return Ok(Some(s.make(field_json_real(text, mut input)?)))
+    }
+    for b in structure.list::[T]() {
+        let OpenArray = next_part(mut input)? else {
+            return Error(Decode)
+        }
+        while !at_end(input) {
+            if let Some(take v) = field_json_value::[b.Type](text, mut input, depth + 1)? {
+                b.push(take v)
+            } else {
+                input.rejected = true
+            }
+        }
+        json_close(mut input)?
+        return Ok(Some(b.finish()))
+    }
+    for b in structure.array::[T]() {
+        let OpenArray = next_part(mut input)? else {
+            return Error(Decode)
+        }
+        for _ in 0u64 .. b.len {
+            if at_end(input) {
+                return Error(Decode)
+            }
+            if let Some(take v) = field_json_value::[b.Type](text, mut input, depth + 1)? {
+                if !b.push(take v) {
+                    return Error(Decode)
+                }
+            } else {
+                input.rejected = true
+            }
+        }
+        json_close(mut input)?
+        return Ok(b.finish())
+    }
+    for b in structure.map::[T]() {
+        let OpenArray = next_part(mut input)? else {
+            return Error(Decode)
+        }
+        while !at_end(input) {
+            let OpenArray = next_part(mut input)? else {
+                return Error(Decode)
+            }
+            if at_end(input) {
+                return Error(Decode)
+            }
+            let key = field_json_value::[b.Key](text, mut input, depth + 2)?
+            if at_end(input) {
+                return Error(Decode)
+            }
+            let value = field_json_value::[b.Value](text, mut input, depth + 2)?
+            json_close(mut input)?
+            if let (Some(take k), Some(take v)) = (take key, take value) {
+                if let Some(_) = b.insert(take k, take v) {
+                    input.rejected = true
+                }
+            } else {
+                input.rejected = true
+            }
+        }
+        json_close(mut input)?
+        return Ok(Some(b.finish()))
+    }
+    let d = description.of::[T]()
+    let shape = description.shape(d, 0)
+    if let Opaque(..) = shape {
+        for s in structure.slots::[T](0u32) {
+            for f in s.fields() {
+                let Some(take x) = field_json_value::[f.Type](text, mut input, depth + 1)? else {
+                    return Ok(None)
+                }
+                if !f.put(take x) {
+                    return Error(Decode)
+                }
+            }
+            return Ok(s.finish())
+        }
         return Error(Decode)
     }
-    let value: f64 = std.json.read_f64(text, mut c) ?=> |_| Decode
-    Ok(value)
+    let mut tag = 0u32
+    let mut tagged = false
+    let mut named = false
+    let mut inner = depth + 1
+    if let Record(..) = shape {
+        named = true
+    } else if let Sum(..) | OptionOf(..) | ResultOf(..) = shape {
+        tagged = true
+        let OpenObject = next_part(mut input)? else {
+            return Error(Decode)
+        }
+        let Member(take key) = next_part(mut input)? else {
+            return Error(Decode)
+        }
+        if let Sum(r) = shape {
+            while tag < r.len && description.variant(d, r.start + tag).name != key {
+                tag += 1
+            }
+            if tag == r.len {
+                return Error(Decode)
+            }
+            let fields = description.variant(d, r.start + tag).fields
+            named = fields.len > 0 && description.field(d, fields.start).name != ""
+            if named {
+                inner += 1
+            }
+        } else if let OptionOf(..) = shape {
+            if key == "Some" {
+                tag = 1
+            } else if key != "None" {
+                return Error(Decode)
+            }
+        } else {
+            if key == "Error" {
+                tag = 1
+            } else if key != "Ok" {
+                return Error(Decode)
+            }
+        }
+    }
+    if named {
+        let OpenObject = next_part(mut input)? else {
+            return Error(Decode)
+        }
+    } else {
+        let OpenArray = next_part(mut input)? else {
+            return Error(Decode)
+        }
+    }
+    for s in structure.slots::[T](tag) {
+        for f in s.fields() {
+            if named {
+                let Member(take k) = next_part(mut input)? else {
+                    return Error(Decode)
+                }
+                if k != f.name {
+                    return Error(Decode)
+                }
+            } else if at_end(input) {
+                return Error(Decode)
+            }
+            if let Some(take v) = field_json_value::[f.Type](text, mut input, inner)? {
+                if !f.put(take v) {
+                    return Error(Decode)
+                }
+            } else {
+                input.rejected = true
+            }
+        }
+        json_close(mut input)?
+        if tagged {
+            json_close(mut input)?
+        }
+        return Ok(s.finish())
+    }
+    Error(Decode)
 }
 
 fn field_real(c: Cell, path: String) -> Result[f64, Fault] {
@@ -1015,7 +868,7 @@ fn field_float(x: f64, path: String) -> Result[f32, Fault] {
     Ok(y)
 }
 
-pub fn build_field[T: buildable](
+fn build_field[T: buildable](
     layout: FieldLayout,
     slots: List[FieldBinding],
     cols: List[ColBuf],
@@ -1196,7 +1049,7 @@ pub fn build_field[T: buildable](
                 false,
             )?
             cur.column += 1
-            return field_json_decode::[T](text, 0)
+            return field_json_decode::[T](text, layout.leaves[j].path)
         },
     }
     for s in structure.slots::[T](tag) {
@@ -1270,7 +1123,8 @@ fn decoded_field_row[T: buildable](
     Error(Decode)
 }
 
-fn field_decode_batch[T: buildable](r: FieldReader[T], b: Batch) -> Result[List[T], Fault] {
+/// The T values of a batch read through `typed_query(r, ...)`.
+pub fn decode_batch[T: buildable](r: Reader[T], b: Batch) -> Result[List[T], Fault] {
     let mut slots = clone(r.bound)
     for j in 0u64 .. list.len(slots) {
         if slots[j].slot == PAR_NONE_SLOT {
@@ -1326,14 +1180,121 @@ fn flat_product[T]() -> bool {
     true
 }
 
+fn column32(col: ColBuf, row: u64) -> u32 {
+    if let BufRaw32(raw, _, _) = col {
+        return list.word_le(raw, row * 4)
+    }
+    if let BufDict32(dict, ids, _) = col {
+        return dict[int.widen(ids[row])]
+    }
+    fail("expected a 32-bit column")
+}
+
+fn column64(col: ColBuf, row: u64) -> u64 {
+    if let BufRaw64(raw, _, _) = col {
+        return list.word_le(raw, row * 8)
+    }
+    if let BufDict64(dict, ids, _) = col {
+        return dict[int.widen(ids[row])]
+    }
+    fail("expected a 64-bit column")
+}
+
+fn column_bytes(col: ColBuf, row: u64) -> View[Bytes] in col {
+    if let BufVar(raw, offsets, _, _) = col {
+        return list.slice(raw, offsets[row] + 4, offsets[row + 1])
+    }
+    if let BufDictVar(raw, offsets, ids, _) = col {
+        let id: u64 = int.widen(ids[row])
+        return list.slice(raw, offsets[id] + 4, offsets[id + 1])
+    }
+    fail("expected a byte column")
+}
+
+fn flat_member[T: buildable](col: ColBuf, row: u64) -> T {
+    for s in structure.scalar::[T, u8]() {
+        return s.make(int.truncate(column32(col, row)))
+    }
+    for s in structure.scalar::[T, u16]() {
+        return s.make(int.truncate(column32(col, row)))
+    }
+    for s in structure.scalar::[T, u32]() {
+        return s.make(column32(col, row))
+    }
+    for s in structure.scalar::[T, u64]() {
+        return s.make(column64(col, row))
+    }
+    for s in structure.scalar::[T, i8]() {
+        return s.make(int.truncate(column32(col, row)))
+    }
+    for s in structure.scalar::[T, i16]() {
+        return s.make(int.truncate(column32(col, row)))
+    }
+    for s in structure.scalar::[T, i32]() {
+        return s.make(int.truncate(column32(col, row)))
+    }
+    for s in structure.scalar::[T, i64]() {
+        return s.make(int.truncate(column64(col, row)))
+    }
+    for s in structure.scalar::[T, f32]() {
+        return s.make(float.from_bits32(column32(col, row)))
+    }
+    for s in structure.scalar::[T, f64]() {
+        return s.make(float.from_bits64(column64(col, row)))
+    }
+    for s in structure.scalar::[T, bool]() {
+        let BufBool(raw, _) = col else {
+            fail("expected a boolean column")
+        }
+        return s.make(raw[row] != 0)
+    }
+    for s in structure.scalar::[T, String]() {
+        return s.make(result.unwrap(string.from_utf8(clone(column_bytes(col, row)))))
+    }
+    let tag = if buf_is_null(col, row) {
+        0u32
+    } else {
+        1u32
+    }
+    for v in structure.ordered::[T](tag) {
+        return option.unwrap(v.make(flat_member::[v.Type](col, row)))
+    }
+    fail("expected an optional scalar")
+}
+
+fn flat_row[T: buildable](
+    slots: List[FieldBinding],
+    cols: List[ColBuf],
+    row: u64,
+) -> Result[T, Fault] {
+    for s in structure.ordered::[T](0u32) {
+        let Some(
+            take value,
+        ) = s.make(flat_member::[s.Type](cols[slots[int.widen(s.index)].slot], row)) else {
+            return Error(Decode)
+        }
+        return Ok(take value)
+    }
+    Error(Decode)
+}
+
 fn field_rows[T: buildable](
     layout: FieldLayout,
     slots: List[FieldBinding],
     d: Decoded,
     rows: u64,
+    flat: bool,
     group: bool,
 ) -> Result[List[T], Fault] {
     let mut out: List[T] = list.with_capacity(d.kept)
+    if flat {
+        for i in 0u64 .. rows {
+            if d.all_pass || d.row_mask[i] != 0 {
+                list.push(mut out, flat_row::[T](slots, d.cols, i)?)
+            }
+        }
+        return Ok(take out)
+    }
     let cells: List[List[Cell]] = []
     for i in 0u64 .. rows {
         if d.all_pass || d.row_mask[i] != 0 {
@@ -1343,8 +1304,9 @@ fn field_rows[T: buildable](
     Ok(take out)
 }
 
-fn field_read_rows[T: buildable](
-    r: FieldReader[T],
+/// Reads the plan's `n`th row group as T values.
+pub fn read_rows[T: buildable](
+    r: Reader[T],
     f: File,
     p: Plan,
     n: u64,
@@ -1364,5 +1326,5 @@ fn field_read_rows[T: buildable](
         l.output_bytes,
     )?
     let slots = field_projection(r, p)?
-    field_rows::[T](r.layout, slots, d, rows, false)
+    field_rows::[T](r.layout, slots, d, rows, r.flat, false)
 }

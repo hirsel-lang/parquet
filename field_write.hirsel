@@ -235,21 +235,6 @@ fn write_fields[T: readable](
     Ok(cur.added)
 }
 
-type FieldTable[T] {
-    writer: Writer,
-    steps: List[FieldStep],
-}
-
-fn field_table[T: readable](
-    compression: Compression,
-    group_rows: u64,
-) -> Result[FieldTable[T], Fault] {
-    let l = field_layout::[T]()?
-    let w = writer(leaf_columns(l.leaves), compression, group_rows) ?=> |e| Rejected(e)
-    let FieldLayout(steps, ..) = take l
-    Ok(FieldTable(writer: take w, steps: take steps))
-}
-
 fn append_fields[T: readable](mut w: Writer, steps: List[FieldStep], x: T) -> Result[(), Fault] {
     let n = write_fields(mut w.cols, steps, x)?
     w.pending_bytes += n
@@ -259,28 +244,6 @@ fn append_fields[T: readable](mut w: Writer, steps: List[FieldStep], x: T) -> Re
         finish_group(mut w)
     }
     Ok(())
-}
-
-fn field_append[T: readable](mut t: FieldTable[T], x: T) -> Result[(), Fault] {
-    append_fields(mut t.writer, t.steps, x)
-}
-
-type ParallelFieldTable[T] {
-    writer: ParallelWriter,
-    steps: List[FieldStep],
-}
-
-fn field_table_parallel[T: readable](
-    tasks: Tasks,
-    workers: u64,
-    compression: Compression,
-    group_rows: u64,
-) -> Result[ParallelFieldTable[T], Fault] waits {
-    let l = field_layout::[T]()?
-    let w = writer_parallel(tasks, leaf_columns(l.leaves), compression, group_rows, workers)
-        ?=> |e| Rejected(e)
-    let FieldLayout(steps, ..) = take l
-    Ok(ParallelFieldTable(writer: take w, steps: take steps))
 }
 
 fn field_append_parallel[T: readable](
@@ -301,40 +264,4 @@ fn field_append_parallel[T: readable](
         submit_group_parallel(mut w)
     }
     Ok(())
-}
-
-fn write_field_groups_parallel[T: readable, C: shareable + cross](
-    tasks: Tasks,
-    workers: u64,
-    groups: u64,
-    compression: Compression,
-    group_rows: u64,
-    notes: List[(String, String)],
-    take ctx: C,
-    fill: fn(u64, C, scoped fn(T) -> Result[(), Fault]) -> Result[(), Fault],
-    emit: scoped fn(Bytes) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
-    let l = field_layout::[T]()?
-    generate_field_groups::[T, C, List[FieldStep]](
-        tasks,
-        workers,
-        groups,
-        compression,
-        group_rows,
-        notes,
-        take ctx,
-        fill,
-        emit,
-        leaf_columns(l.leaves),
-        fn(c: Compression, n: u64) -> Result[FieldGroupState[T, List[FieldStep]], Fault] {
-            let FieldTable(writer, steps) = field_table::[T](c, n)?
-            Ok(FieldGroupState(
-                writer: take writer,
-                state: take steps,
-                push: fn(mut w: Writer, mut steps: List[FieldStep], x: T) -> Result[(), Fault] {
-                    append_fields(mut w, steps, x)
-                },
-            ))
-        },
-    )
 }

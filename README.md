@@ -9,7 +9,7 @@ receives bytes to store. Opt-in multi-core row-group parallelism accepts an
 explicit `Tasks` capability (`*_parallel` functions).
 
 ```hirsel
-type Order: codec + readable + buildable {
+pub type Order: readable + buildable {
     id: u64,
     customer: String,
     amount: u32,
@@ -56,7 +56,7 @@ Clear the destination between pages for reuse. Discard its new suffix on error.
 ## Writing
 
 `table[T](compression, group_rows)` opens a streaming writer whose columns are
-the codec layout of `T`. `append` adds one value as one row and cuts a row
+derived from the fields of `T: readable`. `append` adds one value as one row and cuts a row
 group every `group_rows` rows. `table_release` hands back the bytes completed
 so far, so a caller can stream a file to storage while holding at most one
 row group. `table_note` adds a footer key/value pair, and `table_finish`
@@ -73,7 +73,7 @@ pairs.
 
 ## Layout
 
-A value's codec description maps to flat columns as follows:
+The reader builds `T: buildable` from the following flat columns.
 
 - A record field is `path.name` and a tuple element is `path.i`.
 - A sum writes its variant name as Text at `path.$tag`, with positional arguments at
@@ -148,7 +148,7 @@ prove that no row can match. Missing statistics and NaN keep the group, and
 `T` comes from the result's type. `read_rows` builds each row directly in `T`'s fields, so every value it returns is a complete, validated `T`.
 
 To read fewer columns, declare a smaller type with the fields you need, such
-as `type Amount: codec { amount: u32 }`. Only that type's columns are fetched.
+as `pub type Amount: buildable { amount: u32 }`. Only that type's columns are fetched.
 A `Batch` is the only partial form: it carries cells, not a `T`.
 `decode_batch` refuses a batch that lacks a bound column with `Partial`.
 
