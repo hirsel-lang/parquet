@@ -1344,6 +1344,7 @@ fn parse_page_index(
     off_bytes: Bytes,
     col_bytes: Bytes,
     kind: Kind,
+    ordered: bool,
     rows: u64,
 ) -> Option[List[PageStatsEntry]] {
     let Some(locs) = parse_offset_index(off_bytes) else {
@@ -1379,7 +1380,7 @@ fn parse_page_index(
         } else {
             None
         }
-        let (min_c, max_c): (Option[Cell], Option[Cell]) = if is_null_page {
+        let (min_c, max_c): (Option[Cell], Option[Cell]) = if is_null_page || !ordered {
             (None, None)
         } else {
             match (stat_cell(kind, cidx.min_values[p]), stat_cell(kind, cidx.max_values[p])) {

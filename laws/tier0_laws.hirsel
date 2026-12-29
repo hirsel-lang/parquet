@@ -1289,8 +1289,9 @@ fn t0c_write_ci(
 
 // Synthesize a valid multi-page Parquet file with explicit V1 DataPageHeader
 // statistics AND Parquet OffsetIndex + ColumnIndex (including an all-null page,
-// distinct value-range pages, and a NaN-containing float page).
-fn build_column_index_parquet() -> Bytes {
+// distinct value-range pages, and a NaN-containing float page). Without column orders the
+// bounds mean nothing by the format, so that file has them the wrong way round.
+fn build_column_index_parquet(ordered: bool) -> Bytes {
     // Two columns: `k: Int(64)` (nullable, 4 pages of 30 rows = 120 rows)
     // and `x: Double` (nullable, 4 pages of 30 rows = 120 rows).
     // Page 0: all NULL on k, finite [0..29] on x
@@ -1370,6 +1371,11 @@ fn build_column_index_parquet() -> Bytes {
         list.push(mut k_page_offs, p_off)
         list.push(mut k_page_lens, list.len(out) - p_off)
         list.push(mut k_null_pages, pg == 0)
+        let (take lo_b, take hi_b) = if ordered {
+            (take lo_b, take hi_b)
+        } else {
+            (take hi_b, take lo_b)
+        }
         list.push(mut k_mins, take lo_b)
         list.push(mut k_maxs, take hi_b)
         list.push(
@@ -1454,6 +1460,11 @@ fn build_column_index_parquet() -> Bytes {
         list.push(mut x_page_offs, p_off)
         list.push(mut x_page_lens, list.len(out) - p_off)
         list.push(mut x_null_pages, is_null_pg)
+        let (take lo_b, take hi_b) = if ordered {
+            (take lo_b, take hi_b)
+        } else {
+            (take hi_b, take lo_b)
+        }
         list.push(mut x_mins, take lo_b)
         list.push(mut x_maxs, take hi_b)
         list.push(
@@ -1544,12 +1555,14 @@ fn build_column_index_parquet() -> Bytes {
     i64_field(mut foot, mut rg, 3, 120)
     end_struct(mut foot)
     // Field 7: column_orders (2x TYPE_DEFINED_ORDER)
-    list_field(mut foot, mut fp, 7, 2, T_STRUCT)
-    for _ in 0u64 .. 2 {
-        let mut co = 0u8
-        field(mut foot, mut co, 1, T_STRUCT)
-        end_struct(mut foot)
-        end_struct(mut foot)
+    if ordered {
+        list_field(mut foot, mut fp, 7, 2, T_STRUCT)
+        for _ in 0u64 .. 2 {
+            let mut co = 0u8
+            field(mut foot, mut co, 1, T_STRUCT)
+            end_struct(mut foot)
+            end_struct(mut foot)
+        }
     }
     end_struct(mut foot)
 
@@ -1682,49 +1695,51 @@ pub fn tier0c_late_materialization_and_pruning_match_naive_full_decode_oracle(
     let mut rng = 0xc0decafe00112233u64
 
     // 1. Verify ColumnIndex + OffsetIndex + V1 DataPageHeader.statistics pruning.
-    let ci_data = build_column_index_parquet()
-    let ci_file = open(ci_data, limits()) ?=> |_| "open ci_file"
-    if !option.is_some(ci_file.groups[0].chunks[0].column_index)
-        || !option.is_some(ci_file.groups[0].chunks[0].offset_index) {
-        return Error("ColumnIndex/OffsetIndex offsets not parsed into ChunkInfo")
-    }
-    let (ci_names, ci_rows) = load_full_table(ci_data, ci_file)?
-    let ci_preds: List[
-        Pred,
-    ] = [
-        Eq("k", Signed(115)),
-        And([Ge("k", Signed(100)), Lt("k", Signed(130))]),
-        And([Ge("k", Signed(210)), Le("k", Signed(310))]),
-        And([Ge("k", Signed(50)), Lt("k", Signed(90))]), // misses every page!
-        IsNull("k"),
-        NotNull("k"),
-        IsNull("x"),
-        NotNull("x"),
-        Gt("x", Real(25.0)),
-        Lt("x", Real(-30.0)),
-        And([Ge("x", Real(-60.0)), Le("x", Real(5.0))]),
-        Eq("x", Real(float.from_bits64(0x7ff8000000000000u64))), // NaN
-        And([Ge("k", Signed(100)), Lt("k", Signed(230)), Gt("x", Real(15.0))]),
-        Or([Eq("k", Signed(105)), Lt("x", Real(-45.0)), IsNull("k")]),
-    ]
-    for i in 0u64 .. list.len(ci_preds) {
-        let proj: Option[List[String]] = match i % 3 {
-            0 => None,
-            1 => Some(["x"]), // filter on k, project only x (filter-only column!)
-            _ => Some(["k"]), // filter on x, project only k
+    for ordered in [true, false] {
+        let ci_data = build_column_index_parquet(ordered)
+        let ci_file = open(ci_data, limits()) ?=> |_| "open ci_file"
+        if !option.is_some(ci_file.groups[0].chunks[0].column_index)
+            || !option.is_some(ci_file.groups[0].chunks[0].offset_index) {
+            return Error("ColumnIndex/OffsetIndex offsets not parsed into ChunkInfo")
         }
-        check_query_against_oracle(
-            tasks,
-            ci_data,
-            ci_file,
-            ci_names,
-            ci_rows,
-            Query(
-                columns: take proj,
-                groups: None,
-                filter: Some(clone(ci_preds[i])),
-            ), "colidx-\(i)",
-        )?
+        let (ci_names, ci_rows) = load_full_table(ci_data, ci_file)?
+        let ci_preds: List[
+            Pred,
+        ] = [
+            Eq("k", Signed(115)),
+            And([Ge("k", Signed(100)), Lt("k", Signed(130))]),
+            And([Ge("k", Signed(210)), Le("k", Signed(310))]),
+            And([Ge("k", Signed(50)), Lt("k", Signed(90))]), // misses every page!
+            IsNull("k"),
+            NotNull("k"),
+            IsNull("x"),
+            NotNull("x"),
+            Gt("x", Real(25.0)),
+            Lt("x", Real(-30.0)),
+            And([Ge("x", Real(-60.0)), Le("x", Real(5.0))]),
+            Eq("x", Real(float.from_bits64(0x7ff8000000000000u64))), // NaN
+            And([Ge("k", Signed(100)), Lt("k", Signed(230)), Gt("x", Real(15.0))]),
+            Or([Eq("k", Signed(105)), Lt("x", Real(-45.0)), IsNull("k")]),
+        ]
+        for i in 0u64 .. list.len(ci_preds) {
+            let proj: Option[List[String]] = match i % 3 {
+                0 => None,
+                1 => Some(["x"]), // filter on k, project only x (filter-only column!)
+                _ => Some(["k"]), // filter on x, project only k
+            }
+            check_query_against_oracle(
+                tasks,
+                ci_data,
+                ci_file,
+                ci_names,
+                ci_rows,
+                Query(
+                    columns: take proj,
+                    groups: None,
+                    filter: Some(clone(ci_preds[i])),
+                ), "colidx-\(ordered)-\(i)",
+            )?
+        }
     }
 
     // 2. Randomized compound predicate differential oracle over BOTH Plain and Zstd(3)

@@ -994,6 +994,7 @@ fn decode_group_two_stage(
                 list.slice(src, s.off_idx_off, s.off_idx_off + s.off_idx_len),
                 list.slice(src, s.col_idx_off, s.col_idx_off + s.col_idx_len),
                 kinds[c],
+                s.info.ordered,
                 rows,
             )
         } else {
@@ -1288,6 +1289,7 @@ fn decode_group_stage1[C: shareable + cross](
                 offsets,
                 list.slice(fetched(src), col, col + s.col_idx_len),
                 kinds[c],
+                s.info.ordered,
                 rows,
             )
         } else {
