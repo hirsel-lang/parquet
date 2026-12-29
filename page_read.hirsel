@@ -2082,6 +2082,17 @@ fn all_ascii(z: Bytes) -> bool noalloc {
     rest < 128
 }
 
+fn check_utf8_span(body: Bytes, from: u64, to: u64, name: String) -> Result[(), Fault] {
+    if to > from && !option.is_some(string.view_utf8(list.slice(body, from, to))) {
+        return Error(Corrupt(joined("invalid UTF-8 in ", name)))
+    }
+    Ok(())
+}
+
+// Walks length-prefixed values and appends their end offsets. When UTF-8 validation is needed,
+// any string whose four-byte length header has only ASCII bytes ((n & 0x80808080) == 0) keeps
+// the surrounding header bytes < 128, so validating the contiguous span is equivalent to
+// validating every string inside it without per-string calls.
 fn parse_var_offsets(
     body: Bytes,
     start: u64,
@@ -2094,23 +2105,35 @@ fn parse_var_offsets(
 ) -> Result[u64, Fault] {
     let unproven = is_text && !all_ascii(list.slice(body, start, end))
     let mut at = start
+    let mut utf8_from = start
     list.reserve(mut offsets, count)
     for _ in 0u64 .. count {
         if 4 > end - at {
+            if unproven {
+                check_utf8_span(body, utf8_from, at, name)?
+            }
             return Error(Truncated)
         }
         let n32: u32 = list.word_le(body, at)
         let n: u64 = int.widen(n32)
         let payload_at = at + 4
         if n > end - payload_at {
+            if unproven {
+                check_utf8_span(body, utf8_from, at, name)?
+            }
             return Error(Truncated)
         }
         let next_at = payload_at + n
-        if unproven && !option.is_some(string.view_utf8(list.slice(body, payload_at, next_at))) {
-            return Error(Corrupt(joined("invalid UTF-8 in ", name)))
+        if unproven && (n32 & 0x80808080u32) != 0u32 {
+            check_utf8_span(body, utf8_from, at, name)?
+            check_utf8_span(body, payload_at, next_at, name)?
+            utf8_from = next_at
         }
         list.push(mut offsets, base_data + (next_at - start))
         at = next_at
+    }
+    if unproven {
+        check_utf8_span(body, utf8_from, at, name)?
     }
     Ok(at)
 }
@@ -2128,26 +2151,37 @@ fn parse_var_rows(
 ) -> Result[u64, Fault] {
     let unproven = is_text && !all_ascii(list.slice(body, start, end))
     let mut at = start
+    let mut utf8_from = start
     list.reserve(mut offsets, list.len(present))
     for p in present {
         if p == 1 {
             if 4 > end - at {
+                if unproven {
+                    check_utf8_span(body, utf8_from, at, name)?
+                }
                 return Error(Truncated)
             }
             let n32: u32 = list.word_le(body, at)
             let n: u64 = int.widen(n32)
             let payload_at = at + 4
             if n > end - payload_at {
+                if unproven {
+                    check_utf8_span(body, utf8_from, at, name)?
+                }
                 return Error(Truncated)
             }
             let next_at = payload_at + n
-            if unproven
-                && !option.is_some(string.view_utf8(list.slice(body, payload_at, next_at))) {
-                return Error(Corrupt(joined("invalid UTF-8 in ", name)))
+            if unproven && (n32 & 0x80808080u32) != 0u32 {
+                check_utf8_span(body, utf8_from, at, name)?
+                check_utf8_span(body, payload_at, next_at, name)?
+                utf8_from = next_at
             }
             at = next_at
         }
         list.push(mut offsets, base_data + (at - start))
+    }
+    if unproven {
+        check_utf8_span(body, utf8_from, at, name)?
     }
     Ok(at)
 }

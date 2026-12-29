@@ -504,6 +504,112 @@ fn knockout5_bulk_var_and_masked_decode_oracle_with_utf8_rejection() -> Result[(
         }
     }
 
+    // Span UTF-8 boundary cases: NUL bytes, lengths crossing 0x80/0x100, split multi-byte,
+    // invalid bytes around len >= 128, and Corrupt-before-Truncated precedence.
+    let mut mixed: Bytes = list.new()
+    let mut s127 = list.filled(125, b'a')
+    list.append(mut s127, b"\xc3\xa9")
+    let mut s128 = list.filled(126, b'b')
+    list.append(mut s128, b"\xc3\xa9")
+    let mut s255 = list.filled(253, b'c')
+    list.append(mut s255, b"\xc3\xa9")
+    let mut s256 = list.filled(254, b'd')
+    list.append(mut s256, b"\xc3\xa9")
+    let valid_cases: List[
+        Bytes,
+    ] = [b"", b"a\x00\xc3\xa9\x00b", take s127, take s128, take s255, take s256]
+    for s in valid_cases {
+        k5_put_u32_le(mut mixed, int.narrow(list.len(s)))
+        list.append(mut mixed, s)
+    }
+    let mut mo: List[u64] = [0u64]
+    parse_var_offsets(mixed, 0, list.len(mixed), 6, true, string.from("t"), 0, mut mo)
+        ?=> |_| "parse_var_offsets rejected valid UTF-8 across header bit boundaries"
+    let mut mro: List[u64] = [0u64]
+    parse_var_rows(
+        mixed,
+        0,
+        list.len(mixed),
+        [0u8, 1u8, 1u8, 0u8, 1u8, 1u8, 1u8, 0u8, 1u8, 0u8],
+        true,
+        string.from("t"),
+        0,
+        mut mro,
+    )
+        ?=> |_| "parse_var_rows rejected valid UTF-8 across header bit boundaries"
+
+    // Split 2-byte UTF-8 sequence across adjacent string boundaries must be rejected.
+    let mut split_bad: Bytes = list.new()
+    k5_put_u32_le(mut split_bad, 1u32)
+    list.push(mut split_bad, 0xc3u8)
+    k5_put_u32_le(mut split_bad, 1u32)
+    list.push(mut split_bad, 0xa9u8)
+    let mut sbo: List[u64] = [0u64]
+    if let Ok(
+        _,
+    ) = parse_var_offsets(
+        split_bad,
+        0,
+        list.len(split_bad),
+        2,
+        true,
+        string.from("t"),
+        0,
+        mut sbo,
+    ) {
+        return Error("parse_var_offsets accepted split UTF-8 across boundary")
+    }
+    let mut sbro: List[u64] = [0u64]
+    if let Ok(
+        _,
+    ) = parse_var_rows(
+        split_bad,
+        0,
+        list.len(split_bad),
+        [1u8, 0u8, 1u8],
+        true,
+        string.from("t"),
+        0,
+        mut sbro,
+    ) {
+        return Error("parse_var_rows accepted split UTF-8 across boundary")
+    }
+
+    // Invalid UTF-8 inside a 128-byte string must be rejected, and invalid UTF-8 before a
+    // truncated tail must report Corrupt rather than Truncated.
+    let mut bad128: Bytes = list.new()
+    k5_put_u32_le(mut bad128, 128u32)
+    list.append(mut bad128, list.filled(127, b'x'))
+    list.push(mut bad128, 0x80u8)
+    let mut b128o: List[u64] = [0u64]
+    if let Ok(
+        _,
+    ) = parse_var_offsets(bad128, 0, list.len(bad128), 1, true, string.from("t"), 0, mut b128o) {
+        return Error("parse_var_offsets accepted invalid UTF-8 in 128-byte string")
+    }
+    let mut bad_then_trunc: Bytes = list.new()
+    k5_put_u32_le(mut bad_then_trunc, 2u32)
+    list.append(mut bad_then_trunc, b"\xffa")
+    k5_put_u32_le(mut bad_then_trunc, 10u32)
+    list.append(mut bad_then_trunc, b"short")
+    let mut bto: List[u64] = [0u64]
+    if let Error(
+        Corrupt(_),
+    ) = parse_var_offsets(
+        bad_then_trunc,
+        0,
+        list.len(bad_then_trunc),
+        2,
+        true,
+        string.from("t"),
+        0,
+        mut bto,
+    ) {
+        ()
+    } else {
+        return Error("parse_var_offsets did not report Corrupt before Truncated")
+    }
+
     // 3. Nullable & required masked PLAIN varlen decode (sparse & dense masks) vs unmasked oracle.
     let rows = 1200u64
     let cols_schema: List[
