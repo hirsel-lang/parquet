@@ -95,6 +95,7 @@ jobs:
         hirsel.ai/parquet@3/parquet/mixed_pages_validate_only_live_ids_against_the_original_dictionary
         hirsel.ai/parquet@3/parquet/schema_cycles_are_path_local_across_id_ranges
         hirsel.ai/parquet@3/parquet/skewed_compressed_frames_preserve_order_and_limits
+        hirsel.ai/parquet@3/parquet/plain_nullable_scatter_matches_scalar_oracle
 
   interop:
     runs-on: ubuntu-24.04
