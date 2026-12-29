@@ -1015,6 +1015,15 @@ fn hash_bytes(b: Bytes, lo: u64, hi: u64) -> u64 {
             let h0 = int.wrapping_mul(w0 ^ 0x9e3779b97f4a7c15u64, 0xbf58476d1ce4e5b9u64)
             return hash_u64((h0 ^ w1) ^ n)
         }
+        if n <= 32 {
+            let w0: u64 = list.word_le(b, lo)
+            let w1: u64 = list.word_le(b, lo + 8)
+            let w2: u64 = list.word_le(b, hi - 16)
+            let w3: u64 = list.word_le(b, hi - 8)
+            let h0 = int.wrapping_mul(w0 ^ 0x9e3779b97f4a7c15u64, 0xbf58476d1ce4e5b9u64) ^ w1
+            let h1 = int.wrapping_mul(w2 ^ 0x94d049bb133111ebu64, 0x9e3779b97f4a7c15u64) ^ w3
+            return hash_u64((int.wrapping_mul(h0, 0x94d049bb133111ebu64) ^ h1) ^ n)
+        }
         return std.check.xxh3(b, lo, hi)
     }
     if n >= 4 {
