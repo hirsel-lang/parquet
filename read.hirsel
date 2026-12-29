@@ -1511,6 +1511,38 @@ fn decode_staged(
     decode_staged_with_index(f, p, n, data, span_idx, l, mut zr)
 }
 
+// Whether the variable columns fit in `limit` bytes even if the longest values are kept.
+fn fits_at_longest(
+    cols: List[ColBuf],
+    rows: u64,
+    projected: u64,
+    kept: u64,
+    limit: u64,
+) -> bool noalloc {
+    let mut left = limit
+    for k in 0u64 .. projected {
+        let n = match cols[k] {
+            BufVar(_, offsets, _, _) => offsets[rows] - offsets[0],
+            BufDictVar(_, offsets, _, _) => {
+                let mut longest = 0u64
+                for i in 1u64 .. list.len(offsets) {
+                    longest = order.max(longest, offsets[i] - offsets[i - 1])
+                }
+                if longest > 0 && kept > left / longest {
+                    return false
+                }
+                longest * kept
+            },
+            BufRaw32(..) | BufDict32(..) | BufRaw64(..) | BufDict64(..) | BufBool(..) => 0,
+        }
+        if n > left {
+            return false
+        }
+        left -= n
+    }
+    true
+}
+
 fn admit_output_masked(
     cols: List[ColBuf],
     rows: u64,
@@ -1523,20 +1555,19 @@ fn admit_output_masked(
     if rows == 0 || (!all_pass && known_kept == 0) {
         return Ok(0u64)
     }
-    let mut kept = rows
-    if !all_pass {
-        kept = 0
-        for r in 0u64 .. rows {
-            if row_mask[r] != 0u8 {
-                kept += 1
-            }
-        }
+    let kept = if all_pass {
+        rows
+    } else {
+        known_kept
     }
     let base = 32 + 64 * projected
     if kept > limit / base {
         return Error(Over("output_bytes"))
     }
     let mut left = (limit - base * kept) / 3
+    if fits_at_longest(cols, rows, projected, kept, left) {
+        return Ok(kept)
+    }
     for k in 0u64 .. projected {
         match cols[k] {
             BufVar(_, offsets, _, _) => {
