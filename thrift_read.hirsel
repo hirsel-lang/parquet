@@ -87,19 +87,25 @@ fn read_count(b: Bytes, mut at: u64) -> Result[u64, Fault] {
     Ok(int.truncate(v))
 }
 
-fn read_binary(b: Bytes, mut at: u64) -> Result[Bytes, Fault] {
+// Where a value lies in the bytes it is read from.
+type Span {
+    lo: u64,
+    hi: u64,
+}
+
+fn read_binary(b: Bytes, mut at: u64) -> Result[Span, Fault] {
     let n = read_varint(b, mut at)?
     if n > list.len(b) - at {
         return Error(Truncated)
     }
-    let out: Bytes = clone(list.slice(b, at, at + n))
+    let lo = at
     at += n
-    Ok(out)
+    Ok(Span(lo, hi: at))
 }
 
 fn read_text(b: Bytes, mut at: u64) -> Result[String, Fault] {
-    let raw = read_binary(b, mut at)?
-    match string.from_utf8(take raw) {
+    let span = read_binary(b, mut at)?
+    match string.from_utf8(clone(list.slice(b, span.lo, span.hi))) {
         Ok(take s) => Ok(take s),
         Error(_) => Error(corrupt("metadata string is not UTF-8")),
     }

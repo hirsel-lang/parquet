@@ -472,10 +472,10 @@ fn leaf_kind(e: Element) -> Result[Kind, String] {
 type RawStats {
     nulls: Option[u64],
     nans: Option[u64],
-    min: Option[Bytes],
-    max: Option[Bytes],
-    legacy_min: Option[Bytes],
-    legacy_max: Option[Bytes],
+    min: Option[Span],
+    max: Option[Span],
+    legacy_min: Option[Span],
+    legacy_max: Option[Span],
 }
 
 fn parse_stats(b: Bytes, mut at: u64) -> Result[RawStats, Fault] {
@@ -521,7 +521,8 @@ fn parse_stats(b: Bytes, mut at: u64) -> Result[RawStats, Fault] {
 type RawChunk {
     external: bool,
     physical: u64,
-    path: List[String],
+    path_at: u64,
+    path_len: u64,
     codec: u64,
     values: u64,
     stored: u64,
@@ -548,11 +549,13 @@ fn parse_meta(b: Bytes, mut at: u64, mut c: RawChunk) -> Result[(), Fault] {
             3 if kind == T_LIST => {
                 let (count, element) = read_list(b, mut at)?
                 expect(element, T_BINARY)?
-                if count > 64 - list.len(c.path) {
+                if count > 64 {
                     return Error(Over("schema depth"))
                 }
+                c.path_at = at
+                c.path_len = count
                 for _ in 0u64 .. count {
-                    list.push(mut c.path, read_text(b, mut at)?)
+                    let _ = read_binary(b, mut at)?
                 }
             },
             4 if kind == T_I32 => {
@@ -584,7 +587,8 @@ fn parse_chunk(b: Bytes, mut at: u64) -> Result[RawChunk, Fault] {
     let mut c = RawChunk(
         external: false,
         physical: 0xffff,
-        path: list.new(),
+        path_at: 0,
+        path_len: 0,
         codec: 0,
         values: 0,
         stored: 0,
@@ -780,6 +784,10 @@ fn signed32(w: u32) -> i64 {
 }
 
 // Decodes a PLAIN-encoded statistics bound, or None when its width is wrong.
+fn stat_in(kind: Kind, b: Bytes, at: Span) -> Option[Cell] {
+    stat_cell(kind, list.slice(b, at.lo, at.hi))
+}
+
 fn stat_cell(kind: Kind, raw: Bytes) -> Option[Cell] {
     let n = list.len(raw)
     match kind {
@@ -849,7 +857,14 @@ fn legacy_ordered(kind: Kind) -> bool {
     }
 }
 
-fn stats_of(kind: Option[Kind], raw: Option[RawStats], ordered: bool, legacy: bool) -> Stats {
+// The statistics `raw` found in `b`.
+fn stats_of(
+    b: Bytes,
+    kind: Option[Kind],
+    raw: Option[RawStats],
+    ordered: bool,
+    legacy: bool,
+) -> Stats {
     let Some(s) = raw else {
         return Stats(nans: None, nulls: None, min: None, max: None)
     }
@@ -857,16 +872,16 @@ fn stats_of(kind: Option[Kind], raw: Option[RawStats], ordered: bool, legacy: bo
         return Stats(nans: s.nans, nulls: s.nulls, min: None, max: None)
     }
     let bounds = if ordered && option.is_some(s.min) && option.is_some(s.max) {
-        (clone(s.min), clone(s.max))
+        (s.min, s.max)
     } else if legacy && legacy_ordered(k) {
-        (clone(s.legacy_min), clone(s.legacy_max))
+        (s.legacy_min, s.legacy_max)
     } else {
         (None, None)
     }
-    let (Some(lo_raw), Some(hi_raw)) = bounds else {
+    let (Some(lo), Some(hi)) = bounds else {
         return Stats(nans: s.nans, nulls: s.nulls, min: None, max: None)
     }
-    let (Some(min), Some(max)) = (stat_cell(k, lo_raw), stat_cell(k, hi_raw)) else {
+    let (Some(min), Some(max)) = (stat_in(k, b, lo), stat_in(k, b, hi)) else {
         return Stats(nans: s.nans, nulls: s.nulls, min: None, max: None)
     }
     Stats(nans: s.nans, nulls: s.nulls, min: Some(take min), max: Some(take max))
@@ -1047,13 +1062,15 @@ fn parse_footer(size: u64, footer_at: u64, meta: Bytes, l: Limits) -> Result[Fil
                 return Error(Unsupported(string.from("external column chunk")))
             }
             let nodes = paths[i].nodes
-            for j in 0u64 .. list.len(nodes) {
-                if j >= list.len(c.path) || c.path[j] != raw.elements[nodes[j]].name {
+            if c.path_len != list.len(nodes) {
+                return Error(corrupt("column chunk path"))
+            }
+            let mut path_at = c.path_at
+            for node in nodes {
+                let part = read_binary(meta, mut path_at)?
+                if list.slice(meta, part.lo, part.hi) != string.as_bytes(raw.elements[node].name) {
                     return Error(corrupt("column chunk path"))
                 }
-            }
-            if list.len(c.path) != list.len(nodes) {
-                return Error(corrupt("column chunk path"))
             }
             if c.physical != int.widen(f.physical) {
                 return Error(corrupt("column chunk type"))
@@ -1110,7 +1127,13 @@ fn parse_footer(size: u64, footer_at: u64, meta: Bytes, l: Limits) -> Result[Fil
                     values: c.values,
                     offset,
                     length: c.stored,
-                    stats: stats_of(f.kind, c.stats, ordered[i], !option.is_some(raw.ordered)),
+                    stats: stats_of(
+                        meta,
+                        f.kind,
+                        c.stats,
+                        ordered[i],
+                        !option.is_some(raw.ordered),
+                    ),
                     offset_index,
                     column_index,
                     ordered: ordered[i],
@@ -1241,8 +1264,8 @@ fn parse_offset_index(b: Bytes) -> Option[List[PageLoc]] {
 
 type RawColumnIndex {
     null_pages: List[bool],
-    min_values: List[Bytes],
-    max_values: List[Bytes],
+    min_values: List[Span],
+    max_values: List[Span],
     null_counts: Option[List[u64]],
 }
 
@@ -1250,8 +1273,8 @@ fn parse_column_index(b: Bytes) -> Option[RawColumnIndex] {
     let mut at = 0u64
     let mut prev = 0i64
     let mut null_pages: List[bool] = list.new()
-    let mut min_values: List[Bytes] = list.new()
-    let mut max_values: List[Bytes] = list.new()
+    let mut min_values: List[Span] = list.new()
+    let mut max_values: List[Span] = list.new()
     let mut null_counts: Option[List[u64]] = None
     loop {
         let Ok((id, kind)) = read_field(b, mut at, mut prev) else {
@@ -1291,10 +1314,10 @@ fn parse_column_index(b: Bytes) -> Option[RawColumnIndex] {
                 }
                 list.reserve(mut min_values, order.min(count, 256u64))
                 for _ in 0u64 .. count {
-                    let Ok(take v) = read_binary(b, mut at) else {
+                    let Ok(v) = read_binary(b, mut at) else {
                         return None
                     }
-                    list.push(mut min_values, take v)
+                    list.push(mut min_values, v)
                 }
             },
             3 if kind == T_LIST => {
@@ -1306,10 +1329,10 @@ fn parse_column_index(b: Bytes) -> Option[RawColumnIndex] {
                 }
                 list.reserve(mut max_values, order.min(count, 256u64))
                 for _ in 0u64 .. count {
-                    let Ok(take v) = read_binary(b, mut at) else {
+                    let Ok(v) = read_binary(b, mut at) else {
                         return None
                     }
-                    list.push(mut max_values, take v)
+                    list.push(mut max_values, v)
                 }
             },
             5 if kind == T_LIST => {
@@ -1395,7 +1418,10 @@ fn parse_page_index(
         let (min_c, max_c): (Option[Cell], Option[Cell]) = if is_null_page || !ordered {
             (None, None)
         } else {
-            match (stat_cell(kind, cidx.min_values[p]), stat_cell(kind, cidx.max_values[p])) {
+            match (
+                stat_in(kind, col_bytes, cidx.min_values[p]),
+                stat_in(kind, col_bytes, cidx.max_values[p]),
+            ) {
                 (Some(take lo), Some(take hi)) => (Some(take lo), Some(take hi)),
                 (None | Some(..), None | Some(..)) => (None, None),
             }

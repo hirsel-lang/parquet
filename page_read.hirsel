@@ -2256,6 +2256,7 @@ fn page_index_prunes(
 }
 
 fn v1_stats_prunes(
+    chunk: Bytes,
     h: Header,
     info: ChunkInfo,
     field: Field,
@@ -2268,7 +2269,7 @@ fn v1_stats_prunes(
     if !option.is_some(h.raw_stats) {
         return false
     }
-    let st = stats_of(Some(kind), h.raw_stats, info.ordered, false)
+    let st = stats_of(chunk, Some(kind), h.raw_stats, info.ordered, false)
     !page_stats_may_match(field, h.values, st, terms)
 }
 
@@ -2853,7 +2854,7 @@ fn decode_chunk_raw32(
                     && has_preds
                     && (
                         page_index_prunes(page_stats, page_idx, decoded, h.values, field, col_preds)
-                            || v1_stats_prunes(h, info, field, kind, col_preds)
+                            || v1_stats_prunes(chunk, h, info, field, kind, col_preds)
                     )
                 let dict_skip = !mask_skip
                     && !stats_skip
@@ -3372,7 +3373,7 @@ fn decode_chunk_raw64(
                     && has_preds
                     && (
                         page_index_prunes(page_stats, page_idx, decoded, h.values, field, col_preds)
-                            || v1_stats_prunes(h, info, field, kind, col_preds)
+                            || v1_stats_prunes(chunk, h, info, field, kind, col_preds)
                     )
                 let dict_skip = !mask_skip
                     && !stats_skip
@@ -3845,7 +3846,7 @@ fn decode_chunk_bool(
                     && has_preds
                     && (
                         page_index_prunes(page_stats, page_idx, decoded, h.values, field, col_preds)
-                            || v1_stats_prunes(h, info, field, Bool, col_preds)
+                            || v1_stats_prunes(chunk, h, info, field, Bool, col_preds)
                     )
                 let dict_skip = !mask_skip
                     && !stats_skip
@@ -4124,7 +4125,7 @@ fn decode_chunk_var(
                     && has_preds
                     && (
                         page_index_prunes(page_stats, page_idx, decoded, h.values, field, col_preds)
-                            || v1_stats_prunes(h, info, field, kind, col_preds)
+                            || v1_stats_prunes(chunk, h, info, field, kind, col_preds)
                     )
                 let dict_skip = !mask_skip
                     && !stats_skip
