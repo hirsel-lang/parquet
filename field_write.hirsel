@@ -32,8 +32,9 @@ fn field_text_push(mut col: ColData, nullable: bool, text: String) -> Result[u64
 fn field_bytes_push[T: readable](mut col: ColData, nullable: bool, x: T) -> Result[u64, Fault] {
     if let ColVar(mut data, mut offsets, mut valid, _, mut rows) = col {
         let start = list.len(data)
-        for i in structure.items::[T](x) {
-            list.push(mut data, field_octet::[i.Type](i.value))
+        for s in structure.scalar::[T, Bytes]() {
+            let raw = s.get(x)
+            list.append(mut data, raw)
         }
         let n = list.len(data) - start
         if n > 0xffffffff {

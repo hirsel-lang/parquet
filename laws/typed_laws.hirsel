@@ -1106,6 +1106,8 @@ pub fn structural_fields_match_runtime_shredding() -> Result[(), String] {
     compare_field_reads(values)?
     compare_field_reads(befores(7, 0xffffffff))?
     compare_field_reads::[Figure]([Dot, Box(7, 42), Named("owned", Some(-1)), Named("", None)])?
+    compare_field_reads(wides(7))?
+    compare_field_reads([field_node(0, 0), field_node(1, 1)])?
     let wide_rows = wides(7)
     let mut wide_table = result.unwrap(field_table::[Wide](Uncompressed, 3))
     for value in wide_rows {

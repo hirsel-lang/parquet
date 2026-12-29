@@ -128,17 +128,17 @@ fn json_field[T: readable](x: T, depth: u64, mut out: std.json.Builder) -> Resul
         return Ok(())
     }
     if let Leaf(Octets) = shape {
-        let mut raw: Bytes = []
-        for i in structure.items::[T](x) {
-            if list.len(raw) == 0xffffffff {
+        let mut text = string.new()
+        for s in structure.scalar::[T, Bytes]() {
+            let raw = s.get(x)
+            if list.len(raw) > 0xffffffff {
                 return Error(count_overflow())
             }
-            list.push(mut raw, field_octet::[i.Type](i.value))
+            std.base64.encode(mut text, raw)
+            std.json.builder_string(mut out, text)
+            return Ok(())
         }
-        let mut text = string.new()
-        std.base64.encode(mut text, raw)
-        std.json.builder_string(mut out, text)
-        return Ok(())
+        return Error(Shape("unsupported structural bytes value"))
     }
     if let ListOf(item) = shape {
         if empty_item(d, item) {
