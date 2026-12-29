@@ -1055,9 +1055,10 @@ pub fn push_decoded_group(mut w: Writer, g: ColumnGroup) -> Result[(), Fault] {
         return Ok(())
     }
     let mask = group_row_mask(g)
+    let at = kept_rows(mask, g.rows, out_rows)
     let mut compacted: List[ColBuf] = list.with_capacity(n)
     for i in 0u64 .. n {
-        let cb = compact_colbuf(g.cols[i], mask, g.rows, out_rows)
+        let cb = compact_colbuf(g.cols[i], mask, at, g.rows)
         if g.fields[i].nullable && !w.columns[i].nullable && colbuf_has_nulls(cb, out_rows) {
             return Error(UnexpectedNull(clone(w.columns[i].name)))
         }

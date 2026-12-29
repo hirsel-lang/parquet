@@ -9813,7 +9813,22 @@ fn compact_fragmented(
     BufVar(take out_data, take out_offs, take out_valid, is_text)
 }
 
-fn compact_colbuf(col: ColBuf, mask: Bytes, rows: u64, kept: u64) -> ColBuf {
+fn kept_rows(mask: Bytes, rows: u64, kept: u64) -> List[u64] {
+    let mut at: List[u64] = list.with_capacity(kept)
+    let mut base = 0u64
+    while base < rows {
+        let mut bits = compact_mask_bits(mask, base, rows)
+        while bits != 0 {
+            list.push(mut at, base + int.widen(int.trailing_zeros(bits)))
+            bits &= bits - 1
+        }
+        base += 32
+    }
+    at
+}
+
+fn compact_colbuf(col: ColBuf, mask: Bytes, at: List[u64], rows: u64) -> ColBuf {
+    let kept = list.len(at)
     match col {
         BufBool(vals, valid) => {
             let has_v = list.len(valid) > 0
@@ -9823,12 +9838,10 @@ fn compact_colbuf(col: ColBuf, mask: Bytes, rows: u64, kept: u64) -> ColBuf {
             } else {
                 list.new()
             }
-            for r in 0u64 .. rows {
-                if mask[r] != 0u8 {
-                    list.push(mut out_vals, vals[r])
-                    if has_v {
-                        list.push(mut out_valid, valid[r])
-                    }
+            for r in at {
+                list.push(mut out_vals, vals[r])
+                if has_v {
+                    list.push(mut out_valid, valid[r])
                 }
             }
             BufBool(take out_vals, take out_valid)
@@ -9841,23 +9854,19 @@ fn compact_colbuf(col: ColBuf, mask: Bytes, rows: u64, kept: u64) -> ColBuf {
             } else {
                 list.new()
             }
-            for r in 0u64 .. rows {
-                if mask[r] != 0u8 {
-                    let w: u32 = list.word_le(raw, r * 4)
-                    list.put_word_le(mut out_raw, w)
-                    if has_v {
-                        list.push(mut out_valid, valid[r])
-                    }
+            for r in at {
+                let w: u32 = list.word_le(raw, r * 4)
+                list.put_word_le(mut out_raw, w)
+                if has_v {
+                    list.push(mut out_valid, valid[r])
                 }
             }
             BufRaw32(take out_raw, take out_valid, kind)
         },
         BufDict32(dict, ids, kind) => {
             let mut out_ids: List[u32] = list.with_capacity(kept)
-            for r in 0u64 .. rows {
-                if mask[r] != 0u8 {
-                    list.push(mut out_ids, ids[r])
-                }
+            for r in at {
+                list.push(mut out_ids, ids[r])
             }
             BufDict32(clone(dict), take out_ids, kind)
         },
@@ -9869,23 +9878,19 @@ fn compact_colbuf(col: ColBuf, mask: Bytes, rows: u64, kept: u64) -> ColBuf {
             } else {
                 list.new()
             }
-            for r in 0u64 .. rows {
-                if mask[r] != 0u8 {
-                    let w: u64 = list.word_le(raw, r * 8)
-                    list.put_word_le(mut out_raw, w)
-                    if has_v {
-                        list.push(mut out_valid, valid[r])
-                    }
+            for r in at {
+                let w: u64 = list.word_le(raw, r * 8)
+                list.put_word_le(mut out_raw, w)
+                if has_v {
+                    list.push(mut out_valid, valid[r])
                 }
             }
             BufRaw64(take out_raw, take out_valid, kind)
         },
         BufDict64(dict, ids, kind) => {
             let mut out_ids: List[u32] = list.with_capacity(kept)
-            for r in 0u64 .. rows {
-                if mask[r] != 0u8 {
-                    list.push(mut out_ids, ids[r])
-                }
+            for r in at {
+                list.push(mut out_ids, ids[r])
             }
             BufDict64(clone(dict), take out_ids, kind)
         },
@@ -9945,10 +9950,8 @@ fn compact_colbuf(col: ColBuf, mask: Bytes, rows: u64, kept: u64) -> ColBuf {
         },
         BufDictVar(dict_data, dict_offsets, ids, is_text) => {
             let mut out_ids: List[u32] = list.with_capacity(kept)
-            for r in 0u64 .. rows {
-                if mask[r] != 0u8 {
-                    list.push(mut out_ids, ids[r])
-                }
+            for r in at {
+                list.push(mut out_ids, ids[r])
             }
             BufDictVar(clone(dict_data), clone(dict_offsets), take out_ids, is_text)
         },

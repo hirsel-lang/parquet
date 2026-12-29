@@ -1088,6 +1088,11 @@ fn answer_pool_req(
                     let mut chunks: List[Chunk] = list.with_capacity(proj_count)
                     let mut err: Option[Fault] = None
                     let dense = all_pass || kept == grp_sh.rows
+                    let at = if dense {
+                        list.new()
+                    } else {
+                        kept_rows(row_mask, grp_sh.rows, kept)
+                    }
                     for c in 0u64 .. proj_count {
                         if dense {
                             if !dst_cols[c].nullable && colbuf_has_nulls(dcols[c], grp_sh.rows) {
@@ -1106,7 +1111,7 @@ fn answer_pool_req(
                             )
                             list.push(mut chunks, take ck)
                         } else {
-                            let comp_cb = compact_colbuf(dcols[c], row_mask, grp_sh.rows, kept)
+                            let comp_cb = compact_colbuf(dcols[c], row_mask, at, grp_sh.rows)
                             if !dst_cols[c].nullable && colbuf_has_nulls(comp_cb, kept) {
                                 err = Some(UnexpectedNull(clone(dst_cols[c].name)))
                                 break
