@@ -245,23 +245,3 @@ fn append_fields[T: readable](mut w: Writer, steps: List[FieldStep], x: T) -> Re
     }
     Ok(())
 }
-
-fn field_append_parallel[T: readable](
-    mut w: ParallelWriter,
-    steps: List[FieldStep],
-    x: T,
-) -> Result[(), Fault] waits {
-    if let Some(mut sw) = replace(mut w.serial_fallback, None) {
-        let result = append_fields(mut sw, steps, x)
-        w.serial_fallback = Some(take sw)
-        return result
-    }
-    let n = write_fields(mut w.cols, steps, x)?
-    w.pending_bytes += n
-    w.pending_rows += 1
-    w.total_rows += 1
-    if w.pending_rows == w.group_rows {
-        submit_group_parallel(mut w)
-    }
-    Ok(())
-}

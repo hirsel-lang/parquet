@@ -2144,7 +2144,17 @@ pub fn table_parallel[T: readable](
 }
 
 pub fn append_parallel[T: readable](mut t: ParallelTable[T], x: T) -> Result[(), Fault] waits {
-    field_append_parallel(mut t.writer, t.steps, x)
+    if let Some(mut sw) = t.writer.serial_fallback {
+        return append_fields(mut sw, t.steps, x)
+    }
+    let n = write_fields(mut t.writer.cols, t.steps, x)?
+    t.writer.pending_bytes += n
+    t.writer.pending_rows += 1
+    t.writer.total_rows += 1
+    if t.writer.pending_rows == t.writer.group_rows {
+        submit_group_parallel(mut t.writer)
+    }
+    Ok(())
 }
 
 pub fn table_rows_parallel[T](t: ParallelTable[T]) -> u64 {
