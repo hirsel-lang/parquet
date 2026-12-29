@@ -1,3 +1,43 @@
+fn null_at(path: String) -> Fault {
+    UnexpectedNull(leaf_name(path))
+}
+
+fn range_at(path: String) -> Fault {
+    OutOfRange(leaf_name(path))
+}
+
+fn unsigned_of(c: Cell, path: String) -> Result[u64, Fault] {
+    match c {
+        Unsigned(x) => Ok(x),
+        Signed(x) => if x < 0 {
+            Error(range_at(path))
+        } else {
+            Ok(int.truncate(x))
+        },
+        Missing => Error(null_at(path)),
+        parquet.Flag(..)
+            | parquet.Real(..)
+            | parquet.Chars(..)
+            | parquet.Octets(..) => Error(Incompatible(leaf_name(path))),
+    }
+}
+
+fn signed_of(c: Cell, path: String) -> Result[i64, Fault] {
+    match c {
+        Signed(x) => Ok(x),
+        Unsigned(x) => if x > 0x7fffffffffffffff {
+            Error(range_at(path))
+        } else {
+            Ok(int.truncate(x))
+        },
+        Missing => Error(null_at(path)),
+        parquet.Flag(..)
+            | parquet.Real(..)
+            | parquet.Chars(..)
+            | parquet.Octets(..) => Error(Incompatible(leaf_name(path))),
+    }
+}
+
 type Conversion: plain + key + cross = Identity | ExtendSigned | ConvertValue
 
 type FieldBinding: plain + cross {
@@ -9,7 +49,6 @@ type FieldBinding: plain + cross {
 
 type FieldReader[T] {
     layout: FieldLayout,
-    flat: bool,
     bound: List[FieldBinding],
 }
 
@@ -95,7 +134,7 @@ fn field_reader[T: buildable](f: File, mode: Evolution) -> Result[FieldReader[T]
             }
         }
     }
-    Ok(FieldReader(layout: take layout, flat, bound: take bound))
+    Ok(FieldReader(layout: take layout, bound: take bound))
 }
 
 fn field_bound_columns[T](r: FieldReader[T]) -> List[String] {
@@ -712,15 +751,42 @@ fn field_json_value[T: buildable](
             if depth >= JSON_DEPTH {
                 return Error(Over("json depth"))
             }
-            let raw = field_json_items(text, mut c)?
             for b in structure.list::[T]() {
-                b.reserve(list.len(raw))
-                for value in raw {
-                    let item = match field_json_decode::[b.Type](value, depth + 1) {
-                        Ok(Some(take item)) => take item,
-                        Ok(None) => return Error(Decode),
-                        Error(take fault) => return Error(take fault),
+                let mut values: List[b.Type] = list.new()
+                let mut unused: List[()] = list.new()
+                let mut failed: Option[Fault] = None
+                let read = std.json.list_of(
+                    mut unused,
+                    text,
+                    mut c,
+                    scoped fn(
+                        value_text: String,
+                        mut value_cursor: std.json.Cursor,
+                    ) -> Result[(), std.json.Error] {
+                        match field_json_value::[b.Type](value_text, mut value_cursor, depth + 1) {
+                            Ok(Some(take item)) => {
+                                list.push(mut values, take item)
+                                Ok(())
+                            },
+                            Ok(None) => {
+                                failed = Some(Decode)
+                                Error(Depth)
+                            },
+                            Error(take fault) => {
+                                failed = Some(take fault)
+                                Error(Depth)
+                            },
+                        }
+                    },
+                )
+                if let Error(_) = read {
+                    return match take failed {
+                        Some(take fault) => Error(take fault),
+                        None => Error(Decode),
                     }
+                }
+                b.reserve(list.len(values))
+                for take item in take values {
                     b.push(take item)
                 }
                 return Ok(Some(b.finish()))
@@ -730,21 +796,104 @@ fn field_json_value[T: buildable](
             if depth >= JSON_DEPTH {
                 return Error(Over("json depth"))
             }
-            let raw = field_json_items(text, mut c)?
             for b in structure.map::[T]() {
-                b.reserve(list.len(raw))
-                for value in raw {
-                    let pair = field_json_items_text(value)?
-                    if list.len(pair) != 2 {
-                        return Error(Decode)
+                let mut pairs: List[(b.Key, b.Value)] = list.new()
+                let mut unused: List[()] = list.new()
+                let mut failed: Option[Fault] = None
+                let read = std.json.list_of(
+                    mut unused,
+                    text,
+                    mut c,
+                    scoped fn(
+                        _pair_text: String,
+                        mut pair_cursor: std.json.Cursor,
+                    ) -> Result[(), std.json.Error] {
+                        let mut pair_index = 0u64
+                        let mut pair_key: Option[b.Key] = None
+                        let mut pair_value: Option[b.Value] = None
+                        let mut pair_unused: List[()] = list.new()
+                        let pair_read = std.json.list_of(
+                            mut pair_unused,
+                            text,
+                            mut pair_cursor,
+                            scoped fn(
+                                value_text: String,
+                                mut value_cursor: std.json.Cursor,
+                            ) -> Result[(), std.json.Error] {
+                                if pair_index == 0 {
+                                    match field_json_value::[b.Key](
+                                        value_text,
+                                        mut value_cursor,
+                                        depth + 2,
+                                    ) {
+                                        Ok(Some(take value)) => {
+                                            pair_key = Some(take value)
+                                        },
+                                        Ok(None) => {
+                                            failed = Some(Decode)
+                                            return Error(Depth)
+                                        },
+                                        Error(take fault) => {
+                                            failed = Some(take fault)
+                                            return Error(Depth)
+                                        },
+                                    }
+                                } else if pair_index == 1 {
+                                    match field_json_value::[b.Value](
+                                        value_text,
+                                        mut value_cursor,
+                                        depth + 2,
+                                    ) {
+                                        Ok(Some(take value)) => {
+                                            pair_value = Some(take value)
+                                        },
+                                        Ok(None) => {
+                                            failed = Some(Decode)
+                                            return Error(Depth)
+                                        },
+                                        Error(take fault) => {
+                                            failed = Some(take fault)
+                                            return Error(Depth)
+                                        },
+                                    }
+                                } else {
+                                    failed = Some(Decode)
+                                    return Error(Depth)
+                                }
+                                pair_index += 1
+                                Ok(())
+                            },
+                        )
+                        if let Error(_) = pair_read {
+                            return Error(Depth)
+                        }
+                        if pair_index != 2 {
+                            failed = Some(Decode)
+                            return Error(Depth)
+                        }
+                        let Some(take key) = pair_key else {
+                            failed = Some(Decode)
+                            return Error(Depth)
+                        }
+                        let Some(take value) = pair_value else {
+                            failed = Some(Decode)
+                            return Error(Depth)
+                        }
+                        list.push(mut pairs, (take key, take value))
+                        Ok(())
+                    },
+                )
+                if let Error(_) = read {
+                    return match take failed {
+                        Some(take fault) => Error(take fault),
+                        None => Error(Decode),
                     }
-                    let Some(take key) = field_json_decode::[b.Key](pair[0], depth + 2)? else {
-                        return Error(Decode)
-                    }
-                    let Some(take item) = field_json_decode::[b.Value](pair[1], depth + 2)? else {
-                        return Error(Decode)
-                    }
-                    if let Some(_) = b.insert(take key, take item) {
+                }
+                b.reserve(list.len(pairs))
+                for pair in take pairs {
+                    let key = clone(pair.0)
+                    let value = clone(pair.1)
+                    if let Some(_) = b.insert(take key, take value) {
                         return Error(Decode)
                     }
                 }
@@ -769,20 +918,55 @@ fn field_json_value[T: buildable](
                 | Undescribed => (),
         },
         ArrayOf(..) => {
-            let raw = field_json_items(text, mut c)?
             for b in structure.array::[T]() {
-                if list.len(raw) != b.len {
+                let limit = b.len
+                let mut values: List[b.Type] = list.new()
+                let mut failed: Option[Fault] = None
+                let mut unused: List[()] = list.new()
+                let read = std.json.list_of(
+                    mut unused,
+                    text,
+                    mut c,
+                    scoped fn(
+                        value_text: String,
+                        mut value_cursor: std.json.Cursor,
+                    ) -> Result[(), std.json.Error] {
+                        if list.len(values) >= limit {
+                            failed = Some(Decode)
+                            return Error(Depth)
+                        }
+                        match field_json_value::[b.Type](value_text, mut value_cursor, depth + 1) {
+                            Ok(Some(take item)) => list.push(mut values, take item),
+                            Ok(None) => {
+                                failed = Some(Decode)
+                                return Error(Depth)
+                            },
+                            Error(take fault) => {
+                                failed = Some(take fault)
+                                return Error(Depth)
+                            },
+                        }
+                        Ok(())
+                    },
+                )
+                if let Error(_) = read {
+                    return match take failed {
+                        Some(take fault) => Error(take fault),
+                        None => Error(Decode),
+                    }
+                }
+                if list.len(values) != limit {
                     return Error(Decode)
                 }
-                for value in raw {
-                    let Some(take item) = field_json_decode::[b.Type](value, depth + 1)? else {
-                        return Error(Decode)
-                    }
+                for take item in take values {
                     if !b.push(take item) {
                         return Error(Decode)
                     }
                 }
-                return Ok(b.finish())
+                return match b.finish() {
+                    Some(take value) => Ok(Some(take value)),
+                    None => Error(Decode),
+                }
             }
         },
         Unit
@@ -831,7 +1015,7 @@ fn field_float(x: f64, path: String) -> Result[f32, Fault] {
     Ok(y)
 }
 
-fn build_field[T: buildable](
+pub fn build_field[T: buildable](
     layout: FieldLayout,
     slots: List[FieldBinding],
     cols: List[ColBuf],
@@ -978,9 +1162,9 @@ fn build_field[T: buildable](
                 let c = field_cell(cols, cells, slots[j].slot, row)
                 let b = match c {
                     Octets(take value) => take value,
+                    Chars(take text) => clone(string.as_bytes(text)),
                     Missing => return Error(null_at(layout.leaves[j].path)),
-                    Chars(..)
-                        | Unsigned(..)
+                    Unsigned(..)
                         | Signed(..)
                         | Flag(..)
                         | Real(..) => return Error(Incompatible(clone(layout.leaves[j].path))),
@@ -1142,121 +1326,14 @@ fn flat_product[T]() -> bool {
     true
 }
 
-fn column32(col: ColBuf, row: u64) -> u32 {
-    if let BufRaw32(raw, _, _) = col {
-        return list.word_le(raw, row * 4)
-    }
-    if let BufDict32(dict, ids, _) = col {
-        return dict[int.widen(ids[row])]
-    }
-    fail("expected a 32-bit column")
-}
-
-fn column64(col: ColBuf, row: u64) -> u64 {
-    if let BufRaw64(raw, _, _) = col {
-        return list.word_le(raw, row * 8)
-    }
-    if let BufDict64(dict, ids, _) = col {
-        return dict[int.widen(ids[row])]
-    }
-    fail("expected a 64-bit column")
-}
-
-fn column_bytes(col: ColBuf, row: u64) -> View[Bytes] in col {
-    if let BufVar(raw, offsets, _, _) = col {
-        return list.slice(raw, offsets[row] + 4, offsets[row + 1])
-    }
-    if let BufDictVar(raw, offsets, ids, _) = col {
-        let id: u64 = int.widen(ids[row])
-        return list.slice(raw, offsets[id] + 4, offsets[id + 1])
-    }
-    fail("expected a byte column")
-}
-
-fn flat_member[T: buildable](col: ColBuf, row: u64) -> T {
-    for s in structure.scalar::[T, u8]() {
-        return s.make(int.truncate(column32(col, row)))
-    }
-    for s in structure.scalar::[T, u16]() {
-        return s.make(int.truncate(column32(col, row)))
-    }
-    for s in structure.scalar::[T, u32]() {
-        return s.make(column32(col, row))
-    }
-    for s in structure.scalar::[T, u64]() {
-        return s.make(column64(col, row))
-    }
-    for s in structure.scalar::[T, i8]() {
-        return s.make(int.truncate(column32(col, row)))
-    }
-    for s in structure.scalar::[T, i16]() {
-        return s.make(int.truncate(column32(col, row)))
-    }
-    for s in structure.scalar::[T, i32]() {
-        return s.make(int.truncate(column32(col, row)))
-    }
-    for s in structure.scalar::[T, i64]() {
-        return s.make(int.truncate(column64(col, row)))
-    }
-    for s in structure.scalar::[T, f32]() {
-        return s.make(float.from_bits32(column32(col, row)))
-    }
-    for s in structure.scalar::[T, f64]() {
-        return s.make(float.from_bits64(column64(col, row)))
-    }
-    for s in structure.scalar::[T, bool]() {
-        let BufBool(raw, _) = col else {
-            fail("expected a boolean column")
-        }
-        return s.make(raw[row] != 0)
-    }
-    for s in structure.scalar::[T, String]() {
-        return s.make(result.unwrap(string.from_utf8(clone(column_bytes(col, row)))))
-    }
-    let tag = if buf_is_null(col, row) {
-        0u32
-    } else {
-        1u32
-    }
-    for v in structure.ordered::[T](tag) {
-        return option.unwrap(v.make(flat_member::[v.Type](col, row)))
-    }
-    fail("expected an optional scalar")
-}
-
-fn flat_row[T: buildable](
-    slots: List[FieldBinding],
-    cols: List[ColBuf],
-    row: u64,
-) -> Result[T, Fault] {
-    for s in structure.ordered::[T](0u32) {
-        let Some(
-            take value,
-        ) = s.make(flat_member::[s.Type](cols[slots[int.widen(s.index)].slot], row)) else {
-            return Error(Decode)
-        }
-        return Ok(take value)
-    }
-    Error(Decode)
-}
-
 fn field_rows[T: buildable](
     layout: FieldLayout,
     slots: List[FieldBinding],
     d: Decoded,
     rows: u64,
-    flat: bool,
     group: bool,
 ) -> Result[List[T], Fault] {
     let mut out: List[T] = list.with_capacity(d.kept)
-    if flat {
-        for i in 0u64 .. rows {
-            if d.all_pass || d.row_mask[i] != 0 {
-                list.push(mut out, flat_row::[T](slots, d.cols, i)?)
-            }
-        }
-        return Ok(take out)
-    }
     let cells: List[List[Cell]] = []
     for i in 0u64 .. rows {
         if d.all_pass || d.row_mask[i] != 0 {
@@ -1287,5 +1364,5 @@ fn field_read_rows[T: buildable](
         l.output_bytes,
     )?
     let slots = field_projection(r, p)?
-    field_rows::[T](r.layout, slots, d, rows, r.flat, false)
+    field_rows::[T](r.layout, slots, d, rows, false)
 }

@@ -1,9 +1,9 @@
 pkg_v1.Package(
     name: "hirsel.ai/parquet",
-    version: "2.0.3",
+    version: "3.0.0",
     min_hirsel: "0.6.0",
-    description: Some("Typed Apache Parquet reading and writing derived from codec declarations."),
-    topics: Some(["parquet", "columnar", "storage", "analytics", "codec"]),
+    description: Some("Typed Apache Parquet reading and writing from structural declarations."),
+    topics: Some(["parquet", "columnar", "storage", "analytics"]),
     charge: ChargeV1,
     sources: [
         ("parquet.hirsel", "parquet"),
@@ -19,7 +19,6 @@ pkg_v1.Package(
         ("field_write.hirsel", "parquet"),
         ("field_read.hirsel", "parquet"),
         ("field_parallel.hirsel", "parquet"),
-        ("assemble.hirsel", "parquet"),
         ("typed.hirsel", "parquet"),
         ("parallel.hirsel", "parquet"),
         ("pool.hirsel", "parquet"),

@@ -1,7 +1,7 @@
 # Hirsel parquet
 
-`hirsel.ai/parquet@2.0.3` reads and writes Apache Parquet files in pure Hirsel.
-One `codec` declaration both writes a table and reads it back. Files from
+`hirsel.ai/parquet@3.0.0` reads and writes Apache Parquet files in pure Hirsel.
+A structural declaration supplies the fields used to write a table and read it back. Files from
 other writers are read through the same typed reader or as untyped cells. The
 package depends on toolchain `std@1`, `hirsel.ai/bitpack@1` and `hirsel.ai/snappy@1`. The
 single-threaded API holds no authority: the caller supplies bytes to read and
@@ -9,7 +9,7 @@ receives bytes to store. Opt-in multi-core row-group parallelism accepts an
 explicit `Tasks` capability (`*_parallel` functions).
 
 ```hirsel
-type Order: codec {
+type Order: codec + readable + buildable {
     id: u64,
     customer: String,
     amount: u32,
@@ -145,8 +145,7 @@ prove that no row can match. Missing statistics and NaN keep the group, and
 ### Typed reads and projection
 
 `reader[T](file, evolution)` binds each leaf of `T` to a file column. The
-`T` comes from the result's type. `read_rows` reassembles each row through
-`T`'s codec, so every value it returns is a complete, validated `T`.
+`T` comes from the result's type. `read_rows` builds each row directly in `T`'s fields, so every value it returns is a complete, validated `T`.
 
 To read fewer columns, declare a smaller type with the fields you need, such
 as `type Amount: codec { amount: u32 }`. Only that type's columns are fetched.

@@ -3,9 +3,9 @@
 // type, and a projection of two columns filtered by amount, which skips the
 // row groups whose statistics rule out a match.
 
-type Status: codec = Open | Shipped(u32) | Cancelled(String)
+pub type Status: codec + readable + buildable = Open | Shipped(u32) | Cancelled(String)
 
-type Order: codec {
+pub type Order: codec + readable + buildable {
     id: u64,
     customer: String,
     amount: u32,
@@ -14,7 +14,7 @@ type Order: codec {
 }
 
 // The columns a report needs, read without the rest.
-type Amount: codec {
+pub type Amount: codec + readable + buildable {
     id: u64,
     amount: u32,
 }
@@ -38,16 +38,22 @@ fn order(i: u64) -> Order {
 }
 
 fn same(a: Order, b: Order) -> bool {
-    let c: std.codec.Codec[Order] = std.codec.of()
-    let mut x: Bytes = list.new()
-    let mut y: Bytes = list.new()
-    if let Error(_) = std.codec.encode(c, mut x, a) {
-        return false
+    let status_same = match (a.status, b.status) {
+        (Open, Open) => true,
+        (Shipped(x), Shipped(y)) => x == y,
+        (Cancelled(x), Cancelled(y)) => x == y,
+        (Open, Shipped(..))
+            | (Open, Cancelled(..))
+            | (Shipped(..), Open)
+            | (Shipped(..), Cancelled(..))
+            | (Cancelled(..), Open)
+            | (Cancelled(..), Shipped(..)) => false,
     }
-    if let Error(_) = std.codec.encode(c, mut y, b) {
-        return false
-    }
-    x == y
+    a.id == b.id
+        && a.customer == b.customer
+        && a.amount == b.amount
+        && a.coupon == b.coupon
+        && status_same
 }
 
 fn fault_text(f: parquet.Fault) -> String {

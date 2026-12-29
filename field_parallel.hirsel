@@ -1,6 +1,5 @@
 fn field_read_meta[T](r: FieldReader[T], f: File, p: Plan, l: Limits) -> Result[ReadMeta, Fault] {
     let mut m = build_read_meta_untyped(f, p, l)?
-    m.field_flat = r.flat
     m.field_slots = field_projection(r, p)?
     Ok(take m)
 }
@@ -21,11 +20,7 @@ fn fold_field_group[T: buildable, C, A](
     let cells: List[List[Cell]] = []
     for i in 0u64 .. grp.rows {
         if d.all_pass || d.row_mask[i] != 0 {
-            let v = if m.field_flat {
-                flat_row::[T](m.field_slots, d.cols, i)?
-            } else {
-                decoded_field_row::[T](layout, m.field_slots, d, cells, i, grp.rows, false)?
-            }
+            let v = decoded_field_row::[T](layout, m.field_slots, d, cells, i, grp.rows, false)?
             step(mut acc, v, ctx)
         }
     }
@@ -308,14 +303,7 @@ fn field_read_rows_parallel[T: buildable](
                 row_mask: clone(g.mask),
                 kept: g.kept,
             )
-            let rows = field_rows::[T](
-                r.layout,
-                m.field_slots,
-                d,
-                f.groups[group].rows,
-                r.flat,
-                true,
-            )?
+            let rows = field_rows::[T](r.layout, m.field_slots, d, f.groups[group].rows, true)?
             emit(group, take rows)
         },
     )?
@@ -325,7 +313,7 @@ fn field_read_rows_parallel[T: buildable](
         for n in 0u64 .. list.len(p.groups) {
             let grp = stage_group_ref(f, p, n, idx, l)?
             let d = typed_columns(meta, grp, data, mut zr)?
-            let rows = field_rows::[T](r.layout, m.field_slots, d, grp.rows, r.flat, true)?
+            let rows = field_rows::[T](r.layout, m.field_slots, d, grp.rows, true)?
             let Decoded(cols, ..) = take d
             keep_columns(mut zr, take cols)
             emit(p.groups[n], take rows)?

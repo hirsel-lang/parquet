@@ -284,18 +284,21 @@ fn field_table_parallel[T: readable](
 }
 
 fn field_append_parallel[T: readable](
-    mut t: ParallelFieldTable[T],
+    mut w: ParallelWriter,
+    steps: List[FieldStep],
     x: T,
 ) -> Result[(), Fault] waits {
-    if let Some(mut sw) = t.writer.serial_fallback {
-        return append_fields(mut sw, t.steps, x)
+    if let Some(mut sw) = replace(mut w.serial_fallback, None) {
+        let result = append_fields(mut sw, steps, x)
+        w.serial_fallback = Some(take sw)
+        return result
     }
-    let n = write_fields(mut t.writer.cols, t.steps, x)?
-    t.writer.pending_bytes += n
-    t.writer.pending_rows += 1
-    t.writer.total_rows += 1
-    if t.writer.pending_rows == t.writer.group_rows {
-        submit_group_parallel(mut t.writer)
+    let n = write_fields(mut w.cols, steps, x)?
+    w.pending_bytes += n
+    w.pending_rows += 1
+    w.total_rows += 1
+    if w.pending_rows == w.group_rows {
+        submit_group_parallel(mut w)
     }
     Ok(())
 }
@@ -312,7 +315,7 @@ fn write_field_groups_parallel[T: readable, C: shareable + cross](
     emit: scoped fn(Bytes) -> Result[(), Fault] waits,
 ) -> Result[u64, Fault] waits {
     let l = field_layout::[T]()?
-    generate_groups::[T, C, List[FieldStep]](
+    generate_field_groups::[T, C, List[FieldStep]](
         tasks,
         workers,
         groups,
@@ -323,9 +326,9 @@ fn write_field_groups_parallel[T: readable, C: shareable + cross](
         fill,
         emit,
         leaf_columns(l.leaves),
-        fn(c: Compression, n: u64) -> Result[GroupEncoder[T, List[FieldStep]], Fault] {
+        fn(c: Compression, n: u64) -> Result[FieldGroupState[T, List[FieldStep]], Fault] {
             let FieldTable(writer, steps) = field_table::[T](c, n)?
-            Ok(GroupEncoder(
+            Ok(FieldGroupState(
                 writer: take writer,
                 state: take steps,
                 push: fn(mut w: Writer, mut steps: List[FieldStep], x: T) -> Result[(), Fault] {

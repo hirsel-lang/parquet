@@ -558,52 +558,54 @@ fn validate_compression(c: Compression) -> Result[(), Fault] {
     }
 }
 
-type GroupEncoder[T, S] {
+type FieldGroupState[T, S] {
     writer: Writer,
     state: S,
     push: fn(mut Writer, mut S, T) -> Result[(), Fault],
 }
 
-type GenWriteInit[T, C: shareable + cross, S]: cross {
-    start: fn(Compression, u64) -> Result[GroupEncoder[T, S], Fault],
+type FieldWriteInit[T, C: shareable + cross, S]: cross {
+    start: fn(Compression, u64) -> Result[FieldGroupState[T, S], Fault],
     worker_id: u64,
     compression: u8,
     group_rows: u64,
     ctx: Shared[C],
     fill: fn(u64, C, scoped fn(T) -> Result[(), Fault]) -> Result[(), Fault],
-    tx: Client[GenWriteRes],
+    tx: Client[FieldWriteRes],
 }
 
-type GenWriteRes: cross =
-    GenWriteReady(u64, Client[u64])
-    | GenWriteOk(u64, u64, Shared[EncodedGroups])
-    | GenWriteErr(u64, u64, FaultMsg)
-    | GenWriteDown(u64, Option[FaultMsg])
+type FieldWriteRes: cross =
+    FieldWriteReady(u64, Client[u64])
+    | FieldWriteOk(u64, u64, Shared[EncodedGroups])
+    | FieldWriteErr(u64, u64, FaultMsg)
+    | FieldWriteDown(u64, Option[FaultMsg])
 
-fn make_gen_write_down(w: u64, take opt: Option[FaultMsg]) -> GenWriteRes {
-    GenWriteDown(w, take opt)
+fn make_field_write_down(w: u64, take opt: Option[FaultMsg]) -> FieldWriteRes {
+    FieldWriteDown(w, take opt)
 }
 
-fn drain_gen_write_down(rx: Inbox[GenWriteRes], target_w: u64) -> Fault waits {
+fn drain_field_write_down(rx: Inbox[FieldWriteRes], target_w: u64) -> Fault waits {
     loop {
         match conn.receive(rx) {
-            Ok(GenWriteDown(w, take opt)) => {
+            Ok(FieldWriteDown(w, take opt)) => {
                 if w == target_w || option.is_some(opt) {
                     return worker_down_fault(take opt)
                 }
             },
-            Ok(parquet.GenWriteReady(..) | parquet.GenWriteOk(..) | parquet.GenWriteErr(..)) => (),
+            Ok(
+                parquet.FieldWriteReady(..) | parquet.FieldWriteOk(..) | parquet.FieldWriteErr(..),
+            ) => (),
             Error(e) => return inbox_err_fault(e),
         }
     }
 }
 
-fn gen_write_worker[T, C: shareable + cross, S](take init: GenWriteInit[T, C, S]) waits {
-    let GenWriteInit(start, worker_id, compression, group_rows, ctx, fill, tx) = take init
+fn field_write_worker[T, C: shareable + cross, S](take init: FieldWriteInit[T, C, S]) waits {
+    let FieldWriteInit(start, worker_id, compression, group_rows, ctx, fill, tx) = take init
     let Ok((take wtx, take rx)) = conn.new::[u64](1, bytes 1024) else {
         return
     }
-    if let Error(_) = conn.send(tx, GenWriteReady(worker_id, take wtx)) {
+    if let Error(_) = conn.send(tx, FieldWriteReady(worker_id, take wtx)) {
         return
     }
     let comp = unpack_compression(compression)
@@ -614,7 +616,7 @@ fn gen_write_worker[T, C: shareable + cross, S](take init: GenWriteInit[T, C, S]
             loop {
                 match conn.receive(rx) {
                     Ok(g) => {
-                        let _ = conn.send(tx, GenWriteErr(worker_id, g, clone(msg)))
+                        let _ = conn.send(tx, FieldWriteErr(worker_id, g, clone(msg)))
                     },
                     Error(_) => break,
                 }
@@ -661,19 +663,19 @@ fn gen_write_worker[T, C: shareable + cross, S](take init: GenWriteInit[T, C, S]
                 let enc = pack_encoded_groups(take out_bytes, tbl.writer.groups)
                 list.clear(mut tbl.writer.groups)
                 let sh = shared.new(take enc)
-                if let Error(_) = conn.send(tx, GenWriteOk(worker_id, g, take sh)) {
+                if let Error(_) = conn.send(tx, FieldWriteOk(worker_id, g, take sh)) {
                     break
                 }
             },
             Error(take f) => {
-                let _ = conn.send(tx, GenWriteErr(worker_id, g, pack_fault(f)))
+                let _ = conn.send(tx, FieldWriteErr(worker_id, g, pack_fault(f)))
             },
         }
     }
 }
 
 fn write_groups_serial[T, C: shareable + cross, S](
-    start: fn(Compression, u64) -> Result[GroupEncoder[T, S], Fault],
+    start: fn(Compression, u64) -> Result[FieldGroupState[T, S], Fault],
     groups: u64,
     compression: Compression,
     group_rows: u64,
@@ -703,7 +705,7 @@ fn write_groups_serial[T, C: shareable + cross, S](
         }
     }
     let total = rows(t.writer)
-    let GroupEncoder(writer, ..) = take t
+    let FieldGroupState(writer, ..) = take t
     let tail = finish(take writer)
     emit(tail)?
     Ok(total)
@@ -715,7 +717,7 @@ fn write_groups_serial[T, C: shareable + cross, S](
 ///
 /// Each worker calls `fill(group_index, ctx, push)` to populate and encode its
 /// row group(s), keeping in-flight memory bounded by the worker window.
-pub fn write_groups_parallel[T: codec, C: shareable + cross](
+pub fn write_groups_parallel[T: readable, C: shareable + cross](
     tasks: Tasks,
     workers: u64,
     groups: u64,
@@ -726,9 +728,7 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
     fill: fn(u64, C, scoped fn(T) -> Result[(), Fault]) -> Result[(), Fault],
     emit: scoped fn(Bytes) -> Result[(), Fault] waits,
 ) -> Result[u64, Fault] waits {
-    let c: std.codec.Codec[T] = std.codec.of()
-    let l = layout_of(c)?
-    generate_groups::[T, C, CodecFields[T]](
+    write_field_groups_parallel(
         tasks,
         workers,
         groups,
@@ -738,21 +738,10 @@ pub fn write_groups_parallel[T: codec, C: shareable + cross](
         take ctx,
         fill,
         emit,
-        columns(l),
-        fn(c: Compression, n: u64) -> Result[GroupEncoder[T, CodecFields[T]], Fault] {
-            let Table(writer, state) = table::[T](c, n)?
-            Ok(GroupEncoder(
-                writer: take writer,
-                state: take state,
-                push: fn(mut w: Writer, mut state: CodecFields[T], x: T) -> Result[(), Fault] {
-                    append_codec(mut w, mut state, x)
-                },
-            ))
-        },
     )
 }
 
-fn generate_groups[T, C: shareable + cross, S](
+fn generate_field_groups[T, C: shareable + cross, S](
     tasks: Tasks,
     workers: u64,
     groups: u64,
@@ -763,7 +752,7 @@ fn generate_groups[T, C: shareable + cross, S](
     fill: fn(u64, C, scoped fn(T) -> Result[(), Fault]) -> Result[(), Fault],
     emit: scoped fn(Bytes) -> Result[(), Fault] waits,
     take cols: List[Column],
-    start: fn(Compression, u64) -> Result[GroupEncoder[T, S], Fault],
+    start: fn(Compression, u64) -> Result[FieldGroupState[T, S], Fault],
 ) -> Result[u64, Fault] waits {
     if list.len(cols) == 0 {
         return Error(Rejected(NoColumns))
@@ -780,15 +769,15 @@ fn generate_groups[T, C: shareable + cross, S](
     let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
-    ) = conn.new::[GenWriteRes](res_slots, bytes res_chan_bytes(res_slots)) else {
+    ) = conn.new::[FieldWriteRes](res_slots, bytes res_chan_bytes(res_slots)) else {
         return write_groups_serial(start, groups, compression, group_rows, notes, ctx, fill, emit)
     }
     let shared_ctx = shared.new(take ctx)
     let comp_code = pack_compression(compression)
     let worker_fn: fn(
-        take GenWriteInit[T, C, S],
-    ) -> () waits = fn(take init: GenWriteInit[T, C, S]) -> () waits {
-        gen_write_worker::[T, C, S](take init)
+        take FieldWriteInit[T, C, S],
+    ) -> () waits = fn(take init: FieldWriteInit[T, C, S]) -> () waits {
+        field_write_worker::[T, C, S](take init)
     }
     let mut watchers: List[Task[()]] = list.with_capacity(plan_workers)
     let mut all_groups: List[Group] = list.with_capacity(groups)
@@ -803,7 +792,7 @@ fn generate_groups[T, C: shareable + cross, S](
             let rtx = take res_tx
             let mut budget = worker_budget
             for w in 0u64 .. plan_workers {
-                let init = GenWriteInit(
+                let init = FieldWriteInit(
                     start,
                     worker_id: w,
                     compression: comp_code,
@@ -821,7 +810,7 @@ fn generate_groups[T, C: shareable + cross, S](
                     take init,
                     worker_fn,
                     conn.client(rtx),
-                    make_gen_write_down,
+                    make_field_write_down,
                 ) {
                     Some((take wh, used_budget)) => {
                         budget = used_budget
@@ -842,7 +831,7 @@ fn generate_groups[T, C: shareable + cross, S](
         let mut startup_done = 0u64
         while startup_done < spawned && option.is_none(failed) {
             match conn.receive(rx) {
-                Ok(GenWriteReady(w, take wtx)) => {
+                Ok(FieldWriteReady(w, take wtx)) => {
                     txs[w] = Some(take wtx)
                     list.push(mut idle, w)
                     if !startup_seen[w] {
@@ -850,7 +839,7 @@ fn generate_groups[T, C: shareable + cross, S](
                         startup_done += 1
                     }
                 },
-                Ok(GenWriteDown(w, take opt)) => {
+                Ok(FieldWriteDown(w, take opt)) => {
                     if option.is_some(opt) || startup_seen[w] {
                         failed = Some(worker_down_fault(take opt))
                         break
@@ -858,7 +847,7 @@ fn generate_groups[T, C: shareable + cross, S](
                     startup_seen[w] = true
                     startup_done += 1
                 },
-                Ok(parquet.GenWriteOk(..) | parquet.GenWriteErr(..)) => (),
+                Ok(parquet.FieldWriteOk(..) | parquet.FieldWriteErr(..)) => (),
                 Error(e) => {
                     failed = Some(inbox_err_fault(e))
                     break
@@ -900,7 +889,7 @@ fn generate_groups[T, C: shareable + cross, S](
                     }
                     if st != 0u8 {
                         txs[w] = None
-                        failed = Some(drain_gen_write_down(rx, w))
+                        failed = Some(drain_field_write_down(rx, w))
                         break
                     }
                     next_send += 1
@@ -910,16 +899,16 @@ fn generate_groups[T, C: shareable + cross, S](
                     break
                 }
                 match conn.receive(rx) {
-                    Ok(GenWriteReady(w, take wtx)) => {
+                    Ok(FieldWriteReady(w, take wtx)) => {
                         txs[w] = Some(take wtx)
                         list.push(mut idle, w)
                     },
-                    Ok(GenWriteOk(w, g, take sh)) => {
+                    Ok(FieldWriteOk(w, g, take sh)) => {
                         in_flight -= 1
                         list.push(mut idle, w)
                         ready[g] = Some(take sh)
                     },
-                    Ok(GenWriteErr(w, g, take fm)) => {
+                    Ok(FieldWriteErr(w, g, take fm)) => {
                         in_flight -= 1
                         list.push(mut idle, w)
                         if g < first_err_idx {
@@ -927,7 +916,7 @@ fn generate_groups[T, C: shareable + cross, S](
                             first_err = Some(unpack_fault(fm))
                         }
                     },
-                    Ok(GenWriteDown(_, take opt)) => {
+                    Ok(FieldWriteDown(_, take opt)) => {
                         failed = Some(worker_down_fault(take opt))
                         break
                     },
@@ -938,16 +927,16 @@ fn generate_groups[T, C: shareable + cross, S](
                 }
                 loop {
                     match conn.try_receive(rx) {
-                        Ok(GenWriteReady(w, take wtx)) => {
+                        Ok(FieldWriteReady(w, take wtx)) => {
                             txs[w] = Some(take wtx)
                             list.push(mut idle, w)
                         },
-                        Ok(GenWriteOk(w, g, take sh)) => {
+                        Ok(FieldWriteOk(w, g, take sh)) => {
                             in_flight -= 1
                             list.push(mut idle, w)
                             ready[g] = Some(take sh)
                         },
-                        Ok(GenWriteErr(w, g, take fm)) => {
+                        Ok(FieldWriteErr(w, g, take fm)) => {
                             in_flight -= 1
                             list.push(mut idle, w)
                             if g < first_err_idx {
@@ -955,7 +944,7 @@ fn generate_groups[T, C: shareable + cross, S](
                                 first_err = Some(unpack_fault(fm))
                             }
                         },
-                        Ok(GenWriteDown(_, take opt)) => {
+                        Ok(FieldWriteDown(_, take opt)) => {
                             failed = Some(worker_down_fault(take opt))
                             break
                         },
@@ -1010,7 +999,7 @@ fn generate_groups[T, C: shareable + cross, S](
                                 }
                                 if st != 0u8 {
                                     txs[w] = None
-                                    failed = Some(drain_gen_write_down(rx, w))
+                                    failed = Some(drain_field_write_down(rx, w))
                                     break
                                 }
                                 next_send += 1
@@ -1068,7 +1057,7 @@ fn generate_groups[T, C: shareable + cross, S](
                             }
                             if st != 0u8 {
                                 txs[w] = None
-                                failed = Some(drain_gen_write_down(rx, w))
+                                failed = Some(drain_field_write_down(rx, w))
                                 break
                             }
                             next_send += 1
@@ -2172,41 +2161,25 @@ pub fn finish_parallel(take w0: ParallelWriter) -> Bytes waits {
 /// A streaming typed table writer that compresses and encodes completed row
 /// groups in parallel across up to `workers` units.
 pub opaque type ParallelTable[T] {
-    codec: std.codec.Codec[T],
-    layout: Layout,
     writer: ParallelWriter,
-    scratch: Bytes,
-    fast_shred: Option[List[FastShredOp]],
+    steps: List[FieldStep],
 }
 
-pub fn table_parallel[T: codec](
+pub fn table_parallel[T: readable](
     tasks: Tasks,
     workers: u64,
     compression: Compression,
     group_rows: u64,
 ) -> Result[ParallelTable[T], Fault] waits {
-    let c: std.codec.Codec[T] = std.codec.of()
-    let l = layout_of(c)?
-    let fast_shred = compile_fast_shred(l.versions[0].1, l)
-    let w = writer_parallel(tasks, columns(l), compression, group_rows, workers) ?=> |e| Rejected(e)
-    Ok(ParallelTable(
-        codec: c,
-        layout: take l,
-        writer: take w,
-        scratch: list.with_capacity(128),
-        fast_shred: take fast_shred,
-    ))
+    let ParallelFieldTable(
+        writer,
+        steps,
+    ) = field_table_parallel::[T](tasks, workers, compression, group_rows)?
+    Ok(ParallelTable(writer: take writer, steps: take steps))
 }
 
-pub fn append_parallel[T](mut t: ParallelTable[T], x: T) -> Result[(), Fault] waits {
-    list.clear(mut t.scratch)
-    std.codec.encode(t.codec, mut t.scratch, x) ?=> |_| Over("value too large to encode")
-    if let Some(ops) = t.fast_shred {
-        return fast_shred_push_parallel(mut t.writer, ops, t.scratch)
-    }
-    let cells = shred(t.layout, 0, t.scratch)?
-    push_cells_parallel(mut t.writer, cells)
-    Ok(())
+pub fn append_parallel[T: readable](mut t: ParallelTable[T], x: T) -> Result[(), Fault] waits {
+    field_append_parallel(mut t.writer, clone(t.steps), x)
 }
 
 pub fn table_rows_parallel[T](t: ParallelTable[T]) -> u64 {
@@ -2222,7 +2195,7 @@ pub fn table_release_parallel[T](mut t: ParallelTable[T]) -> Bytes {
 }
 
 pub fn table_finish_parallel[T](take t: ParallelTable[T]) -> Bytes waits {
-    let ParallelTable(codec: _, layout: _, writer, scratch: _, fast_shred: _) = take t
+    let ParallelTable(writer, steps: _) = take t
     finish_parallel(take writer)
 }
 
@@ -2358,9 +2331,6 @@ type ReadMeta: shareable + cross {
     col_physical: Bytes,
     has_filter: bool,
     pred_bytes: Bytes,
-    has_fast: bool,
-    fast_op_bytes: Bytes,
-    field_flat: bool,
     field_slots: List[FieldBinding],
     bound_slots: List[u64],
     bound_names_bytes: Bytes,
@@ -2469,87 +2439,12 @@ fn build_read_meta_untyped(f: File, p: Plan, l: Limits) -> Result[ReadMeta, Faul
         col_physical: take col_physical,
         has_filter,
         pred_bytes: take pred_bytes,
-        has_fast: false,
-        fast_op_bytes: list.new(),
-        field_flat: false,
         field_slots: list.new(),
         bound_slots: list.new(),
         bound_names_bytes: list.new(),
         bound_name_lens: list.new(),
         bound_present: list.new(),
     ))
-}
-
-fn build_read_meta_typed[T](r: Reader[T], f: File, p: Plan, l: Limits) -> Result[ReadMeta, Fault] {
-    let mut meta = build_read_meta_untyped(f, p, l)?
-    let projected = list.len(p.columns)
-    let mut slots: List[Option[u64]] = list.with_capacity(list.len(r.names))
-    let mut bound_slots: List[u64] = list.with_capacity(list.len(r.names))
-    let mut bound_names_bytes: Bytes = list.new()
-    let mut bound_name_lens: List[u64] = list.with_capacity(list.len(r.names))
-    let mut bound_present: Bytes = list.with_capacity(list.len(r.names))
-    for rn in r.names {
-        let Some(name) = rn else {
-            list.push(mut slots, None)
-            list.push(mut bound_slots, PAR_NONE_SLOT)
-            list.push(mut bound_present, 0u8)
-            list.push(mut bound_name_lens, 0u64)
-            continue
-        }
-        let mut found: Option[u64] = None
-        for k in 0u64 .. projected {
-            if f.fields[p.columns[k]].name == name {
-                found = Some(k)
-            }
-        }
-        let Some(k) = found else {
-            return Error(Partial(clone(name)))
-        }
-        list.push(mut slots, Some(k))
-        list.push(mut bound_slots, k)
-        list.push(mut bound_present, 1u8)
-        let nb = string.as_bytes(name)
-        list.append(mut bound_names_bytes, nb)
-        list.push(mut bound_name_lens, list.len(nb))
-    }
-    meta.bound_slots = take bound_slots
-    meta.bound_names_bytes = take bound_names_bytes
-    meta.bound_name_lens = take bound_name_lens
-    meta.bound_present = take bound_present
-    if let Some(ops) = r.fast_assemble {
-        if let Some(col_slots) = resolve_op_slots(ops, slots) {
-            let mut fast_op_bytes: Bytes = list.new()
-            let n = list.len(ops)
-            put_u64_le(mut fast_op_bytes, n)
-            for j in 0u64 .. n {
-                let fop = ops[j]
-                list.push(mut fast_op_bytes, fop.op)
-                list.push(
-                    mut fast_op_bytes,
-                    if fop.opt {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-                list.push(
-                    mut fast_op_bytes,
-                    if fop.exact {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-                put_u64_le(mut fast_op_bytes, fop.leaf)
-                put_u64_le(mut fast_op_bytes, col_slots[j])
-                put_bytes_len(mut fast_op_bytes, fop.default_bytes)
-                put_str_len(mut fast_op_bytes, fop.path)
-            }
-            meta.has_fast = true
-            meta.fast_op_bytes = take fast_op_bytes
-        }
-    }
-    Ok(take meta)
 }
 
 type UnpackedReadMeta {
@@ -2559,7 +2454,6 @@ type UnpackedReadMeta {
     nullable: List[bool],
     proj_count: u64,
     pred: Option[CompiledPred],
-    fast_ops: Option[(List[FastAssembleOp], List[u64])],
     bound_slots: List[Option[u64]],
     under: Map[String, bool],
 }
@@ -2599,37 +2493,6 @@ fn unpack_read_meta(m: ReadMeta) -> UnpackedReadMeta {
     } else {
         None
     }
-    let fast_ops = if m.has_fast {
-        let mut at = 0u64
-        let cnt = take_u64_le(m.fast_op_bytes, mut at)
-        let mut ops: List[FastAssembleOp] = list.with_capacity(cnt)
-        let mut col_slots: List[u64] = list.with_capacity(cnt)
-        for _ in 0u64 .. cnt {
-            let op = m.fast_op_bytes[at]
-            let opt = m.fast_op_bytes[at + 1] != 0
-            let exact = m.fast_op_bytes[at + 2] != 0
-            at += 3
-            let leaf = take_u64_le(m.fast_op_bytes, mut at)
-            let slot = take_u64_le(m.fast_op_bytes, mut at)
-            let default_bytes = take_bytes_len(m.fast_op_bytes, mut at)
-            let path = take_str_len(m.fast_op_bytes, mut at)
-            list.push(
-                mut ops,
-                FastAssembleOp(
-                    op,
-                    opt,
-                    leaf,
-                    exact,
-                    default_bytes: take default_bytes,
-                    path: take path,
-                ),
-            )
-            list.push(mut col_slots, slot)
-        }
-        Some((take ops, take col_slots))
-    } else {
-        None
-    }
     let bn = list.len(m.bound_slots)
     let mut bound_slots: List[Option[u64]] = list.with_capacity(bn)
     let mut under: Map[String, bool] = map.new()
@@ -2659,7 +2522,6 @@ fn unpack_read_meta(m: ReadMeta) -> UnpackedReadMeta {
         nullable: take nullable,
         proj_count: m.proj_count,
         pred: take pred,
-        fast_ops: take fast_ops,
         bound_slots: take bound_slots,
         under: take under,
     )
@@ -2987,249 +2849,7 @@ fn drain_fold_down[A: cross](rx: Inbox[FoldRes[A]], target_w: u64) -> Fault wait
     }
 }
 
-fn fold_group_local[T, C, A](
-    codec: std.codec.Codec[T],
-    layout: Layout,
-    schema: std.codec.Schema,
-    meta: UnpackedReadMeta,
-    grp: GroupSpanRef,
-    data: Bytes,
-    ctx: C,
-    init: fn(u64, C) -> A,
-    step: fn(mut A, T, C) -> (),
-    mut zr: DecodeReuse,
-) -> Result[A, Fault] {
-    let mut acc = init(grp.group_idx, ctx)
-    if let Some((ops, col_slots)) = meta.fast_ops {
-        let Decoded(
-            cols: decoded,
-            all_pass: _,
-            row_mask: mask,
-            kept,
-        ) = typed_columns(meta, grp, data, mut zr)?
-        let gplan = compile_group_plan(ops, col_slots, decoded, meta.nullable)
-        if grp.all_pass {
-            if gplan.fixed_row_bytes > 0 {
-                let block = order.min(1024u64, grp.rows)
-                let stride = gplan.fixed_row_bytes
-                let mut batch_raw: Bytes = list.with_capacity(block * stride)
-                list.fill(mut batch_raw, block * stride, 0u8)
-                let mut base = 0u64
-                while base < grp.rows {
-                    let cnt = order.min(block, grp.rows - base)
-                    assemble_fixed_block(gplan, ops, decoded, base, cnt, mut batch_raw)
-                    let mut at = 0u64
-                    for _ in 0u64 .. cnt {
-                        let v = std.codec.take_with(batch_raw, mut at, codec) ?=> |_| Decode
-                        step(mut acc, v, ctx)
-                    }
-                    if at != cnt * stride {
-                        return Error(Decode)
-                    }
-                    base += cnt
-                }
-                return Ok(take acc)
-            }
-            let block = order.min(256u64, grp.rows)
-            if gplan.all_fast {
-                let mut cursors: List[u64] = list.with_capacity(block)
-                list.fill(mut cursors, block, 0u64)
-                let mut batch_raw: Bytes = list.with_capacity(block * 96)
-                let mut base = 0u64
-                while base < grp.rows {
-                    let cnt = order.min(block, grp.rows - base)
-                    let total = assemble_var_block(
-                        gplan,
-                        ops,
-                        decoded,
-                        base,
-                        cnt,
-                        mut cursors,
-                        mut batch_raw,
-                    )
-                    let mut at = 0u64
-                    for _ in 0u64 .. cnt {
-                        let v = std.codec.take_with(batch_raw, mut at, codec) ?=> |_| Decode
-                        step(mut acc, v, ctx)
-                    }
-                    if at != total {
-                        return Error(Decode)
-                    }
-                    base += cnt
-                }
-                return Ok(take acc)
-            }
-            let mut batch_raw: Bytes = list.with_capacity(block * 96)
-            let mut base = 0u64
-            while base < grp.rows {
-                let cnt = order.min(block, grp.rows - base)
-                list.clear(mut batch_raw)
-                for row_i in base .. base + cnt {
-                    assemble_row_plan(gplan, ops, decoded, row_i, mut batch_raw)?
-                }
-                let mut at = 0u64
-                for _ in 0u64 .. cnt {
-                    let v = std.codec.take_with(batch_raw, mut at, codec) ?=> |_| Decode
-                    step(mut acc, v, ctx)
-                }
-                if at != list.len(batch_raw) {
-                    return Error(Decode)
-                }
-                base += cnt
-            }
-            return Ok(take acc)
-        }
-        if kept == 0 {
-            return Ok(take acc)
-        }
-        let mut raw: Bytes = list.with_capacity(128)
-        for row_i in 0u64 .. grp.rows {
-            if mask[row_i] != 0 {
-                list.clear(mut raw)
-                assemble_row_plan(gplan, ops, decoded, row_i, mut raw)?
-                let mut at = 0u64
-                let v = std.codec.take_with(raw, mut at, codec) ?=> |_| Decode
-                if at != list.len(raw) {
-                    return Error(Decode)
-                }
-                step(mut acc, v, ctx)
-            }
-        }
-        return Ok(take acc)
-    }
-    // General fallback for non-flat schemas (sums, JSON lists/maps, nested options).
-    let (take decoded, selected_rows) = group_cells(meta, grp, data, mut zr)?
-    let width = list.len(meta.bound_slots)
-    let mut row = Row(cells: list.with_capacity(width), under: clone(meta.under))
-    let mut raw: Bytes = list.new()
-    let mut active: List[u64] = list.new()
-    let root = std.codec.schema_root(schema)
-    for r in 0u64 .. selected_rows {
-        list.clear(mut row.cells)
-        for s in meta.bound_slots {
-            match s {
-                Some(k) => list.push(mut row.cells, clone(decoded[k][r])),
-                None => list.push(mut row.cells, Missing),
-            }
-        }
-        list.clear(mut raw)
-        list.clear(mut active)
-        build_expr(layout, schema, root, 0, row, "", mut active, mut raw)?
-        let v = std.codec.decode(codec, raw) ?=> |_| Decode
-        step(mut acc, v, ctx)
-    }
-    Ok(take acc)
-}
-
-fn fold_worker[T: codec, C: shareable + cross, A: cross](take init: FoldInit[T, C, A]) waits {
-    let FoldInit(
-        worker_id,
-        workers,
-        meta: meta_sh,
-        data: data_sh,
-        ctx: ctx_sh,
-        init: init_fn,
-        step: step_fn,
-        tx,
-    ) = take init
-    let Ok((take wtx, take rx)) = conn.new::[Shared[GroupSpanRef]](1, bytes PAR_CONN_BYTES) else {
-        return
-    }
-    if let Error(_) = conn.send(tx, FoldReady(worker_id, take wtx)) {
-        return
-    }
-    let codec: std.codec.Codec[T] = std.codec.of()
-    let layout = match layout_of(codec) {
-        Ok(take l) => take l,
-        Error(take f) => {
-            let msg = pack_fault(f)
-            loop {
-                match conn.receive(rx) {
-                    Ok(take gsh) => {
-                        let pidx = gsh.plan_idx
-                        let _ = conn.send(tx, FoldErr(worker_id, pidx, clone(msg)))
-                    },
-                    Error(_) => break,
-                }
-            }
-            return
-        },
-    }
-    let schema = clone(layout.versions[0].1)
-    let meta = unpack_read_meta(meta_sh)
-    let mut zr = worker_decode_reuse(workers)
-    loop {
-        let gsh = match conn.receive(rx) {
-            Ok(take g) => take g,
-            Error(_) => break,
-        }
-        let pidx = gsh.plan_idx
-        match fold_group_local::[T, C, A](
-            codec,
-            layout,
-            schema,
-            meta,
-            gsh,
-            data_sh,
-            ctx_sh,
-            init_fn,
-            step_fn,
-            mut zr,
-        ) {
-            Ok(take acc) => {
-                if let Error(_) = conn.send(tx, FoldOk(worker_id, pidx, take acc)) {
-                    break
-                }
-            },
-            Error(take f) => {
-                if let Error(_) = conn.send(tx, FoldErr(worker_id, pidx, pack_fault(f))) {
-                    break
-                }
-            },
-        }
-    }
-}
-
-fn fold_rows_serial[T: codec, C, A](
-    r: Reader[T],
-    f: File,
-    p: Plan,
-    meta: ReadMeta,
-    data: Bytes,
-    span_idx: SpanIndex,
-    l: Limits,
-    ctx: C,
-    init: fn(u64, C) -> A,
-    step: fn(mut A, T, C) -> (),
-) -> Result[List[A], Fault] waits {
-    let ng = list.len(p.groups)
-    let umeta = unpack_read_meta(meta)
-    let schema = clone(r.layout.versions[0].1)
-    let mut zr = new_decode_reuse()
-    let mut out: List[A] = list.with_capacity(ng)
-    for n in 0u64 .. ng {
-        let grp = stage_group_ref(f, p, n, span_idx, l)?
-        let acc = fold_group_local::[T, C, A](
-            r.codec,
-            r.layout,
-            schema,
-            umeta,
-            grp,
-            data,
-            ctx,
-            init,
-            step,
-            mut zr,
-        )?
-        list.push(mut out, take acc)
-    }
-    Ok(take out)
-}
-
-/// Decodes and folds surviving planned row groups in parallel across up to
-/// `workers` units, returning one accumulator per group in deterministic plan
-/// order. Avoids materializing `List[T]` in memory, keeping peak RSS minimal.
-pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
+pub fn fold_rows_parallel[T: buildable, C: shareable + cross, A: cross](
     tasks: Tasks,
     workers: u64,
     r: Reader[T],
@@ -3242,30 +2862,7 @@ pub fn fold_rows_parallel[T: codec, C: shareable + cross, A: cross](
     init: fn(u64, C) -> A,
     step: fn(mut A, T, C) -> (),
 ) -> Result[List[A], Fault] waits {
-    let ng = list.len(p.groups)
-    if ng == 0 {
-        return Ok(list.new())
-    }
-    let meta = build_read_meta_typed(r, f, p, l)?
-    run_row_folds::[T, C, A](
-        tasks,
-        workers,
-        f,
-        p,
-        data,
-        spans,
-        l,
-        take meta,
-        take ctx,
-        init,
-        step,
-        fn(take winit: FoldInit[T, C, A]) -> () waits {
-            fold_worker::[T, C, A](take winit)
-        },
-        scoped fn(m: ReadMeta, idx: SpanIndex, c: C) -> Result[List[A], Fault] waits {
-            fold_rows_serial::[T, C, A](r, f, p, m, data, idx, l, c, init, step)
-        },
-    )
+    field_fold_rows_parallel(tasks, workers, r.fields, f, p, data, spans, l, take ctx, init, step)
 }
 
 fn run_row_folds[T, C: shareable + cross, A: cross](
@@ -3551,231 +3148,6 @@ type WireInit[G: shareable + cross]: cross {
     tx: Client[WireRes[G]],
 }
 
-fn assemble_group_wire(
-    layout: Layout,
-    schema: std.codec.Schema,
-    meta: UnpackedReadMeta,
-    grp: GroupSpanRef,
-    data: Bytes,
-    mut zr: DecodeReuse,
-) -> Result[WireGroupOut, Fault] {
-    if let Some((ops, col_slots)) = meta.fast_ops {
-        let Decoded(
-            cols: decoded,
-            all_pass: _,
-            row_mask: mask,
-            kept: kept_cnt,
-        ) = typed_columns(meta, grp, data, mut zr)?
-        let gplan = compile_group_plan(ops, col_slots, decoded, meta.nullable)
-        if grp.all_pass {
-            if gplan.fixed_row_bytes > 0 {
-                let stride = gplan.fixed_row_bytes
-                let total_bytes = grp.rows * stride
-                let mut wire: Bytes = list.with_capacity(total_bytes)
-                list.fill(mut wire, total_bytes, 0u8)
-                let block = order.min(1024u64, grp.rows)
-                let mut base = 0u64
-                let mut scratch: Bytes = list.with_capacity(block * stride)
-                list.fill(mut scratch, block * stride, 0u8)
-                while base < grp.rows {
-                    let cnt = order.min(block, grp.rows - base)
-                    assemble_fixed_block(gplan, ops, decoded, base, cnt, mut scratch)
-                    copy_bytes_into(mut wire, base * stride, scratch, 0, cnt * stride)
-                    base += cnt
-                }
-                return Ok(WireGroupOut(rows: grp.rows, wire: take wire))
-            }
-            let block = order.min(256u64, grp.rows)
-            let mut wire: Bytes = list.with_capacity(grp.rows * 64)
-            if gplan.all_fast {
-                let mut cursors: List[u64] = list.with_capacity(block)
-                list.fill(mut cursors, block, 0u64)
-                let mut batch_raw: Bytes = list.with_capacity(block * 96)
-                let mut base = 0u64
-                while base < grp.rows {
-                    let cnt = order.min(block, grp.rows - base)
-                    let total = assemble_var_block(
-                        gplan,
-                        ops,
-                        decoded,
-                        base,
-                        cnt,
-                        mut cursors,
-                        mut batch_raw,
-                    )
-                    list.append(mut wire, list.slice(batch_raw, 0, total))
-                    base += cnt
-                }
-                return Ok(WireGroupOut(rows: grp.rows, wire: take wire))
-            }
-            for row_i in 0u64 .. grp.rows {
-                assemble_row_plan(gplan, ops, decoded, row_i, mut wire)?
-            }
-            return Ok(WireGroupOut(rows: grp.rows, wire: take wire))
-        }
-        if kept_cnt == 0 {
-            return Ok(WireGroupOut(rows: 0u64, wire: list.new()))
-        }
-        let mut wire: Bytes = list.new()
-        let mut kept = 0u64
-        for row_i in 0u64 .. grp.rows {
-            if mask[row_i] != 0u8 {
-                assemble_row_plan(gplan, ops, decoded, row_i, mut wire)?
-                kept += 1
-            }
-        }
-        return Ok(WireGroupOut(rows: kept, wire: take wire))
-    }
-    let (take decoded, selected_rows) = group_cells(meta, grp, data, mut zr)?
-    let width = list.len(meta.bound_slots)
-    let mut row = Row(cells: list.with_capacity(width), under: clone(meta.under))
-    let mut wire: Bytes = list.new()
-    let mut active: List[u64] = list.new()
-    let root = std.codec.schema_root(schema)
-    let mut kept = 0u64
-    for r in 0u64 .. selected_rows {
-        list.clear(mut row.cells)
-        for s in meta.bound_slots {
-            match s {
-                Some(k) => list.push(mut row.cells, clone(decoded[k][r])),
-                None => list.push(mut row.cells, Missing),
-            }
-        }
-        list.clear(mut active)
-        build_expr(layout, schema, root, 0, row, "", mut active, mut wire)?
-        kept += 1
-    }
-    Ok(WireGroupOut(rows: kept, wire: take wire))
-}
-
-fn wire_read_worker[T: codec](take init: WireInit[WireGroupOut]) waits {
-    let WireInit(worker_id, workers, meta: meta_sh, data: data_sh, tx) = take init
-    let Ok((take wtx, take rx)) = conn.new::[Shared[GroupSpanRef]](1, bytes PAR_CONN_BYTES) else {
-        return
-    }
-    if let Error(_) = conn.send(tx, WireReady(worker_id, take wtx)) {
-        return
-    }
-    let codec: std.codec.Codec[T] = std.codec.of()
-    let layout = match layout_of(codec) {
-        Ok(take l) => take l,
-        Error(take f) => {
-            let msg = pack_fault(f)
-            loop {
-                match conn.receive(rx) {
-                    Ok(take gsh) => {
-                        let pidx = gsh.plan_idx
-                        let _ = conn.send(tx, WireErr(worker_id, pidx, clone(msg)))
-                    },
-                    Error(_) => break,
-                }
-            }
-            return
-        },
-    }
-    let schema = clone(layout.versions[0].1)
-    let meta = unpack_read_meta(meta_sh)
-    let mut zr = worker_decode_reuse(workers)
-    loop {
-        let gsh = match conn.receive(rx) {
-            Ok(take g) => take g,
-            Error(_) => break,
-        }
-        let pidx = gsh.plan_idx
-        match assemble_group_wire(layout, schema, meta, gsh, data_sh, mut zr) {
-            Ok(take wout) => {
-                let sh = shared.new(take wout)
-                if let Error(_) = conn.send(tx, WireOk(worker_id, pidx, take sh)) {
-                    break
-                }
-            },
-            Error(take f) => {
-                if let Error(_) = conn.send(tx, WireErr(worker_id, pidx, pack_fault(f))) {
-                    break
-                }
-            },
-        }
-    }
-}
-
-fn decode_wire_group[T](codec: std.codec.Codec[T], wout: WireGroupOut) -> Result[List[T], Fault] {
-    let mut out: List[T] = list.with_capacity(wout.rows)
-    let mut at = 0u64
-    for _ in 0u64 .. wout.rows {
-        list.push(mut out, std.codec.take_with(wout.wire, mut at, codec) ?=> |_| Decode)
-    }
-    if at != list.len(wout.wire) {
-        return Error(Decode)
-    }
-    Ok(take out)
-}
-
-fn read_rows_serial[T](
-    r: Reader[T],
-    f: File,
-    p: Plan,
-    meta: ReadMeta,
-    data: Bytes,
-    span_idx: SpanIndex,
-    l: Limits,
-    emit: scoped fn(u64, take List[T]) -> Result[(), Fault] waits,
-) -> Result[(), Fault] waits {
-    let umeta = unpack_read_meta(meta)
-    let schema = clone(r.layout.versions[0].1)
-    let mut zr = new_decode_reuse()
-    for n in 0u64 .. list.len(p.groups) {
-        let grp = stage_group_ref(f, p, n, span_idx, l)?
-        let wout = assemble_group_wire(r.layout, schema, umeta, grp, data, mut zr)?
-        let rows = decode_wire_group(r.codec, wout)?
-        emit(p.groups[n], take rows)?
-    }
-    Ok(())
-}
-
-/// Reads every planned row group in parallel across up to `workers` units,
-/// emitting `(group_index, rows)` in strict deterministic plan order with
-/// bounded in-flight memory.
-pub fn read_rows_parallel[T: codec](
-    tasks: Tasks,
-    workers: u64,
-    r: Reader[T],
-    f: File,
-    p: Plan,
-    data: Bytes,
-    spans: Spans,
-    l: Limits,
-    emit: scoped fn(u64, take List[T]) -> Result[(), Fault] waits,
-) -> Result[(), Fault] waits {
-    let ng = list.len(p.groups)
-    if ng == 0 {
-        return Ok(())
-    }
-    let meta = build_read_meta_typed(r, f, p, l)?
-    let span_idx = build_span_index(f.size, list.len(data), spans)?
-    let meta_sh = shared.new(take meta)
-    let ran = run_row_reads::[WireGroupOut](
-        tasks,
-        workers,
-        f,
-        p,
-        data,
-        span_idx,
-        l,
-        meta_sh,
-        fn(take winit: WireInit[WireGroupOut]) -> () waits {
-            wire_read_worker::[T](take winit)
-        },
-        scoped fn(group: u64, sh: WireGroupOut) -> Result[(), Fault] waits {
-            let rows = decode_wire_group(r.codec, sh)?
-            emit(group, take rows)
-        },
-    )?
-    if !ran {
-        return read_rows_serial(r, f, p, meta_sh, data, span_idx, l, emit)
-    }
-    Ok(())
-}
-
 fn run_row_reads[G: shareable + cross](
     tasks: Tasks,
     workers: u64,
@@ -4029,9 +3401,21 @@ fn run_row_reads[G: shareable + cross](
     Ok(true)
 }
 
-/// Reads all surviving rows across the plan in parallel and returns them in
-/// deterministic file order.
-pub fn read_all_rows_parallel[T: codec](
+pub fn read_rows_parallel[T: buildable](
+    tasks: Tasks,
+    workers: u64,
+    r: Reader[T],
+    f: File,
+    p: Plan,
+    data: Bytes,
+    spans: Spans,
+    l: Limits,
+    emit: scoped fn(u64, take List[T]) -> Result[(), Fault] waits,
+) -> Result[(), Fault] waits {
+    field_read_rows_parallel(tasks, workers, r.fields, f, p, data, spans, l, emit)
+}
+
+pub fn read_all_rows_parallel[T: buildable](
     tasks: Tasks,
     workers: u64,
     r: Reader[T],
@@ -4041,24 +3425,7 @@ pub fn read_all_rows_parallel[T: codec](
     spans: Spans,
     l: Limits,
 ) -> Result[List[T], Fault] waits {
-    let mut out: List[T] = list.new()
-    read_rows_parallel(
-        tasks,
-        workers,
-        r,
-        f,
-        p,
-        data,
-        spans,
-        l,
-        scoped fn(_group: u64, take rows: List[T]) -> Result[(), Fault] {
-            for take row in take rows {
-                list.push(mut out, take row)
-            }
-            Ok(())
-        },
-    )?
-    Ok(take out)
+    field_read_all_rows_parallel(tasks, workers, r.fields, f, p, data, spans, l)
 }
 
 type BatchGroupOut: shareable + cross {
@@ -4452,7 +3819,7 @@ type ColGroupWriteInit[C: shareable + cross]: cross {
     schema: Shared[ColSchemaPack],
     ctx: Shared[C],
     fill: fn(u64, C, scoped fn(List[ColumnInput]) -> Result[(), Fault]) -> Result[(), Fault],
-    tx: Client[GenWriteRes],
+    tx: Client[FieldWriteRes],
 }
 
 fn col_group_write_worker[C: shareable + cross](take init: ColGroupWriteInit[C]) waits {
@@ -4460,7 +3827,7 @@ fn col_group_write_worker[C: shareable + cross](take init: ColGroupWriteInit[C])
     let Ok((take wtx, take rx)) = conn.new::[u64](1, bytes 1024) else {
         return
     }
-    if let Error(_) = conn.send(tx, GenWriteReady(worker_id, take wtx)) {
+    if let Error(_) = conn.send(tx, FieldWriteReady(worker_id, take wtx)) {
         return
     }
     let columns = unpack_col_schema(schema)
@@ -4472,7 +3839,7 @@ fn col_group_write_worker[C: shareable + cross](take init: ColGroupWriteInit[C])
             loop {
                 match conn.receive(rx) {
                     Ok(g) => {
-                        let _ = conn.send(tx, GenWriteErr(worker_id, g, clone(msg)))
+                        let _ = conn.send(tx, FieldWriteErr(worker_id, g, clone(msg)))
                     },
                     Error(_) => break,
                 }
@@ -4514,12 +3881,12 @@ fn col_group_write_worker[C: shareable + cross](take init: ColGroupWriteInit[C])
                 let enc = pack_encoded_groups(take out_bytes, w.groups)
                 list.clear(mut w.groups)
                 let sh = shared.new(take enc)
-                if let Error(_) = conn.send(tx, GenWriteOk(worker_id, g, take sh)) {
+                if let Error(_) = conn.send(tx, FieldWriteOk(worker_id, g, take sh)) {
                     break
                 }
             },
             Error(take f) => {
-                let _ = conn.send(tx, GenWriteErr(worker_id, g, pack_fault(f)))
+                let _ = conn.send(tx, FieldWriteErr(worker_id, g, pack_fault(f)))
             },
         }
     }
@@ -4610,7 +3977,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
     let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
-    ) = conn.new::[GenWriteRes](res_slots, bytes res_chan_bytes(res_slots)) else {
+    ) = conn.new::[FieldWriteRes](res_slots, bytes res_chan_bytes(res_slots)) else {
         return write_column_groups_serial(columns, groups, compression, notes, ctx, fill, emit)
     }
     let schema_sh = shared.new(pack_col_schema(columns, compression))
@@ -4648,7 +4015,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                     take init,
                     worker_fn,
                     conn.client(rtx),
-                    make_gen_write_down,
+                    make_field_write_down,
                 ) {
                     Some((take wh, used_budget)) => {
                         budget = used_budget
@@ -4669,7 +4036,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
         let mut startup_done = 0u64
         while startup_done < spawned && option.is_none(failed) {
             match conn.receive(rx) {
-                Ok(GenWriteReady(w, take wtx)) => {
+                Ok(FieldWriteReady(w, take wtx)) => {
                     txs[w] = Some(take wtx)
                     list.push(mut idle, w)
                     if !startup_seen[w] {
@@ -4677,7 +4044,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                         startup_done += 1
                     }
                 },
-                Ok(GenWriteDown(w, take opt)) => {
+                Ok(FieldWriteDown(w, take opt)) => {
                     if option.is_some(opt) || startup_seen[w] {
                         failed = Some(worker_down_fault(take opt))
                         break
@@ -4685,7 +4052,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                     startup_seen[w] = true
                     startup_done += 1
                 },
-                Ok(parquet.GenWriteOk(..) | parquet.GenWriteErr(..)) => (),
+                Ok(parquet.FieldWriteOk(..) | parquet.FieldWriteErr(..)) => (),
                 Error(e) => {
                     failed = Some(inbox_err_fault(e))
                     break
@@ -4727,7 +4094,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                     }
                     if st != 0u8 {
                         txs[w] = None
-                        failed = Some(drain_gen_write_down(rx, w))
+                        failed = Some(drain_field_write_down(rx, w))
                         break
                     }
                     next_send += 1
@@ -4737,16 +4104,16 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                     break
                 }
                 match conn.receive(rx) {
-                    Ok(GenWriteReady(w, take wtx)) => {
+                    Ok(FieldWriteReady(w, take wtx)) => {
                         txs[w] = Some(take wtx)
                         list.push(mut idle, w)
                     },
-                    Ok(GenWriteOk(w, g, take sh)) => {
+                    Ok(FieldWriteOk(w, g, take sh)) => {
                         in_flight -= 1
                         list.push(mut idle, w)
                         ready[g] = Some(take sh)
                     },
-                    Ok(GenWriteErr(w, g, take fm)) => {
+                    Ok(FieldWriteErr(w, g, take fm)) => {
                         in_flight -= 1
                         list.push(mut idle, w)
                         if g < first_err_idx {
@@ -4754,7 +4121,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                             first_err = Some(unpack_fault(fm))
                         }
                     },
-                    Ok(GenWriteDown(_, take opt)) => {
+                    Ok(FieldWriteDown(_, take opt)) => {
                         failed = Some(worker_down_fault(take opt))
                         break
                     },
@@ -4765,16 +4132,16 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                 }
                 loop {
                     match conn.try_receive(rx) {
-                        Ok(GenWriteReady(w, take wtx)) => {
+                        Ok(FieldWriteReady(w, take wtx)) => {
                             txs[w] = Some(take wtx)
                             list.push(mut idle, w)
                         },
-                        Ok(GenWriteOk(w, g, take sh)) => {
+                        Ok(FieldWriteOk(w, g, take sh)) => {
                             in_flight -= 1
                             list.push(mut idle, w)
                             ready[g] = Some(take sh)
                         },
-                        Ok(GenWriteErr(w, g, take fm)) => {
+                        Ok(FieldWriteErr(w, g, take fm)) => {
                             in_flight -= 1
                             list.push(mut idle, w)
                             if g < first_err_idx {
@@ -4782,7 +4149,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                                 first_err = Some(unpack_fault(fm))
                             }
                         },
-                        Ok(GenWriteDown(_, take opt)) => {
+                        Ok(FieldWriteDown(_, take opt)) => {
                             failed = Some(worker_down_fault(take opt))
                             break
                         },
@@ -4836,7 +4203,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                                 }
                                 if st != 0u8 {
                                     txs[w] = None
-                                    failed = Some(drain_gen_write_down(rx, w))
+                                    failed = Some(drain_field_write_down(rx, w))
                                     break
                                 }
                                 next_send += 1
@@ -4883,7 +4250,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
                             }
                             if st != 0u8 {
                                 txs[w] = None
-                                failed = Some(drain_gen_write_down(rx, w))
+                                failed = Some(drain_field_write_down(rx, w))
                                 break
                             }
                             next_send += 1
