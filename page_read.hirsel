@@ -4276,6 +4276,7 @@ fn decode_chunk_var(
                                 return Error(Truncated)
                             }
                             if by_mask {
+                                let unproven = is_text && !all_ascii(list.slice(body, start, bend))
                                 let mut pat = start
                                 let mut run_start = start
                                 let mut run_end = start
@@ -4293,7 +4294,7 @@ fn decode_chunk_var(
                                         }
                                         let next_at = payload_at + n
                                         if mask[decoded + j] != 0u8 {
-                                            if is_text
+                                            if unproven
                                                 && !option
                                                     .is_some(string
                                                     .view_utf8(list.slice(
@@ -4381,6 +4382,7 @@ fn decode_chunk_var(
                         append_validity(mut valid, decoded, h.values, present)
                     }
                     if use_mask {
+                        let unproven = is_text && !all_ascii(list.slice(body, start, bend))
                         let mut pat = start
                         let mut run_start = start
                         let mut run_end = start
@@ -4399,7 +4401,7 @@ fn decode_chunk_var(
                                 }
                                 let next_at = payload_at + n
                                 if mask[decoded + j] != 0u8 {
-                                    if is_text
+                                    if unproven
                                         && !option
                                             .is_some(string
                                             .view_utf8(list.slice(body, payload_at, next_at))) {
