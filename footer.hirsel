@@ -760,7 +760,7 @@ fn parse_file(b: Bytes, l: Limits) -> Result[RawFile, Fault] {
                         if t == T_STOP {
                             break
                         }
-                        if which == 1 {
+                        if which == 1 && t == T_STRUCT {
                             type_defined = true
                         }
                         skip(b, mut at, t, false, 2)?

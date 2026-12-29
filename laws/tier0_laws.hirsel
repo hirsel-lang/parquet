@@ -1289,9 +1289,11 @@ fn t0c_write_ci(
 
 // Synthesize a valid multi-page Parquet file with explicit V1 DataPageHeader
 // statistics AND Parquet OffsetIndex + ColumnIndex (including an all-null page,
-// distinct value-range pages, and a NaN-containing float page). Without column orders the
-// bounds mean nothing by the format, so that file has them the wrong way round.
-fn build_column_index_parquet(ordered: bool) -> Bytes {
+// distinct value-range pages, and a NaN-containing float page). Column orders are a struct by
+// the format. With another type, or without any, the bounds mean nothing, so those files have
+// them the wrong way round.
+fn build_column_index_parquet(order: Option[u8]) -> Bytes {
+    let ordered = order == Some(T_STRUCT)
     // Two columns: `k: Int(64)` (nullable, 4 pages of 30 rows = 120 rows)
     // and `x: Double` (nullable, 4 pages of 30 rows = 120 rows).
     // Page 0: all NULL on k, finite [0..29] on x
@@ -1555,12 +1557,16 @@ fn build_column_index_parquet(ordered: bool) -> Bytes {
     i64_field(mut foot, mut rg, 3, 120)
     end_struct(mut foot)
     // Field 7: column_orders (2x TYPE_DEFINED_ORDER)
-    if ordered {
+    if let Some(kind) = order {
         list_field(mut foot, mut fp, 7, 2, T_STRUCT)
         for _ in 0u64 .. 2 {
             let mut co = 0u8
-            field(mut foot, mut co, 1, T_STRUCT)
-            end_struct(mut foot)
+            if kind == T_STRUCT {
+                field(mut foot, mut co, 1, T_STRUCT)
+                end_struct(mut foot)
+            } else {
+                i32_field(mut foot, mut co, 1, 99)
+            }
             end_struct(mut foot)
         }
     }
@@ -1695,8 +1701,9 @@ pub fn tier0c_late_materialization_and_pruning_match_naive_full_decode_oracle(
     let mut rng = 0xc0decafe00112233u64
 
     // 1. Verify ColumnIndex + OffsetIndex + V1 DataPageHeader.statistics pruning.
-    for ordered in [true, false] {
-        let ci_data = build_column_index_parquet(ordered)
+    let orders: List[Option[u8]] = [Some(T_STRUCT), Some(T_I32), None]
+    for order in orders {
+        let ci_data = build_column_index_parquet(order)
         let ci_file = open(ci_data, limits()) ?=> |_| "open ci_file"
         if !option.is_some(ci_file.groups[0].chunks[0].column_index)
             || !option.is_some(ci_file.groups[0].chunks[0].offset_index) {
@@ -1737,7 +1744,7 @@ pub fn tier0c_late_materialization_and_pruning_match_naive_full_decode_oracle(
                     columns: take proj,
                     groups: None,
                     filter: Some(clone(ci_preds[i])),
-                ), "colidx-\(ordered)-\(i)",
+                ), "colidx-\(option.unwrap_or(order, 0))-\(i)",
             )?
         }
     }
