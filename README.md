@@ -141,6 +141,8 @@ The filter is a `Pred`: comparisons, `IsNull`, `NotNull`, `And` and `Or`.
 Comparisons with null are false. A group is skipped only when its statistics
 prove that no row can match. Missing statistics and NaN keep the group, and
 `plan.skipped` lists the skipped groups. A skipped group is never fetched.
+Text in a row that the filter removes is not checked for valid UTF-8, so a
+filtered read can accept a file that an unfiltered read refuses with `Corrupt`.
 
 ### Typed reads and projection
 
