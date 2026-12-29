@@ -1061,7 +1061,7 @@ fn wrap_event(take x: FieldEvent) -> Result[FieldKind, ()] {
 }
 
 pub type FieldNode: codec {
-    @wire("key") id: u64,
+    id: u64,
     kind: FieldKind,
     label: Option[Option[String]],
     result: Result[Bytes, i8],
