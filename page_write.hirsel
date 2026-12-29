@@ -367,6 +367,21 @@ fn hybrid_u8(mut out: Bytes, xs: Bytes, lo: u64, count: u64) {
     let mut pending_start = 0u64
     let mut pending = 0u64
     while at < count {
+        if pending != 0 {
+            // A later run gets its own header only from 17 values on, and so fills a whole word.
+            let from = at
+            while at + 16 <= count {
+                let w: u64 = list.word_le(xs, lo + at)
+                if w == int.wrapping_mul(w & 0xff, 0x0101010101010101u64) {
+                    break
+                }
+                at += 8
+            }
+            while xs[lo + at - 1] == xs[lo + at] {
+                at -= 1
+            }
+            pending += at - from
+        }
         let value = xs[lo + at]
         let mut end = at + 1
         if end < count && xs[lo + end] == value {
