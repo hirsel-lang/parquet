@@ -1601,10 +1601,16 @@ fn consume_hybrid(
     let mask = (1u64 << width) - 1
     let dense = list.len(present) == 0
     let filter = list.len(matches) > 0
+    let total_rows = list.len(present)
     if materialize {
-        list.reserve(mut out, order.min(count, order.max((end - start) * 8, 256u64)))
+        if !dense {
+            list.reserve(mut out, total_rows)
+        } else {
+            list.reserve(mut out, order.min(count, order.max((end - start) * 8, 256u64)))
+        }
     }
     let mut scratch: List[u32] = list.new()
+    let null_v: Simd[u32, 8] = simd.splat(NULL_ID)
     let mut row = 0u64
     let mut want = count
     while want > 0 {
@@ -1621,8 +1627,73 @@ fn consume_hybrid(
             row += remaining
             continue
         }
+        if !dense && repeated && materialize && !filter {
+            let val_v: Simd[u32, 8] = simd.splat(value)
+            while remaining >= 8 && row + 8 <= total_rows {
+                let pw: u64 = list.word_le(present, row)
+                if pw == 0x0101010101010101u64 {
+                    list.put_lanes(mut out, val_v, 8)
+                    remaining -= 8
+                } else if pw == 0u64 {
+                    list.put_lanes(mut out, null_v, 8)
+                } else {
+                    let v0 = if (pw & 1u64) != 0 {
+                        value
+                    } else {
+                        NULL_ID
+                    }
+                    let v1 = if (pw & 0x100u64) != 0 {
+                        value
+                    } else {
+                        NULL_ID
+                    }
+                    let v2 = if (pw & 0x10000u64) != 0 {
+                        value
+                    } else {
+                        NULL_ID
+                    }
+                    let v3 = if (pw & 0x1000000u64) != 0 {
+                        value
+                    } else {
+                        NULL_ID
+                    }
+                    let v4 = if (pw & 0x100000000u64) != 0 {
+                        value
+                    } else {
+                        NULL_ID
+                    }
+                    let v5 = if (pw & 0x10000000000u64) != 0 {
+                        value
+                    } else {
+                        NULL_ID
+                    }
+                    let v6 = if (pw & 0x1000000000000u64) != 0 {
+                        value
+                    } else {
+                        NULL_ID
+                    }
+                    let v7 = if (pw & 0x100000000000000u64) != 0 {
+                        value
+                    } else {
+                        NULL_ID
+                    }
+                    list.put_lanes(mut out, simd.from([v0, v1, v2, v3, v4, v5, v6, v7]), 8)
+                    remaining -= int.widen(int.count_ones(pw))
+                }
+                row += 8
+            }
+            for _ in 0u64 .. remaining {
+                while present[row] == 0u8 {
+                    list.push(mut out, NULL_ID)
+                    row += 1
+                }
+                list.push(mut out, value)
+                row += 1
+            }
+            continue
+        }
         while remaining > 0 {
-            let n = order.min(remaining, 512u64)
+            let n = order.min(remaining, 4096u64)
             if dense && materialize {
                 let base = list.len(out)
                 unpack_checked_literals(b, at, width, mask, n, dlen, mut out)?
@@ -1658,6 +1729,80 @@ fn consume_hybrid(
                         )
                     }
                     row += n
+                } else if materialize && !filter && !repeated {
+                    let mut j = 0u64
+                    while j + 8 <= n && row + 8 <= total_rows {
+                        let pw: u64 = list.word_le(present, row)
+                        if pw == 0x0101010101010101u64 {
+                            let v: Simd[u32, 8] = list.lanes(scratch, j)
+                            list.put_lanes(mut out, v, 8)
+                            j += 8
+                        } else if pw == 0u64 {
+                            list.put_lanes(mut out, null_v, 8)
+                        } else {
+                            let ps = int.wrapping_mul(pw, 0x0101010101010101u64)
+                            let pre = ps - pw
+                            let s0 = scratch[j]
+                            let s1 = scratch[j + ((pre >> 8) & 7u64)]
+                            let s2 = scratch[j + ((pre >> 16) & 7u64)]
+                            let s3 = scratch[j + ((pre >> 24) & 7u64)]
+                            let s4 = scratch[j + ((pre >> 32) & 7u64)]
+                            let s5 = scratch[j + ((pre >> 40) & 7u64)]
+                            let s6 = scratch[j + ((pre >> 48) & 7u64)]
+                            let s7 = scratch[j + ((pre >> 56) & 7u64)]
+                            let v0 = if (pw & 1u64) != 0 {
+                                s0
+                            } else {
+                                NULL_ID
+                            }
+                            let v1 = if (pw & 0x100u64) != 0 {
+                                s1
+                            } else {
+                                NULL_ID
+                            }
+                            let v2 = if (pw & 0x10000u64) != 0 {
+                                s2
+                            } else {
+                                NULL_ID
+                            }
+                            let v3 = if (pw & 0x1000000u64) != 0 {
+                                s3
+                            } else {
+                                NULL_ID
+                            }
+                            let v4 = if (pw & 0x100000000u64) != 0 {
+                                s4
+                            } else {
+                                NULL_ID
+                            }
+                            let v5 = if (pw & 0x10000000000u64) != 0 {
+                                s5
+                            } else {
+                                NULL_ID
+                            }
+                            let v6 = if (pw & 0x1000000000000u64) != 0 {
+                                s6
+                            } else {
+                                NULL_ID
+                            }
+                            let v7 = if (pw & 0x100000000000000u64) != 0 {
+                                s7
+                            } else {
+                                NULL_ID
+                            }
+                            list.put_lanes(mut out, simd.from([v0, v1, v2, v3, v4, v5, v6, v7]), 8)
+                            j += ps >> 56
+                        }
+                        row += 8
+                    }
+                    for k in j .. n {
+                        while present[row] == 0u8 {
+                            list.push(mut out, NULL_ID)
+                            row += 1
+                        }
+                        list.push(mut out, scratch[k])
+                        row += 1
+                    }
                 } else {
                     for j in 0u64 .. n {
                         while present[row] == 0u8 {

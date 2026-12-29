@@ -254,9 +254,78 @@ pub fn hybrid_streams_read_by_the_format_grammar() -> Result[(), String] {
         },
     )
     match law {
-        Ok(()) => Ok(()),
-        Error(()) => Error("a hybrid law failed; std.prop printed the shrunk case"),
+        Ok(()) => {},
+        Error(()) => return Error("a hybrid law failed; std.prop printed the shrunk case"),
     }
+    // Nullable scatter across all 256 eight-row null masks, all-present/all-null blocks,
+    // repeated and >4096-value bit-packed runs, and trailing nulls.
+    let mut present: Bytes = list.new()
+    for pat in 0u64 .. 256 {
+        for bit in 0u64 .. 8 {
+            list.push(mut present, int.truncate((pat >> bit) & 1))
+        }
+    }
+    list.fill(mut present, 32, 1u8)
+    list.fill(mut present, 32, 0u8)
+    for i in 0u64 .. 4500 {
+        list.push(
+            mut present,
+            if i % 7 == 0 || i % 19 == 0 {
+                0u8
+            } else {
+                1u8
+            },
+        )
+    }
+    list.fill(mut present, 13, 0u8)
+    let mut set_count = 0u64
+    for p in present {
+        set_count += int.widen(p)
+    }
+    let mut packed_vals: List[u32] = list.with_capacity(set_count)
+    let rle1 = 27u64
+    let rle2 = 19u64
+    let mid = set_count - rle1 - rle2
+    for i in 0u64 .. mid {
+        list.push(mut packed_vals, int.narrow((i * 13 + 5) % 251))
+    }
+    let runs: List[SpecRun] = [Repeat(7u32, rle1), Packed(take packed_vals), Repeat(11u32, rle2)]
+    let (stream, values) = spec_encode(runs, 8)
+    let mut want: List[u32] = list.with_capacity(list.len(present))
+    let mut vi = 0u64
+    for p in present {
+        if p == 1 {
+            list.push(mut want, values[vi])
+            vi += 1
+        } else {
+            list.push(mut want, NULL_ID)
+        }
+    }
+    let mut got: List[u32] = list.new()
+    let mut sel: Bytes = list.new()
+    let mut kept = 0u64
+    consume_hybrid(
+        stream,
+        0,
+        list.len(stream),
+        8,
+        set_count,
+        256,
+        present,
+        0,
+        list.new(),
+        true,
+        false,
+        mut sel,
+        mut kept,
+        true,
+        mut got,
+    )
+        ?=> |_| "consume_hybrid refused valid nullable stream"
+    if got != want {
+        return Error("consume_hybrid nullable scatter disagrees with spec oracle")
+    }
+    Ok(())
 }
 
 @test
