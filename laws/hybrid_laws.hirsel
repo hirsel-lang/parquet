@@ -428,19 +428,19 @@ pub fn plain_nullable_scatter_matches_scalar_oracle() -> Result[(), String] {
     }
     let mut got32: Bytes = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
     let mut got64: Bytes = [0xFEu8, 0xEDu8, 0xFAu8, 0xCEu8, 0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8]
-    scatter_plain32(body32, 3, set_count, present, mut got32)
-    scatter_plain64(body64, 5, set_count, present, mut got64)
+    scatter_plain(body32, 3, set_count, present, true, mut got32)
+    scatter_plain(body64, 5, set_count, present, false, mut got64)
     if got32 != want32 {
-        return Error("scatter_plain32 disagrees with scalar oracle")
+        return Error("scatter_plain 32-bit disagrees with scalar oracle")
     }
     if got64 != want64 {
-        return Error("scatter_plain64 disagrees with scalar oracle")
+        return Error("scatter_plain 64-bit disagrees with scalar oracle")
     }
     let all_null = list.filled(23, 0u8)
     let mut empty32: Bytes = list.new()
     let mut empty64: Bytes = list.new()
-    scatter_plain32(list.new(), 0, 0, all_null, mut empty32)
-    scatter_plain64(list.new(), 0, 0, all_null, mut empty64)
+    scatter_plain(list.new(), 0, 0, all_null, true, mut empty32)
+    scatter_plain(list.new(), 0, 0, all_null, false, mut empty64)
     if empty32 != list.filled(23 * 4, 0u8) || empty64 != list.filled(23 * 8, 0u8) {
         return Error("scatter_plain all-null mismatch")
     }

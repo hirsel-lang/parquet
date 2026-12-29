@@ -1999,6 +1999,15 @@ fn word32(b: Bytes, at: u64, end: u64) -> Result[u32, Fault] {
     Ok(list.word_le(b, at))
 }
 
+fn word_width(b: Bytes, at: u64, width32: bool) -> u64 {
+    if width32 {
+        let w: u32 = list.word_le(b, at)
+        int.widen(w)
+    } else {
+        list.word_le(b, at)
+    }
+}
+
 fn out_of_width(name: String) -> Fault {
     Corrupt(joined("value exceeds its declared width in ", name))
 }
@@ -2539,6 +2548,44 @@ fn eval_terms_u32(w: u32, kind: Kind, terms: List[ColTerm]) -> bool {
     true
 }
 
+fn eval_terms_word(w: u64, width32: bool, kind: Kind, terms: List[ColTerm]) -> bool {
+    if width32 {
+        eval_terms_u32(int.truncate(w), kind, terms)
+    } else {
+        eval_terms_u64(w, kind, terms)
+    }
+}
+
+fn build_dict_match_u32(dict: List[u32], kind: Kind, terms: List[ColTerm]) -> (Bytes, bool) {
+    let n = list.len(dict)
+    let mut out: Bytes = list.with_capacity(n)
+    let mut any = false
+    for k in 0u64 .. n {
+        if eval_terms_u32(dict[k], kind, terms) {
+            list.push(mut out, 1u8)
+            any = true
+        } else {
+            list.push(mut out, 0u8)
+        }
+    }
+    (take out, any)
+}
+
+fn build_dict_match_u64(dict: List[u64], kind: Kind, terms: List[ColTerm]) -> (Bytes, bool) {
+    let n = list.len(dict)
+    let mut out: Bytes = list.with_capacity(n)
+    let mut any = false
+    for k in 0u64 .. n {
+        if eval_terms_u64(dict[k], kind, terms) {
+            list.push(mut out, 1u8)
+            any = true
+        } else {
+            list.push(mut out, 0u8)
+        }
+    }
+    (take out, any)
+}
+
 fn eval_terms_u64(w: u64, kind: Kind, terms: List[ColTerm]) -> bool {
     for t in terms {
         match t {
@@ -2608,27 +2655,17 @@ fn eval_terms_bytes(raw: Bytes, terms: List[ColTerm]) -> bool {
     true
 }
 
-fn build_dict_match_u32(dict: List[u32], kind: Kind, terms: List[ColTerm]) -> (Bytes, bool) {
+fn build_dict_match_word(
+    dict: List[u64],
+    width32: bool,
+    kind: Kind,
+    terms: List[ColTerm],
+) -> (Bytes, bool) {
     let n = list.len(dict)
     let mut out: Bytes = list.with_capacity(n)
     let mut any = false
     for k in 0u64 .. n {
-        if eval_terms_u32(dict[k], kind, terms) {
-            list.push(mut out, 1u8)
-            any = true
-        } else {
-            list.push(mut out, 0u8)
-        }
-    }
-    (take out, any)
-}
-
-fn build_dict_match_u64(dict: List[u64], kind: Kind, terms: List[ColTerm]) -> (Bytes, bool) {
-    let n = list.len(dict)
-    let mut out: Bytes = list.with_capacity(n)
-    let mut any = false
-    for k in 0u64 .. n {
-        if eval_terms_u64(dict[k], kind, terms) {
+        if eval_terms_word(dict[k], width32, kind, terms) {
             list.push(mut out, 1u8)
             any = true
         } else {
@@ -2827,8 +2864,7 @@ type ColumnPart {
     valid: Bytes,
     offsets: List[u64],
     ids: List[u32],
-    dict32: List[u32],
-    dict64: List[u64],
+    dict: List[u64],
     dict_data: Bytes,
     dict_offsets: List[u64],
     dict_len: u64,
@@ -2850,8 +2886,7 @@ fn new_column_part() -> ColumnPart {
         valid: list.new(),
         offsets: list.new(),
         ids: list.new(),
-        dict32: list.new(),
-        dict64: list.new(),
+        dict: list.new(),
         dict_data: list.new(),
         dict_offsets: list.new(),
         dict_len: 0,
@@ -2870,6 +2905,76 @@ fn new_column_part() -> ColumnPart {
 
 // The whole column and whether its predicates are applied, or the offset in the bytes given
 // from which to go on and how many bytes to have from there.
+fn append_dict_words(
+    body: Bytes,
+    count: u64,
+    width32: bool,
+    kind: Kind,
+    name: String,
+    mut dict: List[u64],
+) -> Result[(), Fault] {
+    if width32 {
+        let full = match kind {
+            Int(32) | Uint(32) | Float => true,
+            parquet.Bool
+                | parquet.Int(..)
+                | parquet.Uint(..)
+                | parquet.Double
+                | parquet.Text
+                | parquet.Blob
+                | parquet.Micros => false,
+        }
+        if full {
+            let mut k = 0u64
+            while k + 8 <= count {
+                let p = k * 4
+                let w0: u32 = list.word_le(body, p)
+                let w1: u32 = list.word_le(body, p + 4)
+                let w2: u32 = list.word_le(body, p + 8)
+                let w3: u32 = list.word_le(body, p + 12)
+                let w4: u32 = list.word_le(body, p + 16)
+                let w5: u32 = list.word_le(body, p + 20)
+                let w6: u32 = list.word_le(body, p + 24)
+                let w7: u32 = list.word_le(body, p + 28)
+                list.push(mut dict, int.widen(w0))
+                list.push(mut dict, int.widen(w1))
+                list.push(mut dict, int.widen(w2))
+                list.push(mut dict, int.widen(w3))
+                list.push(mut dict, int.widen(w4))
+                list.push(mut dict, int.widen(w5))
+                list.push(mut dict, int.widen(w6))
+                list.push(mut dict, int.widen(w7))
+                k += 8
+            }
+            while k < count {
+                let w: u32 = list.word_le(body, k * 4)
+                list.push(mut dict, int.widen(w))
+                k += 1
+            }
+        } else {
+            for k in 0u64 .. count {
+                let w: u32 = list.word_le(body, k * 4)
+                validate_word32(w, kind, name)?
+                list.push(mut dict, int.widen(w))
+            }
+        }
+    } else {
+        for k in 0u64 .. count {
+            list.push(mut dict, list.word_le(body, k * 8))
+        }
+    }
+    Ok(())
+}
+
+fn scatter_plain(body: Bytes, start: u64, set: u64, present: Bytes, width32: bool, mut raw: Bytes) {
+    // Keep width-specialized kernels: unified scalar loop was 1.64x time and 1.82x cycles on null_double_plain_none in matched AMD samples.
+    if width32 {
+        scatter_plain32(body, start, set, present, mut raw)
+    } else {
+        scatter_plain64(body, start, set, present, mut raw)
+    }
+}
+
 fn scatter_plain32(body: Bytes, start: u64, set: u64, present: Bytes, mut raw: Bytes) {
     let total = list.len(present)
     let data_end = start + set * 4
@@ -3051,7 +3156,48 @@ fn scatter_plain64(body: Bytes, start: u64, set: u64, present: Bytes, mut raw: B
 
 type ChunkStep = Whole(ColBuf, bool) | Stopped(u64, u64)
 
-fn decode_chunk_raw32(
+type PageStep = Ready(Header, u64, u64, u64, u64) | NeedPage(u64)
+
+fn next_page_stored(
+    chunk: Bytes,
+    rest: u64,
+    mut at: u64,
+    mut budget: u64,
+    mut work: u64,
+    mut zr: DecodeReuse,
+    field: Field,
+    l: Limits,
+) -> Result[PageStep, Fault] {
+    let h = match next_page(chunk, rest, mut at, mut zr)? {
+        Page(take h) => take h,
+        More(need) => return Ok(NeedPage(need)),
+    }
+    if h.plain > l.page_bytes {
+        return Error(Over("page_bytes"))
+    }
+    if h.plain > budget {
+        return Error(Over("group_bytes"))
+    }
+    reserve_work(
+        mut work,
+        h.plain,
+        if h.kind == Dict && field.physical == 0 {
+            10u64
+        } else {
+            4u64
+        },
+    )?
+    let from = at
+    let end = list.len(chunk)
+    if h.stored > end - at {
+        return Error(Truncated)
+    }
+    at += h.stored
+    budget -= h.plain
+    Ok(Ready(take h, from, at, budget, work))
+}
+
+fn decode_chunk_raw(
     chunk: Bytes,
     rest: u64,
     mut part: ColumnPart,
@@ -3076,19 +3222,20 @@ fn decode_chunk_raw32(
     let mut raw = replace(mut part.raw, list.new())
     let mut valid = replace(mut part.valid, list.new())
     let mut raw_reserved = part.raw_reserved
-    let mut dict = replace(mut part.dict32, list.new())
+    let mut dict = replace(mut part.dict, list.new())
     let mut orig_dict_len = part.dict_len
     let mut lazy_dict = part.lazy_dict
     let mut dict_raw_buf = replace(mut part.dict_data, list.new())
-    let full_width32 = match kind {
-        Int(32) | Uint(32) | Float => true,
-        parquet.Bool
-            | parquet.Int(..)
-            | parquet.Uint(..)
-            | parquet.Double
-            | parquet.Text
-            | parquet.Blob
-            | parquet.Micros => false,
+    let width32 = match kind {
+        Int(bits) | Uint(bits) if bits <= 32 => true,
+        Float => true,
+        Int(_) | Uint(_) => false,
+        parquet.Bool | parquet.Double | parquet.Text | parquet.Blob | parquet.Micros => false,
+    }
+    let width = if width32 {
+        4u64
+    } else {
+        8u64
     }
     let mut dict_match = replace(mut part.dict_match, list.new())
     let mut any_dict_match = part.any_dict_match
@@ -3103,9 +3250,18 @@ fn decode_chunk_raw32(
     let mut present = replace(mut part.present, list.new())
     let mut tmp_ids: List[u32] = list.new()
     while decoded < rows {
-        let h = match next_page(chunk, rest, mut at, mut zr)? {
-            Page(take h) => take h,
-            More(need) => {
+        let (
+            h,
+            from,
+            page_end,
+        ) = match next_page_stored(chunk, rest, mut at, mut budget, mut work, mut zr, field, l)? {
+            Ready(take h, from, next_at, next_budget, next_work) => {
+                at = next_at
+                budget = next_budget
+                work = next_work
+                (take h, from, next_at)
+            },
+            NeedPage(need) => {
                 part.raw = take raw
                 part.valid = take valid
                 part.raw_reserved = raw_reserved
@@ -3121,30 +3277,11 @@ fn decode_chunk_raw32(
                 part.page_idx = page_idx
                 part.page_buf = take page_buf
                 part.present = take present
-                part.dict32 = take dict
+                part.dict = take dict
                 return Ok(Stopped(at, need))
             },
         }
-        if h.plain > l.page_bytes {
-            return Error(Over("page_bytes"))
-        }
-        if h.plain > budget {
-            return Error(Over("group_bytes"))
-        }
-        reserve_work(
-            mut work,
-            h.plain,
-            if h.kind == Dict && field.physical == 0 {
-                10u64
-            } else {
-                4u64
-            },
-        )?
-        if h.stored > end - at {
-            return Error(Truncated)
-        }
-        let stored: View[Bytes] = list.slice(chunk, at, at + h.stored)
-        at += h.stored
+        let stored: View[Bytes] = list.slice(chunk, from, page_end)
         match h.kind {
             OtherPage => continue,
             Dict => {
@@ -3154,7 +3291,6 @@ fn decode_chunk_raw32(
                 if h.encoding != 0 && h.encoding != 2 {
                     return Error(Unsupported(string.from("dictionary page encoding")))
                 }
-                budget -= h.plain
                 let body = if info.codec == 0 {
                     if h.stored != h.plain {
                         return Error(corrupt("page size differs from its header"))
@@ -3165,14 +3301,14 @@ fn decode_chunk_raw32(
                     decompress_into(info.codec, stored, h.plain, mut page_buf, mut zr)?
                     list.slice(page_buf, 0, list.len(page_buf))
                 }
-                if h.values > list.len(body) / 4 {
+                if h.values > list.len(body) / width {
                     return Error(Truncated)
                 }
                 if h.values >= 0xffffffffu64 {
                     return Error(Over("page_bytes"))
                 }
                 orig_dict_len = h.values
-                if full_width32
+                if width32
                     && use_mask
                     && !has_preds
                     && materialize_col
@@ -3184,44 +3320,21 @@ fn decode_chunk_raw32(
                     } else {
                         dict_raw_buf = replace(mut page_buf, list.new())
                     }
-                    dict = spare_u32(mut zr, order.min(kept, init_rows))
+                    dict = spare_u64(mut zr, order.min(kept, init_rows))
                     list.reserve(mut dict, order.min(kept, init_rows))
-                } else if full_width32 {
-                    dict = spare_u32(mut zr, h.values)
+                } else if width32 {
+                    dict = spare_u64(mut zr, h.values)
                     list.reserve(mut dict, h.values)
-                    let mut k = 0u64
-                    while k + 8 <= h.values {
-                        let p = k * 4
-                        let w0: u32 = list.word_le(body, p)
-                        let w1: u32 = list.word_le(body, p + 4)
-                        let w2: u32 = list.word_le(body, p + 8)
-                        let w3: u32 = list.word_le(body, p + 12)
-                        let w4: u32 = list.word_le(body, p + 16)
-                        let w5: u32 = list.word_le(body, p + 20)
-                        let w6: u32 = list.word_le(body, p + 24)
-                        let w7: u32 = list.word_le(body, p + 28)
-                        let v: Simd[u32, 8] = simd.from([w0, w1, w2, w3, w4, w5, w6, w7])
-                        list.put_lanes(mut dict, v, 8)
-                        k += 8
-                    }
-                    while k < h.values {
-                        let w: u32 = list.word_le(body, k * 4)
-                        list.push(mut dict, w)
-                        k += 1
-                    }
+                    append_dict_words(body, h.values, true, kind, field.name, mut dict)?
                 } else {
-                    dict = spare_u32(mut zr, h.values)
+                    dict = spare_u64(mut zr, h.values)
                     list.reserve(mut dict, h.values)
-                    for k in 0u64 .. h.values {
-                        let w: u32 = list.word_le(body, k * 4)
-                        validate_word32(w, kind, field.name)?
-                        list.push(mut dict, w)
-                    }
+                    append_dict_words(body, h.values, false, kind, field.name, mut dict)?
                 }
                 // The entries have their own list now, and pages of ids need far less room.
                 let_go(mut zr, replace(mut page_buf, list.new()))
                 if has_preds {
-                    let (take dm, any) = build_dict_match_u32(dict, kind, col_preds)
+                    let (take dm, any) = build_dict_match_word(dict, width32, kind, col_preds)
                     dict_match = take dm
                     any_dict_match = any
                 }
@@ -3236,7 +3349,6 @@ fn decode_chunk_raw32(
                     return Error(corrupt("page value count"))
                 }
                 let (levels, lead) = level_range(field, h)?
-                budget -= h.plain
                 let mask_skip = use_mask && !mask_any_in_range(mask, decoded, h.values)
                 let stats_skip = !mask_skip
                     && has_preds
@@ -3260,11 +3372,11 @@ fn decode_chunk_raw32(
                             list.fill(mut out_ids, h.values, NULL_ID)
                         } else {
                             if !raw_reserved {
-                                raw = spare_bytes(mut zr, rows * 4)
-                                list.reserve(mut raw, init_rows * 4)
+                                raw = spare_bytes(mut zr, rows * width)
+                                list.reserve(mut raw, init_rows * width)
                                 raw_reserved = true
                             }
-                            list.fill(mut raw, h.values * 4, 0u8)
+                            list.fill(mut raw, h.values * width, 0u8)
                             if field.nullable {
                                 append_absent(mut valid, decoded, h.values)
                             }
@@ -3282,12 +3394,12 @@ fn decode_chunk_raw32(
                     && materialize_col
                     && !field.nullable
                     && h.encoding == 0
-                    && data_plain % 4 == 0
-                    && data_plain / 4 == h.values {
+                    && data_plain % width == 0
+                    && data_plain / width == h.values {
                     check_page_nulls(field, h, h.values, h.values)?
                     if !raw_reserved {
-                        raw = spare_bytes(mut zr, rows * 4)
-                        list.reserve(mut raw, init_rows * 4)
+                        raw = spare_bytes(mut zr, rows * width)
+                        list.reserve(mut raw, init_rows * width)
                         raw_reserved = true
                     }
                     let before = list.len(raw)
@@ -3367,24 +3479,34 @@ fn decode_chunk_raw32(
                                 )?
                                 let dict_bytes = list.slice(dict_raw_buf, 0, list.len(dict_raw_buf))
                                 for id in tmp_ids {
-                                    let w: u32 = list.word_le(dict_bytes, int.widen(id) * 4)
+                                    let w: u64 = word_width(
+                                        dict_bytes,
+                                        int.widen(id) * width,
+                                        width32,
+                                    )
                                     list.push(mut dict, w)
                                 }
                             }
                         },
                         0 => {
-                            if set > (bend - start) / 4 {
+                            if set > (bend - start) / width {
                                 return Error(Truncated)
                             }
-                            validate_raw32(body, start, set, kind, field.name)?
+                            if width32 {
+                                validate_raw32(body, start, set, kind, field.name)?
+                            }
                             if !materialize_col {
                                 if has_preds {
                                     if !field.nullable || set == h.values {
                                         for j in 0u64 .. h.values {
                                             let r = decoded + j
                                             if mask[r] != 0u8 {
-                                                let w: u32 = list.word_le(body, start + j * 4)
-                                                if !eval_terms_u32(w, kind, col_preds) {
+                                                let w: u64 = word_width(
+                                                    body,
+                                                    start + j * width,
+                                                    width32,
+                                                )
+                                                if !eval_terms_word(w, width32, kind, col_preds) {
                                                     mask[r] = 0u8
                                                     kept -= 1
                                                 }
@@ -3395,10 +3517,15 @@ fn decode_chunk_raw32(
                                         for j in 0u64 .. h.values {
                                             let r = decoded + j
                                             if present[j] == 1 {
-                                                let w: u32 = list.word_le(body, pos)
-                                                pos += 4
+                                                let w: u64 = word_width(body, pos, width32)
+                                                pos += width
                                                 if mask[r] != 0u8
-                                                    && !eval_terms_u32(w, kind, col_preds) {
+                                                    && !eval_terms_word(
+                                                        w,
+                                                        width32,
+                                                        kind,
+                                                        col_preds,
+                                                    ) {
                                                     mask[r] = 0u8
                                                     kept -= 1
                                                 }
@@ -3427,7 +3554,11 @@ fn decode_chunk_raw32(
                                             let jq = j + q
                                             if mask[decoded + jq] != 0u8 {
                                                 let id = list.len(dict)
-                                                let w: u32 = list.word_le(body, start + jq * 4)
+                                                let w: u64 = word_width(
+                                                    body,
+                                                    start + jq * width,
+                                                    width32,
+                                                )
                                                 list.push(mut dict, w)
                                                 out_ids[base_out + jq] = int.narrow(id)
                                             }
@@ -3437,7 +3568,11 @@ fn decode_chunk_raw32(
                                     while j < h.values {
                                         if mask[decoded + j] != 0u8 {
                                             let id = list.len(dict)
-                                            let w: u32 = list.word_le(body, start + j * 4)
+                                            let w: u64 = word_width(
+                                                body,
+                                                start + j * width,
+                                                width32,
+                                            )
                                             list.push(mut dict, w)
                                             out_ids[base_out + j] = int.narrow(id)
                                         }
@@ -3449,11 +3584,11 @@ fn decode_chunk_raw32(
                                         if present[j] == 1 {
                                             if mask[decoded + j] != 0u8 {
                                                 let id = list.len(dict)
-                                                let w: u32 = list.word_le(body, pos)
+                                                let w: u64 = word_width(body, pos, width32)
                                                 list.push(mut dict, w)
                                                 out_ids[base_out + j] = int.narrow(id)
                                             }
-                                            pos += 4
+                                            pos += width
                                         }
                                     }
                                 }
@@ -3464,7 +3599,7 @@ fn decode_chunk_raw32(
                                 }
                                 list.reserve(mut dict, set)
                                 for k in 0u64 .. set {
-                                    let w: u32 = list.word_le(body, start + k * 4)
+                                    let w: u64 = word_width(body, start + k * width, width32)
                                     list.push(mut dict, w)
                                 }
                                 if !field.nullable || set == h.values {
@@ -3474,7 +3609,12 @@ fn decode_chunk_raw32(
                                         if has_preds {
                                             let r = decoded + k
                                             if mask[r] != 0u8
-                                                && !eval_terms_u32(dict[idx], kind, col_preds) {
+                                                && !eval_terms_word(
+                                                    dict[idx],
+                                                    width32,
+                                                    kind,
+                                                    col_preds,
+                                                ) {
                                                 mask[r] = 0u8
                                                 kept -= 1
                                             }
@@ -3490,7 +3630,12 @@ fn decode_chunk_raw32(
                                             list.push(mut out_ids, int.narrow(idx))
                                             if has_preds
                                                 && mask[r] != 0u8
-                                                && !eval_terms_u32(dict[idx], kind, col_preds) {
+                                                && !eval_terms_word(
+                                                    dict[idx],
+                                                    width32,
+                                                    kind,
+                                                    col_preds,
+                                                ) {
                                                 mask[r] = 0u8
                                                 kept -= 1
                                             }
@@ -3514,13 +3659,13 @@ fn decode_chunk_raw32(
                         }
                         return Error(Unsupported(string.from("value encoding")))
                     }
-                    if set > (bend - start) / 4 {
+                    if set > (bend - start) / width {
                         return Error(Truncated)
                     }
                     if materialize_col {
                         if !raw_reserved {
-                            raw = spare_bytes(mut zr, rows * 4)
-                            list.reserve(mut raw, init_rows * 4)
+                            raw = spare_bytes(mut zr, rows * width)
+                            list.reserve(mut raw, init_rows * width)
                             raw_reserved = true
                         }
                         if field.nullable {
@@ -3529,12 +3674,14 @@ fn decode_chunk_raw32(
                     }
                     if !materialize_col && has_preds {
                         if set == h.values {
-                            validate_raw32(body, start, set, kind, field.name)?
+                            if width32 {
+                                validate_raw32(body, start, set, kind, field.name)?
+                            }
                             for j in 0u64 .. h.values {
                                 let r = decoded + j
                                 if mask[r] != 0u8 {
-                                    let w: u32 = list.word_le(body, start + j * 4)
-                                    if !eval_terms_u32(w, kind, col_preds) {
+                                    let w: u64 = word_width(body, start + j * width, width32)
+                                    if !eval_terms_word(w, width32, kind, col_preds) {
                                         mask[r] = 0u8
                                         kept -= 1
                                     }
@@ -3545,10 +3692,13 @@ fn decode_chunk_raw32(
                             for j in 0u64 .. h.values {
                                 let r = decoded + j
                                 if present[j] == 1 {
-                                    let w: u32 = list.word_le(body, pos)
-                                    validate_word32(w, kind, field.name)?
-                                    pos += 4
-                                    if mask[r] != 0u8 && !eval_terms_u32(w, kind, col_preds) {
+                                    let w: u64 = word_width(body, pos, width32)
+                                    if width32 {
+                                        validate_word32(int.truncate(w), kind, field.name)?
+                                    }
+                                    pos += width
+                                    if mask[r] != 0u8
+                                        && !eval_terms_word(w, width32, kind, col_preds) {
                                         mask[r] = 0u8
                                         kept -= 1
                                     }
@@ -3561,11 +3711,15 @@ fn decode_chunk_raw32(
                     } else {
                         if !field.nullable || set == h.values {
                             let before = list.len(raw)
-                            list.append(mut raw, list.slice(body, start, start + set * 4))
-                            validate_raw32(raw, before, set, kind, field.name)?
+                            list.append(mut raw, list.slice(body, start, start + set * width))
+                            if width32 {
+                                validate_raw32(raw, before, set, kind, field.name)?
+                            }
                         } else {
-                            validate_raw32(body, start, set, kind, field.name)?
-                            scatter_plain32(body, start, set, present, mut raw)
+                            if width32 {
+                                validate_raw32(body, start, set, kind, field.name)?
+                            }
+                            scatter_plain(body, start, set, present, width32, mut raw)
                         }
                         if has_preds {
                             any_unapplied_page = true
@@ -3582,509 +3736,21 @@ fn decode_chunk_raw32(
     keep_bytes(mut zr, take dict_raw_buf)
     keep_u32(mut zr, take tmp_ids)
     if has_dict {
-        Ok(Whole(BufDict32(take dict, take out_ids, kind), has_preds && !any_unapplied_page))
-    } else {
+        if width32 {
+            let mut out_dict: List[u32] = list.new()
+            list.reserve(mut out_dict, list.len(dict))
+            for w in dict {
+                list.push(mut out_dict, int.truncate(w))
+            }
+            Ok(Whole(
+                BufDict32(take out_dict, take out_ids, kind),
+                has_preds && !any_unapplied_page,
+            ))
+        } else {
+            Ok(Whole(BufDict64(take dict, take out_ids, kind), has_preds && !any_unapplied_page))
+        }
+    } else if width32 {
         Ok(Whole(BufRaw32(take raw, take valid, kind), has_preds && !any_unapplied_page))
-    }
-}
-
-fn decode_chunk_raw64(
-    chunk: Bytes,
-    rest: u64,
-    mut part: ColumnPart,
-    field: Field,
-    kind: Kind,
-    info: ChunkInfo,
-    l: Limits,
-    mut budget: u64,
-    mut work: u64,
-    mut zr: DecodeReuse,
-    use_mask: bool,
-    mut mask: Bytes,
-    mut kept: u64,
-    col_preds: List[ColTerm],
-    page_stats: Option[List[PageStatsEntry]],
-    materialize_col: bool,
-) -> Result[ChunkStep, Fault] {
-    let rows = info.values
-    let init_rows = order.min(rows, order.max(info.length * 8, 256u64))
-    let has_preds = list.len(col_preds) > 0
-    let null_ok = !has_preds || terms_allow_null(col_preds)
-    let mut raw = replace(mut part.raw, list.new())
-    let mut valid = replace(mut part.valid, list.new())
-    let mut raw_reserved = part.raw_reserved
-    let mut dict = replace(mut part.dict64, list.new())
-    let mut orig_dict_len = part.dict_len
-    let mut lazy_dict = part.lazy_dict
-    let mut dict_raw_buf = replace(mut part.dict_data, list.new())
-    let mut dict_match = replace(mut part.dict_match, list.new())
-    let mut any_dict_match = part.any_dict_match
-    let mut out_ids = replace(mut part.ids, list.new())
-    let mut has_dict = part.has_dict
-    let mut any_unapplied_page = part.any_unapplied_page
-    let mut decoded = part.decoded
-    let mut page_idx = part.page_idx
-    let mut at = 0u64
-    let end = list.len(chunk)
-    let mut page_buf = replace(mut part.page_buf, list.new())
-    let mut present = replace(mut part.present, list.new())
-    let mut tmp_ids: List[u32] = list.new()
-    while decoded < rows {
-        let h = match next_page(chunk, rest, mut at, mut zr)? {
-            Page(take h) => take h,
-            More(need) => {
-                part.raw = take raw
-                part.valid = take valid
-                part.raw_reserved = raw_reserved
-                part.dict_len = orig_dict_len
-                part.lazy_dict = lazy_dict
-                part.dict_data = take dict_raw_buf
-                part.ids = take out_ids
-                part.dict_match = take dict_match
-                part.any_dict_match = any_dict_match
-                part.has_dict = has_dict
-                part.any_unapplied_page = any_unapplied_page
-                part.decoded = decoded
-                part.page_idx = page_idx
-                part.page_buf = take page_buf
-                part.present = take present
-                part.dict64 = take dict
-                return Ok(Stopped(at, need))
-            },
-        }
-        if h.plain > l.page_bytes {
-            return Error(Over("page_bytes"))
-        }
-        if h.plain > budget {
-            return Error(Over("group_bytes"))
-        }
-        reserve_work(
-            mut work,
-            h.plain,
-            if h.kind == Dict && field.physical == 0 {
-                10u64
-            } else {
-                4u64
-            },
-        )?
-        if h.stored > end - at {
-            return Error(Truncated)
-        }
-        let stored: View[Bytes] = list.slice(chunk, at, at + h.stored)
-        at += h.stored
-        match h.kind {
-            OtherPage => continue,
-            Dict => {
-                if has_dict || decoded != 0 {
-                    return Error(corrupt("misplaced dictionary page"))
-                }
-                if h.encoding != 0 && h.encoding != 2 {
-                    return Error(Unsupported(string.from("dictionary page encoding")))
-                }
-                budget -= h.plain
-                let body = if info.codec == 0 {
-                    if h.stored != h.plain {
-                        return Error(corrupt("page size differs from its header"))
-                    }
-                    stored
-                } else {
-                    page_scratch(mut zr, mut page_buf, h.plain)
-                    decompress_into(info.codec, stored, h.plain, mut page_buf, mut zr)?
-                    list.slice(page_buf, 0, list.len(page_buf))
-                }
-                if h.values > list.len(body) / 8 {
-                    return Error(Truncated)
-                }
-                if h.values >= 0xffffffffu64 {
-                    return Error(Over("page_bytes"))
-                }
-                orig_dict_len = h.values
-                if use_mask && !has_preds && materialize_col && h.values > 1024 && kept * 8 < rows {
-                    lazy_dict = true
-                    if info.codec == 0 {
-                        list.append(mut dict_raw_buf, body)
-                    } else {
-                        dict_raw_buf = replace(mut page_buf, list.new())
-                    }
-                    dict = spare_u64(mut zr, order.min(kept, init_rows))
-                    list.reserve(mut dict, order.min(kept, init_rows))
-                } else {
-                    dict = spare_u64(mut zr, h.values)
-                    list.reserve(mut dict, h.values)
-                    let mut k = 0u64
-                    while k + 4 <= h.values {
-                        let p = k * 8
-                        let w0: u64 = list.word_le(body, p)
-                        let w1: u64 = list.word_le(body, p + 8)
-                        let w2: u64 = list.word_le(body, p + 16)
-                        let w3: u64 = list.word_le(body, p + 24)
-                        let v: Simd[u64, 4] = simd.from([w0, w1, w2, w3])
-                        list.put_lanes(mut dict, v, 4)
-                        k += 4
-                    }
-                    while k < h.values {
-                        let w: u64 = list.word_le(body, k * 8)
-                        list.push(mut dict, w)
-                        k += 1
-                    }
-                }
-                // The entries have their own list now, and pages of ids need far less room.
-                let_go(mut zr, replace(mut page_buf, list.new()))
-                if has_preds {
-                    let (take dm, any) = build_dict_match_u64(dict, kind, col_preds)
-                    dict_match = take dm
-                    any_dict_match = any
-                }
-                if materialize_col {
-                    out_ids = spare_u32(mut zr, rows)
-                    list.reserve(mut out_ids, init_rows)
-                }
-                has_dict = true
-            },
-            DataV1 | DataV2 => {
-                if h.values > rows - decoded {
-                    return Error(corrupt("page value count"))
-                }
-                let (levels, lead) = level_range(field, h)?
-                budget -= h.plain
-                let mask_skip = use_mask && !mask_any_in_range(mask, decoded, h.values)
-                let stats_skip = !mask_skip
-                    && has_preds
-                    && (
-                        page_index_prunes(page_stats, page_idx, decoded, h.values, field, col_preds)
-                            || v1_stats_prunes(chunk, h, info, field, kind, col_preds)
-                    )
-                let dict_skip = !mask_skip
-                    && !stats_skip
-                    && has_preds
-                    && has_dict
-                    && (h.encoding == 2 || h.encoding == 8)
-                    && !any_dict_match
-                    && !null_ok
-                if mask_skip || stats_skip || dict_skip {
-                    if stats_skip || dict_skip {
-                        zero_mask_range(mut mask, mut kept, decoded, h.values)
-                    }
-                    if materialize_col {
-                        if has_dict {
-                            list.fill(mut out_ids, h.values, NULL_ID)
-                        } else {
-                            if !raw_reserved {
-                                raw = spare_bytes(mut zr, rows * 8)
-                                list.reserve(mut raw, init_rows * 8)
-                                raw_reserved = true
-                            }
-                            list.fill(mut raw, h.values * 8, 0u8)
-                            if field.nullable {
-                                append_absent(mut valid, decoded, h.values)
-                            }
-                        }
-                    }
-                    decoded += h.values
-                    page_idx += 1
-                    continue
-                }
-                let data_plain = h.plain - lead
-                let need_decomp = info.codec != 0 && (h.kind == DataV1 || h.compressed)
-                // Direct decompress into `raw` for non-nullable PLAIN pages when no dictionary!
-                if !has_dict
-                    && option.is_none(h.ready)
-                    && materialize_col
-                    && !field.nullable
-                    && h.encoding == 0
-                    && data_plain % 8 == 0
-                    && data_plain / 8 == h.values {
-                    check_page_nulls(field, h, h.values, h.values)?
-                    if !raw_reserved {
-                        raw = spare_bytes(mut zr, rows * 8)
-                        list.reserve(mut raw, init_rows * 8)
-                        raw_reserved = true
-                    }
-                    if need_decomp {
-                        decompress_into(
-                            info.codec,
-                            list.slice(stored, lead, h.stored),
-                            data_plain,
-                            mut raw,
-                            mut zr,
-                        )?
-                    } else {
-                        if h.stored != h.plain {
-                            return Error(corrupt("page size differs from its header"))
-                        }
-                        list.append(mut raw, list.slice(stored, lead, h.stored))
-                    }
-                    if has_preds {
-                        any_unapplied_page = true
-                    }
-                    decoded += h.values
-                    page_idx += 1
-                    continue
-                }
-                let levels_view = list.slice(stored, levels, lead)
-                let rest_view = list.slice(stored, lead, h.stored)
-                let body = if let Some((bundle, part)) = h.ready {
-                    list.slice(bundle.data, bundle.offsets[part], bundle.offsets[part + 1])
-                } else if need_decomp {
-                    page_scratch(mut zr, mut page_buf, data_plain)
-                    decompress_into(info.codec, rest_view, data_plain, mut page_buf, mut zr)?
-                    list.slice(page_buf, 0, list.len(page_buf))
-                } else {
-                    if h.stored != h.plain {
-                        return Error(corrupt("page size differs from its header"))
-                    }
-                    rest_view
-                }
-                page_scratch(
-                    mut zr,
-                    mut present,
-                    if field.nullable {
-                        h.values
-                    } else {
-                        0u64
-                    },
-                )
-                let (start, set) = decode_levels_for_page(field, h, levels_view, body, mut present)?
-                let bend = list.len(body)
-                if has_dict {
-                    match h.encoding {
-                        2 | 8 => {
-                            decode_ids(
-                                body,
-                                start,
-                                set,
-                                orig_dict_len,
-                                present,
-                                decoded,
-                                dict_match,
-                                null_ok,
-                                use_mask,
-                                mut mask,
-                                mut kept,
-                                materialize_col,
-                                mut out_ids,
-                            )?
-                            if lazy_dict {
-                                remap_lazy_ids(
-                                    mut out_ids,
-                                    decoded,
-                                    mask,
-                                    list.len(dict),
-                                    order.min(set, kept),
-                                    mut tmp_ids,
-                                )?
-                                let dict_bytes = list.slice(dict_raw_buf, 0, list.len(dict_raw_buf))
-                                for id in tmp_ids {
-                                    let w: u64 = list.word_le(dict_bytes, int.widen(id) * 8)
-                                    list.push(mut dict, w)
-                                }
-                            }
-                        },
-                        0 => {
-                            if set > (bend - start) / 8 {
-                                return Error(Truncated)
-                            }
-                            if !materialize_col {
-                                if has_preds {
-                                    if !field.nullable || set == h.values {
-                                        for j in 0u64 .. h.values {
-                                            let r = decoded + j
-                                            if mask[r] != 0u8 {
-                                                let w: u64 = list.word_le(body, start + j * 8)
-                                                if !eval_terms_u64(w, kind, col_preds) {
-                                                    mask[r] = 0u8
-                                                    kept -= 1
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        let mut pos = start
-                                        for j in 0u64 .. h.values {
-                                            let r = decoded + j
-                                            if present[j] == 1 {
-                                                let w: u64 = list.word_le(body, pos)
-                                                pos += 8
-                                                if mask[r] != 0u8
-                                                    && !eval_terms_u64(w, kind, col_preds) {
-                                                    mask[r] = 0u8
-                                                    kept -= 1
-                                                }
-                                            } else if mask[r] != 0u8 && !null_ok {
-                                                mask[r] = 0u8
-                                                kept -= 1
-                                            }
-                                        }
-                                    }
-                                }
-                            } else if use_mask && !has_preds {
-                                if set >= 0xffffffffu64 || list.len(dict) >= 0xffffffffu64 - set {
-                                    return Error(Over("page_bytes"))
-                                }
-                                let base_out = list.len(out_ids)
-                                list.fill(mut out_ids, h.values, NULL_ID)
-                                if !field.nullable || set == h.values {
-                                    let mut j = 0u64
-                                    while j + 8 <= h.values {
-                                        let mw: u64 = list.word_le(mask, decoded + j)
-                                        if mw == 0u64 {
-                                            j += 8
-                                            continue
-                                        }
-                                        for q in 0u64 .. 8 {
-                                            let jq = j + q
-                                            if mask[decoded + jq] != 0u8 {
-                                                let id = list.len(dict)
-                                                let w: u64 = list.word_le(body, start + jq * 8)
-                                                list.push(mut dict, w)
-                                                out_ids[base_out + jq] = int.narrow(id)
-                                            }
-                                        }
-                                        j += 8
-                                    }
-                                    while j < h.values {
-                                        if mask[decoded + j] != 0u8 {
-                                            let id = list.len(dict)
-                                            let w: u64 = list.word_le(body, start + j * 8)
-                                            list.push(mut dict, w)
-                                            out_ids[base_out + j] = int.narrow(id)
-                                        }
-                                        j += 1
-                                    }
-                                } else {
-                                    let mut pos = start
-                                    for j in 0u64 .. h.values {
-                                        if present[j] == 1 {
-                                            if mask[decoded + j] != 0u8 {
-                                                let id = list.len(dict)
-                                                let w: u64 = list.word_le(body, pos)
-                                                list.push(mut dict, w)
-                                                out_ids[base_out + j] = int.narrow(id)
-                                            }
-                                            pos += 8
-                                        }
-                                    }
-                                }
-                            } else {
-                                let base_id = list.len(dict)
-                                if set >= 0xffffffffu64 || base_id >= 0xffffffffu64 - set {
-                                    return Error(Over("page_bytes"))
-                                }
-                                list.reserve(mut dict, set)
-                                for k in 0u64 .. set {
-                                    let w: u64 = list.word_le(body, start + k * 8)
-                                    list.push(mut dict, w)
-                                }
-                                if !field.nullable || set == h.values {
-                                    for k in 0u64 .. set {
-                                        let idx = base_id + k
-                                        list.push(mut out_ids, int.narrow(idx))
-                                        if has_preds {
-                                            let r = decoded + k
-                                            if mask[r] != 0u8
-                                                && !eval_terms_u64(dict[idx], kind, col_preds) {
-                                                mask[r] = 0u8
-                                                kept -= 1
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    let mut next = 0u64
-                                    for j in 0u64 .. h.values {
-                                        let r = decoded + j
-                                        if present[j] == 1 {
-                                            let idx = base_id + next
-                                            next += 1
-                                            list.push(mut out_ids, int.narrow(idx))
-                                            if has_preds
-                                                && mask[r] != 0u8
-                                                && !eval_terms_u64(dict[idx], kind, col_preds) {
-                                                mask[r] = 0u8
-                                                kept -= 1
-                                            }
-                                        } else {
-                                            list.push(mut out_ids, NULL_ID)
-                                            if has_preds && mask[r] != 0u8 && !null_ok {
-                                                mask[r] = 0u8
-                                                kept -= 1
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                        _ => return Error(Unsupported(string.from("value encoding"))),
-                    }
-                } else {
-                    if h.encoding != 0 {
-                        if h.encoding == 2 || h.encoding == 8 {
-                            return Error(corrupt("dictionary-encoded page without a dictionary"))
-                        }
-                        return Error(Unsupported(string.from("value encoding")))
-                    }
-                    if set > (bend - start) / 8 {
-                        return Error(Truncated)
-                    }
-                    if materialize_col {
-                        if !raw_reserved {
-                            raw = spare_bytes(mut zr, rows * 8)
-                            list.reserve(mut raw, init_rows * 8)
-                            raw_reserved = true
-                        }
-                        if field.nullable {
-                            append_validity(mut valid, decoded, h.values, present)
-                        }
-                    }
-                    if !materialize_col && has_preds {
-                        if set == h.values {
-                            for j in 0u64 .. h.values {
-                                let r = decoded + j
-                                if mask[r] != 0u8 {
-                                    let w: u64 = list.word_le(body, start + j * 8)
-                                    if !eval_terms_u64(w, kind, col_preds) {
-                                        mask[r] = 0u8
-                                        kept -= 1
-                                    }
-                                }
-                            }
-                        } else {
-                            let mut pos = start
-                            for j in 0u64 .. h.values {
-                                let r = decoded + j
-                                if present[j] == 1 {
-                                    let w: u64 = list.word_le(body, pos)
-                                    pos += 8
-                                    if mask[r] != 0u8 && !eval_terms_u64(w, kind, col_preds) {
-                                        mask[r] = 0u8
-                                        kept -= 1
-                                    }
-                                } else if mask[r] != 0u8 && !null_ok {
-                                    mask[r] = 0u8
-                                    kept -= 1
-                                }
-                            }
-                        }
-                    } else {
-                        if !field.nullable || set == h.values {
-                            list.append(mut raw, list.slice(body, start, start + set * 8))
-                        } else {
-                            scatter_plain64(body, start, set, present, mut raw)
-                        }
-                        if has_preds {
-                            any_unapplied_page = true
-                        }
-                    }
-                }
-                decoded += h.values
-                page_idx += 1
-            },
-        }
-    }
-    keep_bytes(mut zr, take page_buf)
-    keep_bytes(mut zr, take present)
-    keep_bytes(mut zr, take dict_raw_buf)
-    keep_u32(mut zr, take tmp_ids)
-    if has_dict {
-        Ok(Whole(BufDict64(take dict, take out_ids, kind), has_preds && !any_unapplied_page))
     } else {
         Ok(Whole(BufRaw64(take raw, take valid, kind), has_preds && !any_unapplied_page))
     }
@@ -4134,9 +3800,18 @@ fn decode_chunk_bool(
     let mut ids: List[u32] = list.new()
     let mut bits: Bytes = list.new()
     while decoded < rows {
-        let h = match next_page(chunk, rest, mut at, mut zr)? {
-            Page(take h) => take h,
-            More(need) => {
+        let (
+            h,
+            from,
+            page_end,
+        ) = match next_page_stored(chunk, rest, mut at, mut budget, mut work, mut zr, field, l)? {
+            Ready(take h, from, next_at, next_budget, next_work) => {
+                at = next_at
+                budget = next_budget
+                work = next_work
+                (take h, from, next_at)
+            },
+            NeedPage(need) => {
                 part.dict_match = take dict_match
                 part.any_dict_match = any_dict_match
                 part.has_dict = has_dict
@@ -4151,26 +3826,7 @@ fn decode_chunk_bool(
                 return Ok(Stopped(at, need))
             },
         }
-        if h.plain > l.page_bytes {
-            return Error(Over("page_bytes"))
-        }
-        if h.plain > budget {
-            return Error(Over("group_bytes"))
-        }
-        reserve_work(
-            mut work,
-            h.plain,
-            if h.kind == Dict && field.physical == 0 {
-                10u64
-            } else {
-                4u64
-            },
-        )?
-        if h.stored > end - at {
-            return Error(Truncated)
-        }
-        let stored: View[Bytes] = list.slice(chunk, at, at + h.stored)
-        at += h.stored
+        let stored: View[Bytes] = list.slice(chunk, from, page_end)
         match h.kind {
             OtherPage => continue,
             Dict => {
@@ -4180,7 +3836,6 @@ fn decode_chunk_bool(
                 if h.encoding != 0 && h.encoding != 2 {
                     return Error(Unsupported(string.from("dictionary page encoding")))
                 }
-                budget -= h.plain
                 let body = if info.codec == 0 {
                     if h.stored != h.plain {
                         return Error(corrupt("page size differs from its header"))
@@ -4210,7 +3865,6 @@ fn decode_chunk_bool(
                     return Error(corrupt("page value count"))
                 }
                 let (levels, lead) = level_range(field, h)?
-                budget -= h.plain
                 let mask_skip = use_mask && !mask_any_in_range(mask, decoded, h.values)
                 let stats_skip = !mask_skip
                     && has_preds
@@ -4391,9 +4045,18 @@ fn decode_chunk_var(
     let mut page_buf = replace(mut part.page_buf, list.new())
     let mut present = replace(mut part.present, list.new())
     while decoded < rows {
-        let h = match next_page(chunk, rest, mut at, mut zr)? {
-            Page(take h) => take h,
-            More(need) => {
+        let (
+            h,
+            from,
+            page_end,
+        ) = match next_page_stored(chunk, rest, mut at, mut budget, mut work, mut zr, field, l)? {
+            Ready(take h, from, next_at, next_budget, next_work) => {
+                at = next_at
+                budget = next_budget
+                work = next_work
+                (take h, from, next_at)
+            },
+            NeedPage(need) => {
                 part.dict_match = take dict_match
                 part.any_dict_match = any_dict_match
                 part.has_dict = has_dict
@@ -4412,26 +4075,7 @@ fn decode_chunk_var(
                 return Ok(Stopped(at, need))
             },
         }
-        if h.plain > l.page_bytes {
-            return Error(Over("page_bytes"))
-        }
-        if h.plain > budget {
-            return Error(Over("group_bytes"))
-        }
-        reserve_work(
-            mut work,
-            h.plain,
-            if h.kind == Dict && field.physical == 0 {
-                10u64
-            } else {
-                4u64
-            },
-        )?
-        if h.stored > end - at {
-            return Error(Truncated)
-        }
-        let stored: View[Bytes] = list.slice(chunk, at, at + h.stored)
-        at += h.stored
+        let stored: View[Bytes] = list.slice(chunk, from, page_end)
         match h.kind {
             OtherPage => continue,
             Dict => {
@@ -4441,7 +4085,6 @@ fn decode_chunk_var(
                 if h.encoding != 0 && h.encoding != 2 {
                     return Error(Unsupported(string.from("dictionary page encoding")))
                 }
-                budget -= h.plain
                 let body = if info.codec == 0 {
                     if h.stored != h.plain {
                         return Error(corrupt("page size differs from its header"))
@@ -4489,7 +4132,6 @@ fn decode_chunk_var(
                     return Error(corrupt("page value count"))
                 }
                 let (levels, lead) = level_range(field, h)?
-                budget -= h.plain
                 let mask_skip = use_mask && !mask_any_in_range(mask, decoded, h.values)
                 let stats_skip = !mask_skip
                     && has_preds
@@ -4902,7 +4544,7 @@ fn decode_chunk_part(
         Int(
             bits,
         ) if bits
-            <= 32 => decode_chunk_raw32(
+            <= 32 => decode_chunk_raw(
             chunk,
             rest,
             mut part,
@@ -4923,7 +4565,7 @@ fn decode_chunk_part(
         Uint(
             bits,
         ) if bits
-            <= 32 => decode_chunk_raw32(
+            <= 32 => decode_chunk_raw(
             chunk,
             rest,
             mut part,
@@ -4941,7 +4583,7 @@ fn decode_chunk_part(
             page_stats,
             materialize_col,
         ),
-        Float => decode_chunk_raw32(
+        Float => decode_chunk_raw(
             chunk,
             rest,
             mut part,
@@ -4996,7 +4638,7 @@ fn decode_chunk_part(
         parquet.Int(..)
             | parquet.Uint(..)
             | parquet.Double
-            | parquet.Micros => decode_chunk_raw64(
+            | parquet.Micros => decode_chunk_raw(
             chunk,
             rest,
             mut part,
