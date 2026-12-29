@@ -378,3 +378,71 @@ pub fn hybrid_page_gathers_check_only_live_ids_and_require_complete_groups() -> 
     }
     Ok(())
 }
+
+@test
+pub fn plain_nullable_scatter_matches_scalar_oracle() -> Result[(), String] {
+    let mut present: Bytes = list.new()
+    for mask in 0u64 .. 256 {
+        for bit in 0u64 .. 8 {
+            list.push(mut present, int.truncate((mask >> bit) & 1u64))
+        }
+    }
+    for _ in 0u64 .. 16 {
+        list.push(mut present, 1u8)
+    }
+    for _ in 0u64 .. 16 {
+        list.push(mut present, 0u8)
+    }
+    for b in [1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] {
+        list.push(mut present, b)
+    }
+    let mut set_count = 0u64
+    for p in present {
+        if p == 1 {
+            set_count += 1
+        }
+    }
+    let mut body32: Bytes = [0xAAu8, 0xBBu8, 0xCCu8]
+    let mut body64: Bytes = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8]
+    for i in 0u64 .. set_count {
+        let v32: u32 = int.truncate(int.wrapping_mul(i, 0x01020305u64) + 7u64)
+        list.put_word_le(mut body32, v32)
+        list.put_word_le(mut body64, int.wrapping_mul(i, 0x0102030405060709u64) + 13u64)
+    }
+    let mut want32: Bytes = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    let mut want64: Bytes = [0xFEu8, 0xEDu8, 0xFAu8, 0xCEu8, 0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8]
+    let mut pos32 = 3u64
+    let mut pos64 = 5u64
+    for p in present {
+        if p == 1 {
+            let w32: u32 = list.word_le(body32, pos32)
+            list.put_word_le(mut want32, w32)
+            pos32 += 4
+            let w64: u64 = list.word_le(body64, pos64)
+            list.put_word_le(mut want64, w64)
+            pos64 += 8
+        } else {
+            list.put_word_le(mut want32, 0u32)
+            list.put_word_le(mut want64, 0u64)
+        }
+    }
+    let mut got32: Bytes = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    let mut got64: Bytes = [0xFEu8, 0xEDu8, 0xFAu8, 0xCEu8, 0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8]
+    scatter_plain32(body32, 3, set_count, present, mut got32)
+    scatter_plain64(body64, 5, set_count, present, mut got64)
+    if got32 != want32 {
+        return Error("scatter_plain32 disagrees with scalar oracle")
+    }
+    if got64 != want64 {
+        return Error("scatter_plain64 disagrees with scalar oracle")
+    }
+    let all_null = list.filled(23, 0u8)
+    let mut empty32: Bytes = list.new()
+    let mut empty64: Bytes = list.new()
+    scatter_plain32(list.new(), 0, 0, all_null, mut empty32)
+    scatter_plain64(list.new(), 0, 0, all_null, mut empty64)
+    if empty32 != list.filled(23 * 4, 0u8) || empty64 != list.filled(23 * 8, 0u8) {
+        return Error("scatter_plain all-null mismatch")
+    }
+    Ok(())
+}

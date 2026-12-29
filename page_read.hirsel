@@ -2806,6 +2806,185 @@ fn new_column_part() -> ColumnPart {
 
 // The whole column and whether its predicates are applied, or the offset in the bytes given
 // from which to go on and how many bytes to have from there.
+fn scatter_plain32(body: Bytes, start: u64, set: u64, present: Bytes, mut raw: Bytes) {
+    let total = list.len(present)
+    let data_end = start + set * 4
+    list.reserve(mut raw, total * 4)
+    let zero32: Simd[u8, 32] = simd.splat(0u8)
+    let mut r = 0u64
+    let mut pos = start
+    while r + 8 <= total && pos + 32 <= data_end {
+        let pw: u64 = list.word_le(present, r)
+        if pw == 0x0101010101010101u64 {
+            let v: Simd[u8, 32] = list.lanes(body, pos)
+            list.put_lanes(mut raw, v, 32)
+            pos += 32
+        } else if pw == 0u64 {
+            list.put_lanes(mut raw, zero32, 32)
+        } else {
+            let ps = int.wrapping_mul(pw, 0x0101010101010101u64)
+            let pre = ps - pw
+            let s0: u32 = list.word_le(body, pos)
+            let s1: u32 = list.word_le(body, pos + ((pre >> 8) & 7u64) * 4)
+            let s2: u32 = list.word_le(body, pos + ((pre >> 16) & 7u64) * 4)
+            let s3: u32 = list.word_le(body, pos + ((pre >> 24) & 7u64) * 4)
+            let s4: u32 = list.word_le(body, pos + ((pre >> 32) & 7u64) * 4)
+            let s5: u32 = list.word_le(body, pos + ((pre >> 40) & 7u64) * 4)
+            let s6: u32 = list.word_le(body, pos + ((pre >> 48) & 7u64) * 4)
+            let s7: u32 = list.word_le(body, pos + ((pre >> 56) & 7u64) * 4)
+            let w0 = if (pw & 1u64) != 0 {
+                s0
+            } else {
+                0u32
+            }
+            let w1 = if (pw & 0x100u64) != 0 {
+                s1
+            } else {
+                0u32
+            }
+            let w2 = if (pw & 0x10000u64) != 0 {
+                s2
+            } else {
+                0u32
+            }
+            let w3 = if (pw & 0x1000000u64) != 0 {
+                s3
+            } else {
+                0u32
+            }
+            let w4 = if (pw & 0x100000000u64) != 0 {
+                s4
+            } else {
+                0u32
+            }
+            let w5 = if (pw & 0x10000000000u64) != 0 {
+                s5
+            } else {
+                0u32
+            }
+            let w6 = if (pw & 0x1000000000000u64) != 0 {
+                s6
+            } else {
+                0u32
+            }
+            let w7 = if (pw & 0x100000000000000u64) != 0 {
+                s7
+            } else {
+                0u32
+            }
+            let v: Simd[u32, 8] = simd.from([w0, w1, w2, w3, w4, w5, w6, w7])
+            list.put_lanes(mut raw, (simd.cast(v) : Simd[u8, 32]), 32)
+            pos += (ps >> 56) * 4
+        }
+        r += 8
+    }
+    while r < total && pos < data_end {
+        if present[r] == 1 {
+            let w: u32 = list.word_le(body, pos)
+            list.put_word_le(mut raw, w)
+            pos += 4
+        } else {
+            list.put_word_le(mut raw, 0u32)
+        }
+        r += 1
+    }
+    if r < total {
+        list.fill(mut raw, (total - r) * 4, 0u8)
+    }
+}
+
+fn scatter_plain64(body: Bytes, start: u64, set: u64, present: Bytes, mut raw: Bytes) {
+    let total = list.len(present)
+    let data_end = start + set * 8
+    list.reserve(mut raw, total * 8)
+    let zero32: Simd[u8, 32] = simd.splat(0u8)
+    let mut r = 0u64
+    let mut pos = start
+    while r + 8 <= total && pos + 64 <= data_end {
+        let pw: u64 = list.word_le(present, r)
+        if pw == 0x0101010101010101u64 {
+            let v0: Simd[u8, 32] = list.lanes(body, pos)
+            let v1: Simd[u8, 32] = list.lanes(body, pos + 32)
+            list.put_lanes(mut raw, v0, 32)
+            list.put_lanes(mut raw, v1, 32)
+            pos += 64
+        } else if pw == 0u64 {
+            list.put_lanes(mut raw, zero32, 32)
+            list.put_lanes(mut raw, zero32, 32)
+        } else {
+            let ps = int.wrapping_mul(pw, 0x0101010101010101u64)
+            let pre = ps - pw
+            let s0: u64 = list.word_le(body, pos)
+            let s1: u64 = list.word_le(body, pos + ((pre >> 8) & 7u64) * 8)
+            let s2: u64 = list.word_le(body, pos + ((pre >> 16) & 7u64) * 8)
+            let s3: u64 = list.word_le(body, pos + ((pre >> 24) & 7u64) * 8)
+            let s4: u64 = list.word_le(body, pos + ((pre >> 32) & 7u64) * 8)
+            let s5: u64 = list.word_le(body, pos + ((pre >> 40) & 7u64) * 8)
+            let s6: u64 = list.word_le(body, pos + ((pre >> 48) & 7u64) * 8)
+            let s7: u64 = list.word_le(body, pos + ((pre >> 56) & 7u64) * 8)
+            let w0 = if (pw & 1u64) != 0 {
+                s0
+            } else {
+                0u64
+            }
+            let w1 = if (pw & 0x100u64) != 0 {
+                s1
+            } else {
+                0u64
+            }
+            let w2 = if (pw & 0x10000u64) != 0 {
+                s2
+            } else {
+                0u64
+            }
+            let w3 = if (pw & 0x1000000u64) != 0 {
+                s3
+            } else {
+                0u64
+            }
+            let w4 = if (pw & 0x100000000u64) != 0 {
+                s4
+            } else {
+                0u64
+            }
+            let w5 = if (pw & 0x10000000000u64) != 0 {
+                s5
+            } else {
+                0u64
+            }
+            let w6 = if (pw & 0x1000000000000u64) != 0 {
+                s6
+            } else {
+                0u64
+            }
+            let w7 = if (pw & 0x100000000000000u64) != 0 {
+                s7
+            } else {
+                0u64
+            }
+            let v0: Simd[u64, 4] = simd.from([w0, w1, w2, w3])
+            let v1: Simd[u64, 4] = simd.from([w4, w5, w6, w7])
+            list.put_lanes(mut raw, (simd.cast(v0) : Simd[u8, 32]), 32)
+            list.put_lanes(mut raw, (simd.cast(v1) : Simd[u8, 32]), 32)
+            pos += (ps >> 56) * 8
+        }
+        r += 8
+    }
+    while r < total && pos < data_end {
+        if present[r] == 1 {
+            let w: u64 = list.word_le(body, pos)
+            list.put_word_le(mut raw, w)
+            pos += 8
+        } else {
+            list.put_word_le(mut raw, 0u64)
+        }
+        r += 1
+    }
+    if r < total {
+        list.fill(mut raw, (total - r) * 8, 0u8)
+    }
+}
+
 type ChunkStep = Whole(ColBuf, bool) | Stopped(u64, u64)
 
 fn decode_chunk_raw32(
@@ -3321,17 +3500,8 @@ fn decode_chunk_raw32(
                             list.append(mut raw, list.slice(body, start, start + set * 4))
                             validate_raw32(raw, before, set, kind, field.name)?
                         } else {
-                            let mut pos = start
-                            for p in present {
-                                if p == 1 {
-                                    let w: u32 = list.word_le(body, pos)
-                                    validate_word32(w, kind, field.name)?
-                                    list.put_word_le(mut raw, w)
-                                    pos += 4
-                                } else {
-                                    list.put_word_le(mut raw, 0u32)
-                                }
-                            }
+                            validate_raw32(body, start, set, kind, field.name)?
+                            scatter_plain32(body, start, set, present, mut raw)
                         }
                         if has_preds {
                             any_unapplied_page = true
@@ -3833,16 +4003,7 @@ fn decode_chunk_raw64(
                         if !field.nullable || set == h.values {
                             list.append(mut raw, list.slice(body, start, start + set * 8))
                         } else {
-                            let mut pos = start
-                            for p in present {
-                                if p == 1 {
-                                    let w: u64 = list.word_le(body, pos)
-                                    list.put_word_le(mut raw, w)
-                                    pos += 8
-                                } else {
-                                    list.put_word_le(mut raw, 0u64)
-                                }
-                            }
+                            scatter_plain64(body, start, set, present, mut raw)
                         }
                         if has_preds {
                             any_unapplied_page = true
