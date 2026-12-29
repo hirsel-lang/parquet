@@ -680,11 +680,20 @@ fn decode_levels(
         )
     }
     let mut at = start
-    let base = list.len(out)
+    let mut written = 0u64
     let mut set = 0u64
-    while list.len(out) - base < count {
-        let header = hybrid_header(b, mut at, end)?
-        let want = count - (list.len(out) - base)
+    while written < count {
+        if at >= end {
+            return Error(Truncated)
+        }
+        let b0 = b[at]
+        let header: u64 = if b0 < 128 {
+            at += 1
+            int.widen(b0)
+        } else {
+            hybrid_header(b, mut at, end)?
+        }
+        let want = count - written
         if header & 1 == 0 {
             let run = header >> 1
             if run == 0 {
@@ -702,10 +711,28 @@ fn decode_levels(
             if compact && take_n == count && v == 1u8 {
                 return Ok(count)
             }
-            list.fill(mut out, take_n, v)
+            if take_n <= 32 {
+                let w = if v == 1u8 {
+                    0x0101010101010101u64
+                } else {
+                    0u64
+                }
+                let mut rem = take_n
+                while rem >= 8 {
+                    list.put_word_le(mut out, w)
+                    rem -= 8
+                }
+                while rem > 0 {
+                    list.push(mut out, v)
+                    rem -= 1
+                }
+            } else {
+                list.fill(mut out, take_n, v)
+            }
             if v == 1 {
                 set += take_n
             }
+            written += take_n
         } else {
             let groups = header >> 1
             if groups == 0 || groups > end - at {
@@ -714,251 +741,253 @@ fn decode_levels(
             let take_values = order.min(groups * 8, want)
             let full = take_values / 8
             let mut g = 0u64
-            let bit_mask: Simd[
-                u8,
-                16,
-            ] = simd
-                .from([
-                1u8,
-                2u8,
-                4u8,
-                8u8,
-                16u8,
-                32u8,
-                64u8,
-                128u8,
-                1u8,
-                2u8,
-                4u8,
-                8u8,
-                16u8,
-                32u8,
-                64u8,
-                128u8,
-            ])
-            let ones: Simd[u8, 16] = simd.splat(1u8)
-            let idx0: Simd[
-                u8,
-                16,
-            ] = simd
-                .from([
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                1u8,
-                1u8,
-                1u8,
-                1u8,
-                1u8,
-                1u8,
-                1u8,
-                1u8,
-            ])
-            let idx1: Simd[
-                u8,
-                16,
-            ] = simd
-                .from([
-                2u8,
-                2u8,
-                2u8,
-                2u8,
-                2u8,
-                2u8,
-                2u8,
-                2u8,
-                3u8,
-                3u8,
-                3u8,
-                3u8,
-                3u8,
-                3u8,
-                3u8,
-                3u8,
-            ])
-            let idx2: Simd[
-                u8,
-                16,
-            ] = simd
-                .from([
-                4u8,
-                4u8,
-                4u8,
-                4u8,
-                4u8,
-                4u8,
-                4u8,
-                4u8,
-                5u8,
-                5u8,
-                5u8,
-                5u8,
-                5u8,
-                5u8,
-                5u8,
-                5u8,
-            ])
-            let idx3: Simd[
-                u8,
-                16,
-            ] = simd
-                .from([
-                6u8,
-                6u8,
-                6u8,
-                6u8,
-                6u8,
-                6u8,
-                6u8,
-                6u8,
-                7u8,
-                7u8,
-                7u8,
-                7u8,
-                7u8,
-                7u8,
-                7u8,
-                7u8,
-            ])
-            let idx4: Simd[
-                u8,
-                16,
-            ] = simd
-                .from([
-                8u8,
-                8u8,
-                8u8,
-                8u8,
-                8u8,
-                8u8,
-                8u8,
-                8u8,
-                9u8,
-                9u8,
-                9u8,
-                9u8,
-                9u8,
-                9u8,
-                9u8,
-                9u8,
-            ])
-            let idx5: Simd[
-                u8,
-                16,
-            ] = simd
-                .from([
-                10u8,
-                10u8,
-                10u8,
-                10u8,
-                10u8,
-                10u8,
-                10u8,
-                10u8,
-                11u8,
-                11u8,
-                11u8,
-                11u8,
-                11u8,
-                11u8,
-                11u8,
-                11u8,
-            ])
-            let idx6: Simd[
-                u8,
-                16,
-            ] = simd
-                .from([
-                12u8,
-                12u8,
-                12u8,
-                12u8,
-                12u8,
-                12u8,
-                12u8,
-                12u8,
-                13u8,
-                13u8,
-                13u8,
-                13u8,
-                13u8,
-                13u8,
-                13u8,
-                13u8,
-            ])
-            let idx7: Simd[
-                u8,
-                16,
-            ] = simd
-                .from([
-                14u8,
-                14u8,
-                14u8,
-                14u8,
-                14u8,
-                14u8,
-                14u8,
-                14u8,
-                15u8,
-                15u8,
-                15u8,
-                15u8,
-                15u8,
-                15u8,
-                15u8,
-                15u8,
-            ])
-            while g + 16 <= full {
-                let raw: Simd[u8, 16] = list.lanes(b, at + g)
-                let w0: u64 = list.word_le(b, at + g)
-                let w1: u64 = list.word_le(b, at + g + 8)
-                set += int.widen(int.count_ones(w0)) + int.widen(int.count_ones(w1))
-                list.put_lanes(
-                    mut out,
-                    simd.eq(simd.swizzle(raw, idx0) & bit_mask, bit_mask) & ones,
+            if full >= 16 {
+                let bit_mask: Simd[
+                    u8,
                     16,
-                )
-                list.put_lanes(
-                    mut out,
-                    simd.eq(simd.swizzle(raw, idx1) & bit_mask, bit_mask) & ones,
+                ] = simd
+                    .from([
+                    1u8,
+                    2u8,
+                    4u8,
+                    8u8,
+                    16u8,
+                    32u8,
+                    64u8,
+                    128u8,
+                    1u8,
+                    2u8,
+                    4u8,
+                    8u8,
+                    16u8,
+                    32u8,
+                    64u8,
+                    128u8,
+                ])
+                let ones: Simd[u8, 16] = simd.splat(1u8)
+                let idx0: Simd[
+                    u8,
                     16,
-                )
-                list.put_lanes(
-                    mut out,
-                    simd.eq(simd.swizzle(raw, idx2) & bit_mask, bit_mask) & ones,
+                ] = simd
+                    .from([
+                    0u8,
+                    0u8,
+                    0u8,
+                    0u8,
+                    0u8,
+                    0u8,
+                    0u8,
+                    0u8,
+                    1u8,
+                    1u8,
+                    1u8,
+                    1u8,
+                    1u8,
+                    1u8,
+                    1u8,
+                    1u8,
+                ])
+                let idx1: Simd[
+                    u8,
                     16,
-                )
-                list.put_lanes(
-                    mut out,
-                    simd.eq(simd.swizzle(raw, idx3) & bit_mask, bit_mask) & ones,
+                ] = simd
+                    .from([
+                    2u8,
+                    2u8,
+                    2u8,
+                    2u8,
+                    2u8,
+                    2u8,
+                    2u8,
+                    2u8,
+                    3u8,
+                    3u8,
+                    3u8,
+                    3u8,
+                    3u8,
+                    3u8,
+                    3u8,
+                    3u8,
+                ])
+                let idx2: Simd[
+                    u8,
                     16,
-                )
-                list.put_lanes(
-                    mut out,
-                    simd.eq(simd.swizzle(raw, idx4) & bit_mask, bit_mask) & ones,
+                ] = simd
+                    .from([
+                    4u8,
+                    4u8,
+                    4u8,
+                    4u8,
+                    4u8,
+                    4u8,
+                    4u8,
+                    4u8,
+                    5u8,
+                    5u8,
+                    5u8,
+                    5u8,
+                    5u8,
+                    5u8,
+                    5u8,
+                    5u8,
+                ])
+                let idx3: Simd[
+                    u8,
                     16,
-                )
-                list.put_lanes(
-                    mut out,
-                    simd.eq(simd.swizzle(raw, idx5) & bit_mask, bit_mask) & ones,
+                ] = simd
+                    .from([
+                    6u8,
+                    6u8,
+                    6u8,
+                    6u8,
+                    6u8,
+                    6u8,
+                    6u8,
+                    6u8,
+                    7u8,
+                    7u8,
+                    7u8,
+                    7u8,
+                    7u8,
+                    7u8,
+                    7u8,
+                    7u8,
+                ])
+                let idx4: Simd[
+                    u8,
                     16,
-                )
-                list.put_lanes(
-                    mut out,
-                    simd.eq(simd.swizzle(raw, idx6) & bit_mask, bit_mask) & ones,
+                ] = simd
+                    .from([
+                    8u8,
+                    8u8,
+                    8u8,
+                    8u8,
+                    8u8,
+                    8u8,
+                    8u8,
+                    8u8,
+                    9u8,
+                    9u8,
+                    9u8,
+                    9u8,
+                    9u8,
+                    9u8,
+                    9u8,
+                    9u8,
+                ])
+                let idx5: Simd[
+                    u8,
                     16,
-                )
-                list.put_lanes(
-                    mut out,
-                    simd.eq(simd.swizzle(raw, idx7) & bit_mask, bit_mask) & ones,
+                ] = simd
+                    .from([
+                    10u8,
+                    10u8,
+                    10u8,
+                    10u8,
+                    10u8,
+                    10u8,
+                    10u8,
+                    10u8,
+                    11u8,
+                    11u8,
+                    11u8,
+                    11u8,
+                    11u8,
+                    11u8,
+                    11u8,
+                    11u8,
+                ])
+                let idx6: Simd[
+                    u8,
                     16,
-                )
-                g += 16
+                ] = simd
+                    .from([
+                    12u8,
+                    12u8,
+                    12u8,
+                    12u8,
+                    12u8,
+                    12u8,
+                    12u8,
+                    12u8,
+                    13u8,
+                    13u8,
+                    13u8,
+                    13u8,
+                    13u8,
+                    13u8,
+                    13u8,
+                    13u8,
+                ])
+                let idx7: Simd[
+                    u8,
+                    16,
+                ] = simd
+                    .from([
+                    14u8,
+                    14u8,
+                    14u8,
+                    14u8,
+                    14u8,
+                    14u8,
+                    14u8,
+                    14u8,
+                    15u8,
+                    15u8,
+                    15u8,
+                    15u8,
+                    15u8,
+                    15u8,
+                    15u8,
+                    15u8,
+                ])
+                while g + 16 <= full {
+                    let raw: Simd[u8, 16] = list.lanes(b, at + g)
+                    let w0: u64 = list.word_le(b, at + g)
+                    let w1: u64 = list.word_le(b, at + g + 8)
+                    set += int.widen(int.count_ones(w0)) + int.widen(int.count_ones(w1))
+                    list.put_lanes(
+                        mut out,
+                        simd.eq(simd.swizzle(raw, idx0) & bit_mask, bit_mask) & ones,
+                        16,
+                    )
+                    list.put_lanes(
+                        mut out,
+                        simd.eq(simd.swizzle(raw, idx1) & bit_mask, bit_mask) & ones,
+                        16,
+                    )
+                    list.put_lanes(
+                        mut out,
+                        simd.eq(simd.swizzle(raw, idx2) & bit_mask, bit_mask) & ones,
+                        16,
+                    )
+                    list.put_lanes(
+                        mut out,
+                        simd.eq(simd.swizzle(raw, idx3) & bit_mask, bit_mask) & ones,
+                        16,
+                    )
+                    list.put_lanes(
+                        mut out,
+                        simd.eq(simd.swizzle(raw, idx4) & bit_mask, bit_mask) & ones,
+                        16,
+                    )
+                    list.put_lanes(
+                        mut out,
+                        simd.eq(simd.swizzle(raw, idx5) & bit_mask, bit_mask) & ones,
+                        16,
+                    )
+                    list.put_lanes(
+                        mut out,
+                        simd.eq(simd.swizzle(raw, idx6) & bit_mask, bit_mask) & ones,
+                        16,
+                    )
+                    list.put_lanes(
+                        mut out,
+                        simd.eq(simd.swizzle(raw, idx7) & bit_mask, bit_mask) & ones,
+                        16,
+                    )
+                    g += 16
+                }
             }
             while g < full {
                 let byte = b[at + g]
@@ -978,6 +1007,7 @@ fn decode_levels(
                     set += int.widen(bit)
                 }
             }
+            written += take_values
             at += groups
         }
     }
