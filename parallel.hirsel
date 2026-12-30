@@ -4371,23 +4371,33 @@ fn col_fold_worker[C: shareable + cross, A: cross](take init: ColFoldInit[C, A])
     }
 }
 
-fn fold_column_groups_serial[C, A](
-    f: File,
-    p: Plan,
+fn fold_column_groups_staged_serial[C, A](
+    ng: u64,
     meta: ReadMeta,
     data: Bytes,
-    span_idx: SpanIndex,
-    l: Limits,
     ctx: C,
+    stage_group: scoped fn(u64, mut Bytes) -> Result[GroupSpanRef, Fault] waits,
     fold: fn(ColumnGroup, C) -> A,
 ) -> Result[List[A], Fault] waits {
-    let ng = list.len(p.groups)
     let umeta = unpack_read_meta(meta)
     let mut zr = new_decode_reuse()
+    let mut buf: Bytes = list.new()
     let mut out: List[A] = list.with_capacity(ng)
     for n in 0u64 .. ng {
-        let grp = stage_group_ref(f, p, n, span_idx, l)?
-        let acc = col_fold_group_local::[C, A](umeta, grp, data, ctx, fold, mut zr)?
+        list.clear(mut buf)
+        let grp = stage_group(n, mut buf)?
+        let acc = col_fold_group_local::[C, A](
+            umeta,
+            grp,
+            if list.len(buf) > 0 {
+                buf
+            } else {
+                data
+            },
+            ctx,
+            fold,
+            mut zr,
+        )?
         list.push(mut out, take acc)
     }
     Ok(take out)
@@ -4412,29 +4422,31 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
     let desired = order.min(workers, ng)
     let (plan_workers, worker_budget) = choose_pool_plan(desired)
     if plan_workers <= 1 || ng <= 1 {
-        let umeta = unpack_read_meta(meta)
-        let mut zr = new_decode_reuse()
-        let mut out: List[A] = list.with_capacity(ng)
-        for n in 0u64 .. ng {
-            let grp = stage_group(n)?
-            let acc = col_fold_group_local::[C, A](umeta, grp, data_sh, ctx, fold, mut zr)?
-            list.push(mut out, take acc)
-        }
-        return Ok(take out)
+        return fold_column_groups_staged_serial::[C, A](
+            ng,
+            meta,
+            data_sh,
+            ctx,
+            scoped fn(n: u64, mut _buf: Bytes) -> Result[GroupSpanRef, Fault] waits {
+                stage_group(n)
+            },
+            fold,
+        )
     }
     let res_slots = plan_workers * 3 + 4
     let Ok(
         (take res_tx, take res_rx),
     ) = conn.new::[FoldRes[A]](res_slots, bytes res_chan_bytes(res_slots)) else {
-        let umeta = unpack_read_meta(meta)
-        let mut zr = new_decode_reuse()
-        let mut out: List[A] = list.with_capacity(ng)
-        for n in 0u64 .. ng {
-            let grp = stage_group(n)?
-            let acc = col_fold_group_local::[C, A](umeta, grp, data_sh, ctx, fold, mut zr)?
-            list.push(mut out, take acc)
-        }
-        return Ok(take out)
+        return fold_column_groups_staged_serial::[C, A](
+            ng,
+            meta,
+            data_sh,
+            ctx,
+            scoped fn(n: u64, mut _buf: Bytes) -> Result[GroupSpanRef, Fault] waits {
+                stage_group(n)
+            },
+            fold,
+        )
     }
     let meta_sh = shared.new(take meta)
     let ctx_sh = shared.new(take ctx)
@@ -4636,15 +4648,16 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
         let _ = task.join(take wh)
     }
     if fell_back_serial {
-        let umeta = unpack_read_meta(meta_sh)
-        let mut zr = new_decode_reuse()
-        let mut out: List[A] = list.with_capacity(ng)
-        for n in 0u64 .. ng {
-            let grp = stage_group(n)?
-            let acc = col_fold_group_local::[C, A](umeta, grp, data_sh, ctx_sh, fold, mut zr)?
-            list.push(mut out, take acc)
-        }
-        return Ok(take out)
+        return fold_column_groups_staged_serial::[C, A](
+            ng,
+            meta_sh,
+            data_sh,
+            ctx_sh,
+            scoped fn(n: u64, mut _buf: Bytes) -> Result[GroupSpanRef, Fault] waits {
+                stage_group(n)
+            },
+            fold,
+        )
     }
     if let Some(take flt) = take fatal_err {
         return Error(take flt)
@@ -4719,7 +4732,16 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
     let span_idx = build_span_index(f.size, list.len(data), spans)?
     if workers <= 1 || ng <= 1 {
         let meta = build_read_meta_untyped(f, p, l)?
-        return fold_column_groups_serial::[C, A](f, p, meta, data, span_idx, l, ctx, fold)
+        return fold_column_groups_staged_serial::[C, A](
+            ng,
+            meta,
+            data,
+            ctx,
+            scoped fn(n: u64, mut _buf: Bytes) -> Result[GroupSpanRef, Fault] waits {
+                stage_group_ref(f, p, n, span_idx, l)
+            },
+            fold,
+        )
     }
     let empty_bytes: Bytes = list.new()
     let empty_sh = shared.new(take empty_bytes)
@@ -4733,6 +4755,39 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
         take ctx,
         scoped fn(n: u64) -> Result[GroupSpanRef, Fault] waits {
             stage_group_inline(f, p, n, data, span_idx, l)
+        },
+        fold,
+    )
+}
+
+/// Decodes and folds surviving planned row groups in native columnar layout on
+/// one task, reusing both decode buffers and the raw group buffer across row
+/// groups. `load(spans, mut buf)` reads the requested byte ranges of a single
+/// row group back-to-back into `buf` (the same layout as `group_ranges`).
+pub fn fold_column_groups_io[C, A](
+    f: File,
+    p: Plan,
+    l: Limits,
+    ctx: C,
+    load: scoped fn(Spans, mut Bytes) -> Result[(), Fault] waits,
+    fold: fn(ColumnGroup, C) -> A,
+) -> Result[List[A], Fault] waits {
+    let ng = list.len(p.groups)
+    if ng == 0 {
+        return Ok(list.new())
+    }
+    let meta = build_read_meta_untyped(f, p, l)?
+    let empty: Bytes = list.new()
+    fold_column_groups_staged_serial::[C, A](
+        ng,
+        meta,
+        empty,
+        ctx,
+        scoped fn(n: u64, mut buf: Bytes) -> Result[GroupSpanRef, Fault] waits {
+            let ranges = checked_ranges(f, p, n, l)?
+            load(ranges.spans, mut buf)?
+            let sidx = build_span_index(f.size, list.len(buf), ranges.spans)?
+            stage_group_ref(f, p, n, sidx, l)
         },
         fold,
     )

@@ -324,6 +324,23 @@ pub fn tier0a_span_index_and_zero_copy_staging_match_naive_oracle(
             return Error("parallel_io fold mismatch w=\(workers)")
         }
     }
+    let ser_io = fold_column_groups_io(
+        f,
+        p,
+        limits(),
+        0u64,
+        scoped fn(req: Spans, mut out: Bytes) -> Result[(), Fault] waits {
+            for (off, ln) in req {
+                list.append(mut out, list.slice(file_bytes, off, off + ln))
+            }
+            Ok(())
+        },
+        t0a_fold_step,
+    )
+        ?=> |_| "serial io"
+    if ser_io != ref_parts {
+        return Error("serial_io fold mismatch")
+    }
     Ok(())
 }
 

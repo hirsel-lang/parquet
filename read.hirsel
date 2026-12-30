@@ -4425,7 +4425,7 @@ fn eval_col_terms_and_into(
     // Dictionary-encoded columns: evaluate ALL terms on the dictionary once via LUT!
     match col {
         BufDict32(dict, ids, kind) => {
-            let (dmatch, any) = build_dict_match_u32(dict, kind, terms)
+            let (dmatch, any) = build_dict_match_word(dict, true, kind, terms)
             if !any {
                 zero_mask_range(mut mask, mut kept, 0u64, rows)
                 return
@@ -4462,7 +4462,7 @@ fn eval_col_terms_and_into(
             return
         },
         BufDict64(dict, ids, kind) => {
-            let (dmatch, any) = build_dict_match_u64(dict, kind, terms)
+            let (dmatch, any) = build_dict_match_word(dict, false, kind, terms)
             if !any {
                 zero_mask_range(mut mask, mut kept, 0u64, rows)
                 return

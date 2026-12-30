@@ -1247,14 +1247,18 @@ fn unpack_narrow(
         (list.len(b) - at - 16) / width + 1
     }
     let whole = order.min(count / 8, room)
-    let base = list.len(out)
-    list.fill(mut out, whole * 8, 0)
-    for i in 0 .. whole {
-        let group: Simd[u8, 16] = list.lanes(b, at + i * width)
-        let spread: Simd[u32, 8] = simd.cast(simd.swizzle(group, pick))
-        let v = (simd.wrapping_mul(spread, lift) >> 7) & mask
-        high = simd.max(high, v)
-        list.set_lanes(mut out, base + i * 8, v)
+    if whole > 0 {
+        let base = list.len(out)
+        if !list.fill_within(mut out, whole * 8, 0) {
+            list.fill(mut out, whole * 8, 0)
+        }
+        for i in 0 .. whole {
+            let group: Simd[u8, 16] = list.lanes(b, at + i * width)
+            let spread: Simd[u32, 8] = simd.cast(simd.swizzle(group, pick))
+            let v = (simd.wrapping_mul(spread, lift) >> 7) & mask
+            high = simd.max(high, v)
+            list.set_lanes(mut out, base + i * 8, v)
+        }
     }
     let mut p = at + whole * width
     let mut left = count - whole * 8
@@ -1585,13 +1589,16 @@ fn dense_hybrid(
     if end < start || end > list.len(b) {
         return Error(Truncated)
     }
+    list.reserve(mut out, order.min(count, order.max((end - start) * 8, 256u64)))
     let mut at = start
     let mask = (1u64 << width) - 1
     let mut want = count
     while want > 0 {
         let (repeated, value, n) = hybrid_run(b, mut at, end, width, want, dlen)?
         if repeated {
-            list.fill(mut out, n, value)
+            if !list.fill_within(mut out, n, value) {
+                list.fill(mut out, n, value)
+            }
         } else {
             unpack_checked_literals(b, at, width, mask, n, dlen, mut out)?
             at += ((n + 7) / 8) * width
@@ -1649,7 +1656,9 @@ fn consume_hybrid(
         want -= remaining
         if dense && repeated {
             if materialize {
-                list.fill(mut out, remaining, value)
+                if !list.fill_within(mut out, remaining, value) {
+                    list.fill(mut out, remaining, value)
+                }
             }
             if filter && matches[int.widen(value)] == 0u8 {
                 zero_mask_range(mut selection, mut kept, decoded + row, remaining)
@@ -2556,36 +2565,6 @@ fn eval_terms_word(w: u64, width32: bool, kind: Kind, terms: List[ColTerm]) -> b
     }
 }
 
-fn build_dict_match_u32(dict: List[u32], kind: Kind, terms: List[ColTerm]) -> (Bytes, bool) {
-    let n = list.len(dict)
-    let mut out: Bytes = list.with_capacity(n)
-    let mut any = false
-    for k in 0u64 .. n {
-        if eval_terms_u32(dict[k], kind, terms) {
-            list.push(mut out, 1u8)
-            any = true
-        } else {
-            list.push(mut out, 0u8)
-        }
-    }
-    (take out, any)
-}
-
-fn build_dict_match_u64(dict: List[u64], kind: Kind, terms: List[ColTerm]) -> (Bytes, bool) {
-    let n = list.len(dict)
-    let mut out: Bytes = list.with_capacity(n)
-    let mut any = false
-    for k in 0u64 .. n {
-        if eval_terms_u64(dict[k], kind, terms) {
-            list.push(mut out, 1u8)
-            any = true
-        } else {
-            list.push(mut out, 0u8)
-        }
-    }
-    (take out, any)
-}
-
 fn eval_terms_u64(w: u64, kind: Kind, terms: List[ColTerm]) -> bool {
     for t in terms {
         match t {
@@ -2655,8 +2634,8 @@ fn eval_terms_bytes(raw: Bytes, terms: List[ColTerm]) -> bool {
     true
 }
 
-fn build_dict_match_word(
-    dict: List[u64],
+fn build_dict_match_word[T: integer](
+    dict: List[T],
     width32: bool,
     kind: Kind,
     terms: List[ColTerm],
@@ -2665,7 +2644,7 @@ fn build_dict_match_word(
     let mut out: Bytes = list.with_capacity(n)
     let mut any = false
     for k in 0u64 .. n {
-        if eval_terms_word(dict[k], width32, kind, terms) {
+        if eval_terms_word(int.narrow(dict[k]), width32, kind, terms) {
             list.push(mut out, 1u8)
             any = true
         } else {
@@ -2967,7 +2946,7 @@ fn append_dict_words(
 }
 
 fn scatter_plain(body: Bytes, start: u64, set: u64, present: Bytes, width32: bool, mut raw: Bytes) {
-    // Keep width-specialized kernels: unified scalar loop was 1.64x time and 1.82x cycles on null_double_plain_none in matched AMD samples.
+    // Keep width-specialized kernels so each loop emits 4-byte or 8-byte SIMD loads and stores.
     if width32 {
         scatter_plain32(body, start, set, present, mut raw)
     } else {
