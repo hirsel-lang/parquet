@@ -3693,6 +3693,88 @@ pub fn col_var_bytes(g: ColumnGroup, col: u64, index: u64) -> View[Bytes] in g {
     }
 }
 
+fn append_var_buf(
+    data: Bytes,
+    src_offsets: List[u64],
+    count: u64,
+    all_present: bool,
+    mut offsets: List[u64],
+    mut chars: Bytes,
+) {
+    if count == 0 {
+        return
+    }
+    let total = if all_present {
+        int.saturating_sub(src_offsets[count] - src_offsets[0], count * 4)
+    } else {
+        let mut sum = 0u64
+        let mut p = src_offsets[0]
+        for i in 0u64 .. count {
+            let next = src_offsets[i + 1]
+            if next - p > 4 {
+                sum += next - p - 4
+            }
+            p = next
+        }
+        sum
+    }
+    let off_base = list.len(offsets)
+    list.reserve(mut offsets, count)
+    list.fill(mut offsets, count, 0u64)
+    list.reserve(mut chars, total)
+    let mut prev = src_offsets[0]
+    let mut cur = list.len(chars)
+    for i in 0u64 .. count {
+        let next = src_offsets[i + 1]
+        if next - prev > 4 {
+            let len = next - prev - 4
+            if !list.append_within(mut chars, list.slice(data, prev + 4, next)) {
+                list.append(mut chars, list.slice(data, prev + 4, next))
+            }
+            cur += len
+        }
+        offsets[off_base + i] = cur
+        prev = next
+    }
+}
+
+/// Appends every entry of column `col` (all rows for `VarLayout`, or all
+/// dictionary entries for `DictVarLayout`) onto `chars` and pushes one end
+/// offset per entry onto `offsets`. Null and empty entries append no bytes
+/// and repeat the previous offset.
+pub fn col_var_append(g: ColumnGroup, col: u64, mut offsets: List[u64], mut chars: Bytes) {
+    match g.cols[col] {
+        BufVar(data, src_offsets, valid, _) => {
+            let n = if list.len(src_offsets) > 0 {
+                list.len(src_offsets) - 1
+            } else {
+                0u64
+            }
+            append_var_buf(
+                data,
+                src_offsets,
+                n,
+                g.all_pass && list.len(valid) == 0,
+                mut offsets,
+                mut chars,
+            )
+        },
+        BufDictVar(data, src_offsets, _, _) => {
+            let n = if list.len(src_offsets) > 0 {
+                list.len(src_offsets) - 1
+            } else {
+                0u64
+            }
+            append_var_buf(data, src_offsets, n, true, mut offsets, mut chars)
+        },
+        parquet.BufRaw32(..)
+            | parquet.BufDict32(..)
+            | parquet.BufRaw64(..)
+            | parquet.BufDict64(..)
+            | parquet.BufBool(..) => (),
+    }
+}
+
 fn eval_range_i32_and(
     raw: Bytes,
     valid: Bytes,

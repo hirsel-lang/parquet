@@ -720,6 +720,136 @@ fn knockout5_bulk_var_and_masked_decode_oracle_with_utf8_rejection() -> Result[(
             }
         }
     }
+
+    // 4. Long ASCII (>= 128 bytes) + mixed UTF-8 + split across 128-byte header, and col_var_append.
+    let mut mixed_ok: Bytes = list.new()
+    k5_put_u32_le(mut mixed_ok, 140u32)
+    list.fill(mut mixed_ok, 140, 0x61u8)
+    k5_put_u32_le(mut mixed_ok, 2u32)
+    list.append(mut mixed_ok, b"\xc3\xa9")
+    k5_put_u32_le(mut mixed_ok, 130u32)
+    list.fill(mut mixed_ok, 128, 0x62u8)
+    list.append(mut mixed_ok, b"\xc3\xa9")
+    let mut mix_o: List[u64] = [0u64]
+    let mix_end = parse_var_offsets(
+        mixed_ok,
+        0,
+        list.len(mixed_ok),
+        3,
+        true,
+        string.from("t"),
+        0,
+        mut mix_o,
+    )
+        ?=> |_| "parse_var_offsets rejected valid mixed long UTF-8"
+    if mix_end != list.len(mixed_ok) || list.len(mix_o) != 4 {
+        return Error("parse_var_offsets wrong offsets on valid mixed long UTF-8")
+    }
+    let mut split_before_128: Bytes = list.new()
+    k5_put_u32_le(mut split_before_128, 1u32)
+    list.push(mut split_before_128, 0xc3u8)
+    k5_put_u32_le(mut split_before_128, 128u32)
+    list.fill(mut split_before_128, 128, 0x61u8)
+    let mut sb_o: List[u64] = [0u64]
+    if let Ok(
+        _,
+    ) = parse_var_offsets(
+        split_before_128,
+        0,
+        list.len(split_before_128),
+        2,
+        true,
+        string.from("t"),
+        0,
+        mut sb_o,
+    ) {
+        return Error("parse_var_offsets accepted truncated UTF-8 before 128-byte string")
+    }
+    // Check col_var_append matches col_var_bytes on VarLayout (required + nullable) and DictVarLayout.
+    let p_all = plan(f, Query(columns: None, groups: None, filter: None)) ?=> |_| "plan all"
+    let ok_var = fold_column_groups(
+        f,
+        p_all,
+        file_bytes,
+        [],
+        limits(),
+        0u64,
+        fn(g: ColumnGroup, _: u64) -> bool {
+            for col in [1u64, 2u64, 3u64] {
+                let mut got_off: List[u64] = [0u64]
+                let mut got_buf: Bytes = list.new()
+                col_var_append(g, col, mut got_off, mut got_buf)
+                let mut want_off: List[u64] = [0u64]
+                let mut want_buf: Bytes = list.new()
+                for r in 0u64 .. group_rows(g) {
+                    list.append(mut want_buf, col_var_bytes(g, col, r))
+                    list.push(mut want_off, list.len(want_buf))
+                }
+                if got_off != want_off || got_buf != want_buf {
+                    return false
+                }
+            }
+            true
+        },
+    )
+        ?=> |_| "fold col_var_append"
+    for ok in ok_var {
+        if !ok {
+            return Error("col_var_append mismatch on VarLayout")
+        }
+    }
+    // Also check DictVarLayout.
+    let mut ds_buf = string.new()
+    let mut ds_off: List[u64] = [0u64]
+    let mut ds_val: Bytes = list.new()
+    for r in 0u64 .. 200u64 {
+        if r % 9 == 0 {
+            list.push(mut ds_val, 0u8)
+        } else if r % 11 == 0 {
+            list.push(mut ds_val, 1u8)
+        } else {
+            list.push(mut ds_val, 1u8)
+            string.push(mut ds_buf, "dict-\(r % 7)")
+        }
+        list.push(mut ds_off, list.len(string.as_bytes(ds_buf)))
+    }
+    let dbytes = write_columns(
+        [Column(name: string.from("s"), kind: Text, nullable: true)],
+        Uncompressed,
+        200u64,
+        list.new(),
+        [TextCol(take ds_buf, take ds_off, take ds_val)],
+    )
+        ?=> |_| "write_columns dict"
+    let df = open(dbytes, limits()) ?=> |_| "open dict"
+    let dp = plan(df, Query(columns: None, groups: None, filter: None)) ?=> |_| "plan dict"
+    let ok_dict = fold_column_groups(
+        df,
+        dp,
+        dbytes,
+        [],
+        limits(),
+        0u64,
+        fn(g: ColumnGroup, _: u64) -> bool {
+            let mut got_off: List[u64] = [0u64]
+            let mut got_buf: Bytes = list.new()
+            col_var_append(g, 0, mut got_off, mut got_buf)
+            let mut want_off: List[u64] = [0u64]
+            let mut want_buf: Bytes = list.new()
+            let cnt = col_dict_entry_count(g, 0)
+            for k in 0u64 .. cnt {
+                list.append(mut want_buf, col_var_bytes(g, 0, k))
+                list.push(mut want_off, list.len(want_buf))
+            }
+            got_off == want_off && got_buf == want_buf
+        },
+    )
+        ?=> |_| "fold col_var_append dict"
+    for ok in ok_dict {
+        if !ok {
+            return Error("col_var_append mismatch on DictVarLayout")
+        }
+    }
     Ok(())
 }
 

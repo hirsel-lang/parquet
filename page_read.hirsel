@@ -2105,29 +2105,46 @@ fn validate_word32(w: u32, kind: Kind, name: String) -> Result[(), Fault] {
     }
 }
 
-// Whether every byte is below 128. Lengths and values of such a page need no UTF-8 check of
-// their own.
-fn all_ascii(z: Bytes) -> bool noalloc {
-    let n = list.len(z)
-    let mut i = 0u64
-    let mut high: Simd[u8, 32] = simd.splat(0u8)
-    while i + 128 <= n {
+// First index in `[from, to)` holding a byte >= 128, or `to` if every byte is ASCII.
+fn first_non_ascii(z: Bytes, from: u64, to: u64) -> u64 noalloc {
+    let mut i = from
+    while i + 128 <= to {
         let a: Simd[u8, 32] = list.lanes(z, i)
         let b: Simd[u8, 32] = list.lanes(z, i + 32)
         let c: Simd[u8, 32] = list.lanes(z, i + 64)
         let d: Simd[u8, 32] = list.lanes(z, i + 96)
-        high = high | a | b | c | d
-        if simd.bitmask(high) != 0 {
-            return false
+        if simd.bitmask(a | b | c | d) != 0 {
+            let ma = simd.bitmask(a)
+            if ma != 0 {
+                return i + int.widen(int.trailing_zeros(ma))
+            }
+            let mb = simd.bitmask(b)
+            if mb != 0 {
+                return i + 32 + int.widen(int.trailing_zeros(mb))
+            }
+            let mc = simd.bitmask(c)
+            if mc != 0 {
+                return i + 64 + int.widen(int.trailing_zeros(mc))
+            }
+            return i + 96 + int.widen(int.trailing_zeros(simd.bitmask(d)))
         }
         i += 128
     }
-    let mut rest = 0u8
-    while i < n {
-        rest = rest | z[i]
+    while i + 32 <= to {
+        let v: Simd[u8, 32] = list.lanes(z, i)
+        let m = simd.bitmask(v)
+        if m != 0 {
+            return i + int.widen(int.trailing_zeros(m))
+        }
+        i += 32
+    }
+    while i < to {
+        if z[i] >= 128u8 {
+            return i
+        }
         i += 1
     }
-    rest < 128
+    to
 }
 
 fn check_utf8_span(body: Bytes, from: u64, to: u64, name: String) -> Result[(), Fault] {
@@ -2138,9 +2155,11 @@ fn check_utf8_span(body: Bytes, from: u64, to: u64, name: String) -> Result[(), 
 }
 
 // Walks length-prefixed values and appends their end offsets. When UTF-8 validation is needed,
-// any string whose four-byte length header has only ASCII bytes ((n & 0x80808080) == 0) keeps
-// the surrounding header bytes < 128, so validating the contiguous span is equivalent to
-// validating every string inside it without per-string calls.
+// `first_non_ascii` proves any pure-ASCII page in one SIMD pass; otherwise `utf8_from` starts
+// at the first byte >= 128. Any string whose four-byte length header has only ASCII bytes
+// ((n32 & 0x80808080) == 0) keeps header bytes < 128, so validating `[utf8_from, at)` validates
+// every string inside it in one pass; headers with a high byte (length >= 128) split the span
+// and check their own payload via `check_utf8_span`, touching each byte once.
 fn parse_var_offsets(
     body: Bytes,
     start: u64,
@@ -2151,13 +2170,33 @@ fn parse_var_offsets(
     base_data: u64,
     mut offsets: List[u64],
 ) -> Result[u64, Fault] {
-    let unproven = is_text && !all_ascii(list.slice(body, start, end))
+    let first_hi = if is_text {
+        first_non_ascii(body, start, end)
+    } else {
+        end
+    }
     let mut at = start
-    let mut utf8_from = start
     list.reserve(mut offsets, count)
+    if first_hi == end {
+        for _ in 0u64 .. count {
+            if 4 > end - at {
+                return Error(Truncated)
+            }
+            let n32: u32 = list.word_le(body, at)
+            let n: u64 = int.widen(n32)
+            let payload_at = at + 4
+            if n > end - payload_at {
+                return Error(Truncated)
+            }
+            at = payload_at + n
+            list.push(mut offsets, base_data + (at - start))
+        }
+        return Ok(at)
+    }
+    let mut utf8_from = first_hi
     for _ in 0u64 .. count {
         if 4 > end - at {
-            if unproven {
+            if utf8_from < at {
                 check_utf8_span(body, utf8_from, at, name)?
             }
             return Error(Truncated)
@@ -2166,21 +2205,23 @@ fn parse_var_offsets(
         let n: u64 = int.widen(n32)
         let payload_at = at + 4
         if n > end - payload_at {
-            if unproven {
+            if utf8_from < at {
                 check_utf8_span(body, utf8_from, at, name)?
             }
             return Error(Truncated)
         }
         let next_at = payload_at + n
-        if unproven && (n32 & 0x80808080u32) != 0u32 {
-            check_utf8_span(body, utf8_from, at, name)?
-            check_utf8_span(body, payload_at, next_at, name)?
+        if (n32 & 0x80808080u32) != 0u32 {
+            if utf8_from < at {
+                check_utf8_span(body, utf8_from, at, name)?
+            }
+            check_utf8_span(body, order.max(payload_at, utf8_from), next_at, name)?
             utf8_from = next_at
         }
         list.push(mut offsets, base_data + (next_at - start))
         at = next_at
     }
-    if unproven {
+    if utf8_from < at {
         check_utf8_span(body, utf8_from, at, name)?
     }
     Ok(at)
@@ -2197,14 +2238,36 @@ fn parse_var_rows(
     base_data: u64,
     mut offsets: List[u64],
 ) -> Result[u64, Fault] {
-    let unproven = is_text && !all_ascii(list.slice(body, start, end))
+    let first_hi = if is_text {
+        first_non_ascii(body, start, end)
+    } else {
+        end
+    }
     let mut at = start
-    let mut utf8_from = start
     list.reserve(mut offsets, list.len(present))
+    if first_hi == end {
+        for p in present {
+            if p == 1 {
+                if 4 > end - at {
+                    return Error(Truncated)
+                }
+                let n32: u32 = list.word_le(body, at)
+                let n: u64 = int.widen(n32)
+                let payload_at = at + 4
+                if n > end - payload_at {
+                    return Error(Truncated)
+                }
+                at = payload_at + n
+            }
+            list.push(mut offsets, base_data + (at - start))
+        }
+        return Ok(at)
+    }
+    let mut utf8_from = first_hi
     for p in present {
         if p == 1 {
             if 4 > end - at {
-                if unproven {
+                if utf8_from < at {
                     check_utf8_span(body, utf8_from, at, name)?
                 }
                 return Error(Truncated)
@@ -2213,22 +2276,24 @@ fn parse_var_rows(
             let n: u64 = int.widen(n32)
             let payload_at = at + 4
             if n > end - payload_at {
-                if unproven {
+                if utf8_from < at {
                     check_utf8_span(body, utf8_from, at, name)?
                 }
                 return Error(Truncated)
             }
             let next_at = payload_at + n
-            if unproven && (n32 & 0x80808080u32) != 0u32 {
-                check_utf8_span(body, utf8_from, at, name)?
-                check_utf8_span(body, payload_at, next_at, name)?
+            if (n32 & 0x80808080u32) != 0u32 {
+                if utf8_from < at {
+                    check_utf8_span(body, utf8_from, at, name)?
+                }
+                check_utf8_span(body, order.max(payload_at, utf8_from), next_at, name)?
                 utf8_from = next_at
             }
             at = next_at
         }
         list.push(mut offsets, base_data + (at - start))
     }
-    if unproven {
+    if utf8_from < at {
         check_utf8_span(body, utf8_from, at, name)?
     }
     Ok(at)
@@ -4268,7 +4333,11 @@ fn decode_chunk_var(
                                 return Error(Truncated)
                             }
                             if by_mask {
-                                let unproven = is_text && !all_ascii(list.slice(body, start, bend))
+                                let first_hi = if is_text {
+                                    first_non_ascii(body, start, bend)
+                                } else {
+                                    bend
+                                }
                                 let mut pat = start
                                 let mut run_start = start
                                 let mut run_end = start
@@ -4286,7 +4355,7 @@ fn decode_chunk_var(
                                         }
                                         let next_at = payload_at + n
                                         if mask[decoded + j] != 0u8 {
-                                            if unproven
+                                            if first_hi < next_at
                                                 && !option
                                                     .is_some(string
                                                     .view_utf8(list.slice(
@@ -4374,7 +4443,11 @@ fn decode_chunk_var(
                         append_validity(mut valid, decoded, h.values, present)
                     }
                     if use_mask {
-                        let unproven = is_text && !all_ascii(list.slice(body, start, bend))
+                        let first_hi = if is_text {
+                            first_non_ascii(body, start, bend)
+                        } else {
+                            bend
+                        }
                         let mut pat = start
                         let mut run_start = start
                         let mut run_end = start
@@ -4393,7 +4466,7 @@ fn decode_chunk_var(
                                 }
                                 let next_at = payload_at + n
                                 if mask[decoded + j] != 0u8 {
-                                    if unproven
+                                    if first_hi < next_at
                                         && !option
                                             .is_some(string
                                             .view_utf8(list.slice(body, payload_at, next_at))) {
