@@ -2475,6 +2475,14 @@ type FoldPoolReq[
         Shared[C],
         fn(ColumnGroup, C) -> A,
     )
+    | FoldWhole(
+        u64,
+        Shared[ReadMeta],
+        Shared[GroupSpanRef],
+        Shared[Bytes],
+        Shared[C],
+        fn(ColumnGroup, C) -> A,
+    )
     | FoldInflate(u64, Shared[Bytes], Shared[List[FrameSpan]], u64, u64)
     | FoldPoolColMorsel(
         u64,
@@ -2516,6 +2524,7 @@ type FoldPoolRes[
     FoldPoolReady(u64, Client[FoldPoolReq[C, A]])
     | FoldInflated(u64, u64, Shared[FrameBundle])
     | FoldPoolPart(u64, u64, A)
+    | FoldWholeOk(u64, u64, A)
     | FoldPoolMorselOk(u64, u64, u64, u64, u64)
     | FoldPoolStage1Ok(u64, u64, u64, u64, u64, Shared[RowSelection], Shared[Bytes])
     | FoldPoolErr(u64, u64, FaultMsg)
@@ -2563,6 +2572,7 @@ fn drain_fold_pool_down[C: shareable + cross, A: cross](
                 parquet.FoldPoolReady(..)
                     | parquet.FoldInflated(..)
                     | parquet.FoldPoolPart(..)
+                    | parquet.FoldWholeOk(..)
                     | parquet.FoldPoolMorselOk(..)
                     | parquet.FoldPoolStage1Ok(..)
                     | parquet.FoldPoolErr(..),
@@ -2772,6 +2782,13 @@ fn answer_fold_req[C: shareable + cross, A: cross](
     mut zr: DecodeReuse,
 ) -> FoldPoolRes[C, A] waits {
     match take req {
+        FoldWhole(slot, take meta, take grp, take data, take ctx, fold) => {
+            let m = unpack_read_meta(meta)
+            match col_fold_group_local::[C, A](m, grp, data, ctx, fold, mut zr) {
+                Ok(take a) => FoldWholeOk(worker_id, slot, take a),
+                Error(take e) => FoldPoolErr(worker_id, slot, pack_fault(e)),
+            }
+        },
         FoldInflate(part, take raw, take frames, lo, hi) => {
             let mut size = 0u64
             for k in lo .. hi {
@@ -3092,6 +3109,7 @@ pub fn open_fold_pool_parallel[C: shareable + cross, A: cross](
             Ok(
                 parquet.FoldInflated(..)
                     | parquet.FoldPoolPart(..)
+                    | parquet.FoldWholeOk(..)
                     | parquet.FoldPoolMorselOk(..)
                     | parquet.FoldPoolStage1Ok(..)
                     | parquet.FoldPoolErr(..),
@@ -3331,6 +3349,7 @@ fn inflate_ranges[C: shareable + cross, A: cross](
                 parquet.FoldPoolReady(..)
                     | parquet.FoldInflated(..)
                     | parquet.FoldPoolPart(..)
+                    | parquet.FoldWholeOk(..)
                     | parquet.FoldPoolMorselOk(..)
                     | parquet.FoldPoolStage1Ok(..)
                     | parquet.FoldPoolErr(..)
@@ -3701,7 +3720,7 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
             }
             match take m {
                 FoldPoolReady(_, _) => (),
-                FoldInflated(_, _, _) => {
+                FoldInflated(_, _, _) | FoldWholeOk(_, _, _) => {
                     pool.broken = true
                     fatal_err = Some(Decode)
                     break
@@ -3815,7 +3834,9 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
     while in_flight > 0 && !pool.broken {
         match conn.receive(rx) {
             Ok(FoldPoolReady(_, _) | FoldPoolPart(_, _, _)) => (),
-            Ok(FoldInflated(w, _, _)) | Ok(FoldPoolMorselOk(w, _, _, _, _)) => {
+            Ok(FoldInflated(w, _, _))
+                | Ok(FoldPoolMorselOk(w, _, _, _, _))
+                | Ok(FoldWholeOk(w, _, _)) => {
                 in_flight -= 1
                 list.push(mut pool.idle, w)
             },

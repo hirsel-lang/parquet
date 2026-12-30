@@ -2512,6 +2512,29 @@ fn stage_group_ref(
     l: Limits,
 ) -> Result[GroupSpanRef, Fault] {
     let ranges = checked_ranges(f, p, n, l)?
+    stage_checked_group(f, p, n, span_idx, ranges.work)
+}
+
+fn stage_loaded_group(
+    f: File,
+    p: Plan,
+    n: u64,
+    ranges: Ranges,
+    take raw: Bytes,
+) -> Result[GroupSpanRef, Fault] {
+    let sidx = build_span_index(f.size, list.len(raw), ranges.spans)?
+    let mut grp = stage_checked_group(f, p, n, sidx, ranges.work)?
+    grp.group_bytes = take raw
+    Ok(take grp)
+}
+
+fn stage_checked_group(
+    f: File,
+    p: Plan,
+    n: u64,
+    span_idx: SpanIndex,
+    work: u64,
+) -> Result[GroupSpanRef, Fault] {
     let index = p.groups[n]
     let g = f.groups[index]
     let width = list.len(p.decode)
@@ -2562,7 +2585,7 @@ fn stage_group_ref(
     }
     Ok(GroupSpanRef(
         plan_idx: n,
-        work: ranges.work,
+        work,
         group_idx: index,
         rows: g.rows,
         all_pass,
@@ -4294,16 +4317,6 @@ pub fn write_column_groups_parallel[C: shareable + cross](
     Ok(total_rows)
 }
 
-type ColFoldInit[C: shareable + cross, A: cross]: cross {
-    worker_id: u64,
-    workers: u64,
-    meta: Shared[ReadMeta],
-    data: Shared[Bytes],
-    ctx: Shared[C],
-    fold: fn(ColumnGroup, C) -> A,
-    tx: Client[FoldRes[A]],
-}
-
 fn col_fold_group_local[C, A](
     meta: UnpackedReadMeta,
     grp: GroupSpanRef,
@@ -4332,77 +4345,6 @@ fn col_fold_group_local[C, A](
     Ok(take acc)
 }
 
-fn col_fold_worker[C: shareable + cross, A: cross](take init: ColFoldInit[C, A]) waits {
-    let ColFoldInit(
-        worker_id,
-        workers,
-        meta: meta_sh,
-        data: data_sh,
-        ctx: ctx_sh,
-        fold: fold_fn,
-        tx,
-    ) = take init
-    let Ok((take wtx, take rx)) = conn.new::[Shared[GroupSpanRef]](1, bytes PAR_CONN_BYTES) else {
-        return
-    }
-    if let Error(_) = conn.send(tx, FoldReady(worker_id, take wtx)) {
-        return
-    }
-    let meta = unpack_read_meta(meta_sh)
-    let mut zr = worker_decode_reuse(workers)
-    loop {
-        let gsh = match conn.receive(rx) {
-            Ok(take g) => take g,
-            Error(_) => break,
-        }
-        let pidx = gsh.plan_idx
-        match col_fold_group_local::[C, A](meta, gsh, data_sh, ctx_sh, fold_fn, mut zr) {
-            Ok(take acc) => {
-                if let Error(_) = conn.send(tx, FoldOk(worker_id, pidx, take acc)) {
-                    break
-                }
-            },
-            Error(take f) => {
-                if let Error(_) = conn.send(tx, FoldErr(worker_id, pidx, pack_fault(f))) {
-                    break
-                }
-            },
-        }
-    }
-}
-
-fn fold_column_groups_staged_serial[C, A](
-    ng: u64,
-    meta: ReadMeta,
-    data: Bytes,
-    ctx: C,
-    stage_group: scoped fn(u64, mut Bytes) -> Result[GroupSpanRef, Fault] waits,
-    fold: fn(ColumnGroup, C) -> A,
-) -> Result[List[A], Fault] waits {
-    let umeta = unpack_read_meta(meta)
-    let mut zr = new_decode_reuse()
-    let mut buf: Bytes = list.new()
-    let mut out: List[A] = list.with_capacity(ng)
-    for n in 0u64 .. ng {
-        list.clear(mut buf)
-        let grp = stage_group(n, mut buf)?
-        let acc = col_fold_group_local::[C, A](
-            umeta,
-            grp,
-            if list.len(buf) > 0 {
-                buf
-            } else {
-                data
-            },
-            ctx,
-            fold,
-            mut zr,
-        )?
-        list.push(mut out, take acc)
-    }
-    Ok(take out)
-}
-
 fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
     tasks: Tasks,
     workers: u64,
@@ -4414,264 +4356,32 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
     stage_group: scoped fn(u64) -> Result[GroupSpanRef, Fault] waits,
     fold: fn(ColumnGroup, C) -> A,
 ) -> Result[List[A], Fault] waits {
-    let ng = list.len(p.groups)
-    if ng == 0 {
+    let count = list.len(p.groups)
+    if count == 0 {
         return Ok(list.new())
     }
-    let meta = build_read_meta_untyped(f, p, l)?
-    let desired = order.min(workers, ng)
-    let (plan_workers, worker_budget) = choose_pool_plan(desired)
-    if plan_workers <= 1 || ng <= 1 {
-        return fold_column_groups_staged_serial::[C, A](
-            ng,
-            meta,
-            data_sh,
-            ctx,
-            scoped fn(n: u64, mut _buf: Bytes) -> Result[GroupSpanRef, Fault] waits {
-                stage_group(n)
-            },
-            fold,
-        )
-    }
-    let res_slots = plan_workers * 3 + 4
-    let Ok(
-        (take res_tx, take res_rx),
-    ) = conn.new::[FoldRes[A]](res_slots, bytes res_chan_bytes(res_slots)) else {
-        return fold_column_groups_staged_serial::[C, A](
-            ng,
-            meta,
-            data_sh,
-            ctx,
-            scoped fn(n: u64, mut _buf: Bytes) -> Result[GroupSpanRef, Fault] waits {
-                stage_group(n)
-            },
-            fold,
-        )
-    }
-    let meta_sh = shared.new(take meta)
-    let ctx_sh = shared.new(take ctx)
-    let worker_fn: fn(
-        take ColFoldInit[C, A],
-    ) -> () waits = fn(take winit: ColFoldInit[C, A]) -> () waits {
-        col_fold_worker::[C, A](take winit)
-    }
-    let down_fn: fn(
-        u64,
-        take Option[FaultMsg],
-    ) -> FoldRes[A] = fn(w: u64, take opt: Option[FaultMsg]) -> FoldRes[A] {
-        make_fold_down::[A](w, take opt)
-    }
-    let mut watchers: List[Task[()]] = list.with_capacity(plan_workers)
-    let mut results: List[Option[A]] = list.with_capacity(ng)
-    let mut first_err: Option[Fault] = None
-    let mut fatal_err: Option[Fault] = None
-    let mut fell_back_serial = false
-    {
-        let rx = take res_rx
-        {
-            let rtx = take res_tx
-            let mut budget = worker_budget
-            for w in 0u64 .. plan_workers {
-                let winit = ColFoldInit(
-                    worker_id: w,
-                    workers: plan_workers,
-                    meta: shared.share(meta_sh),
-                    data: shared.share(data_sh),
-                    ctx: shared.share(ctx_sh),
-                    fold,
-                    tx: conn.client(rtx),
-                )
-                let rem = plan_workers - w
-                match spawn_supervised_adaptive(
-                    tasks,
-                    rem,
-                    budget,
-                    w,
-                    take winit,
-                    worker_fn,
-                    conn.client(rtx),
-                    down_fn,
-                ) {
-                    Some((take wh, used_budget)) => {
-                        budget = used_budget
-                        list.push(mut watchers, take wh)
-                    },
-                    None => break,
-                }
+    let meta = shared.new(build_read_meta_untyped(f, p, l)?)
+    let mut n = 0u64
+    let mut out: List[A] = list.with_capacity(count)
+    let _ = fold_ordered::[C, A](
+        tasks,
+        order.min(workers, count),
+        data_sh,
+        take ctx,
+        scoped fn() -> Result[Option[ScanGroup], Fault] waits {
+            if n == count {
+                return Ok(None)
             }
-        }
-        let spawned = list.len(watchers)
-        let mut txs: List[Option[Client[Shared[GroupSpanRef]]]] = list.with_capacity(spawned)
-        let mut startup_seen: List[bool] = list.with_capacity(spawned)
-        for _ in 0u64 .. spawned {
-            list.push(mut txs, None)
-            list.push(mut startup_seen, false)
-        }
-        let mut idle: List[u64] = list.with_capacity(spawned)
-        let mut startup_done = 0u64
-        while startup_done < spawned && option.is_none(fatal_err) {
-            match conn.receive(rx) {
-                Ok(FoldReady(w, take wtx)) => {
-                    txs[w] = Some(take wtx)
-                    list.push(mut idle, w)
-                    if !startup_seen[w] {
-                        startup_seen[w] = true
-                        startup_done += 1
-                    }
-                },
-                Ok(FoldDown(w, take opt)) => {
-                    if option.is_some(opt) || startup_seen[w] {
-                        fatal_err = Some(worker_down_fault(take opt))
-                        break
-                    }
-                    startup_seen[w] = true
-                    startup_done += 1
-                },
-                Ok(parquet.FoldOk(..) | parquet.FoldErr(..)) => (),
-                Error(e) => {
-                    fatal_err = Some(inbox_err_fault(e))
-                    break
-                },
-            }
-        }
-        let active = list.len(idle)
-        if option.is_some(fatal_err) {
-            ()
-        } else if active == 0 {
-            fell_back_serial = true
-        } else {
-            for _ in 0u64 .. ng {
-                list.push(mut results, None)
-            }
-            let mut next_send = 0u64
-            let mut in_flight = 0u64
-            let mut completed = 0u64
-            let mut first_err_idx = ng
-            while completed < ng && option.is_none(fatal_err) {
-                while list.len(idle) > 0 && next_send < ng && next_send < first_err_idx {
-                    let w = option.unwrap(list.pop(mut idle))
-                    match stage_group(next_send) {
-                        Ok(take grp) => {
-                            let gsh = shared.new(take grp)
-                            let st = send_group_to_worker(txs, w, take gsh)
-                            if st == 2u8 {
-                                fatal_err = Some(Shape(string.from("worker channel missing")))
-                                break
-                            }
-                            if st != 0u8 {
-                                txs[w] = None
-                                fatal_err = Some(drain_fold_down::[A](rx, w))
-                                break
-                            }
-                            next_send += 1
-                            in_flight += 1
-                        },
-                        Error(take flt) => {
-                            if next_send < first_err_idx {
-                                first_err_idx = next_send
-                                first_err = Some(take flt)
-                            }
-                            list.push(mut idle, w)
-                            break
-                        },
-                    }
-                }
-                if option.is_some(fatal_err) || in_flight == 0 {
-                    break
-                }
-                match conn.receive(rx) {
-                    Ok(FoldReady(w, take wtx)) => {
-                        txs[w] = Some(take wtx)
-                        list.push(mut idle, w)
-                    },
-                    Ok(FoldOk(w, pidx, take acc)) => {
-                        in_flight -= 1
-                        completed += 1
-                        list.push(mut idle, w)
-                        results[pidx] = Some(take acc)
-                    },
-                    Ok(FoldErr(w, pidx, take fm)) => {
-                        in_flight -= 1
-                        completed += 1
-                        list.push(mut idle, w)
-                        if pidx < first_err_idx {
-                            first_err_idx = pidx
-                            first_err = Some(unpack_fault(fm))
-                        }
-                    },
-                    Ok(FoldDown(_, take opt)) => {
-                        fatal_err = Some(worker_down_fault(take opt))
-                        break
-                    },
-                    Error(e) => {
-                        fatal_err = Some(inbox_err_fault(e))
-                        break
-                    },
-                }
-                loop {
-                    match conn.try_receive(rx) {
-                        Ok(FoldReady(w, take wtx)) => {
-                            txs[w] = Some(take wtx)
-                            list.push(mut idle, w)
-                        },
-                        Ok(FoldOk(w, pidx, take acc)) => {
-                            in_flight -= 1
-                            completed += 1
-                            list.push(mut idle, w)
-                            results[pidx] = Some(take acc)
-                        },
-                        Ok(FoldErr(w, pidx, take fm)) => {
-                            in_flight -= 1
-                            completed += 1
-                            list.push(mut idle, w)
-                            if pidx < first_err_idx {
-                                first_err_idx = pidx
-                                first_err = Some(unpack_fault(fm))
-                            }
-                        },
-                        Ok(FoldDown(_, take opt)) => {
-                            fatal_err = Some(worker_down_fault(take opt))
-                            break
-                        },
-                        Error(Capacity(k)) => {
-                            fatal_err = Some(inbox_err_fault(Capacity(k)))
-                            break
-                        },
-                        Error(Empty | Closed) => break,
-                    }
-                }
-            }
-        }
-        list.clear(mut txs)
-    }
-    for take wh in take watchers {
-        let _ = task.join(take wh)
-    }
-    if fell_back_serial {
-        return fold_column_groups_staged_serial::[C, A](
-            ng,
-            meta_sh,
-            data_sh,
-            ctx_sh,
-            scoped fn(n: u64, mut _buf: Bytes) -> Result[GroupSpanRef, Fault] waits {
-                stage_group(n)
-            },
-            fold,
-        )
-    }
-    if let Some(take flt) = take fatal_err {
-        return Error(take flt)
-    }
-    if let Some(take flt) = take first_err {
-        return Error(take flt)
-    }
-    let mut out: List[A] = list.with_capacity(ng)
-    for idx in 0u64 .. ng {
-        let Some(take acc) = replace(mut results[idx], None) else {
-            return Error(Decode)
-        }
-        list.push(mut out, take acc)
-    }
+            let grp = stage_group(n)?
+            n += 1
+            Ok(Some(ScanGroup(file: 0, meta: shared.share(meta), grp: take grp)))
+        },
+        fold,
+        scoped fn(_i: u64, _j: u64, take a: A) -> Result[(), Fault] waits {
+            list.push(mut out, take a)
+            Ok(())
+        },
+    )?
     Ok(take out)
 }
 
@@ -4729,20 +4439,10 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
     if ng == 0 {
         return Ok(list.new())
     }
-    let span_idx = build_span_index(f.size, list.len(data), spans)?
     if workers <= 1 || ng <= 1 {
-        let meta = build_read_meta_untyped(f, p, l)?
-        return fold_column_groups_staged_serial::[C, A](
-            ng,
-            meta,
-            data,
-            ctx,
-            scoped fn(n: u64, mut _buf: Bytes) -> Result[GroupSpanRef, Fault] waits {
-                stage_group_ref(f, p, n, span_idx, l)
-            },
-            fold,
-        )
+        return fold_column_groups(f, p, data, spans, l, ctx, fold)
     }
+    let span_idx = build_span_index(f.size, list.len(data), spans)?
     let empty_bytes: Bytes = list.new()
     let empty_sh = shared.new(take empty_bytes)
     fold_column_groups_run_parallel::[C, A](
@@ -4829,11 +4529,8 @@ pub fn fold_column_groups_io_parallel[C: shareable + cross, A: cross](
         take ctx,
         scoped fn(n: u64) -> Result[GroupSpanRef, Fault] waits {
             let ranges = checked_ranges(f, p, n, l)?
-            let raw = load(clone(ranges.spans))?
-            let sidx = build_span_index(f.size, list.len(raw), ranges.spans)?
-            let mut grp = stage_group_ref(f, p, n, sidx, l)?
-            grp.group_bytes = take raw
-            Ok(take grp)
+            let raw = load(ranges.spans)?
+            stage_loaded_group(f, p, n, ranges, take raw)
         },
         fold,
     )

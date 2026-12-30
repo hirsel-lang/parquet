@@ -1891,6 +1891,31 @@ pub fn group_row_mask(g: ColumnGroup) -> View[Bytes] in g {
     list.slice(g.selection.mask, 0, list.len(g.selection.mask))
 }
 
+/// One owned projected value at a physical row index. Nulls and rows excluded
+/// by the predicate are Missing. Use the row mask to distinguish them.
+pub fn col_cell(g: ColumnGroup, col: u64, row: u64) -> Cell {
+    if !g.all_pass && g.selection.mask[row] == 0 {
+        return Missing
+    }
+    cell_at(g.cols[col], row)
+}
+
+/// Borrow a text or binary value at a physical row index, following a
+/// dictionary code when present. Excluded rows, nulls and other kinds return
+/// an empty view. Use col_cell when null and empty must be distinguished.
+pub fn col_var_at(g: ColumnGroup, col: u64, row: u64) -> View[Bytes] in g {
+    if (!g.all_pass && g.selection.mask[row] == 0) || buf_is_null(g.cols[col], row) {
+        return list.slice(g.empty_bytes, 0, 0)
+    }
+    let ids = col_dict_ids(g, col)
+    let index = if list.is_empty(ids) {
+        row
+    } else {
+        int.widen(ids[row])
+    }
+    col_var_bytes(g, col, index)
+}
+
 /// Projected column fields of `g` in `Plan.columns` order.
 pub fn group_fields(g: ColumnGroup) -> View[List[Field]] in g {
     list.slice(g.fields, 0, list.len(g.fields))

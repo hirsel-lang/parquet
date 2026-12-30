@@ -1,0 +1,394 @@
+fn load_file_range(
+    mut file: HostFile,
+    offset: u64,
+    length: u64,
+    mut out: Bytes,
+) -> Result[(), Fault] waits {
+    if list.capacity(out) - list.len(out) != length {
+        return Error(Shape("wrong range room"))
+    }
+    let mut got = 0u64
+    while got < length {
+        let n = std.file.read_at(mut file, offset + got, mut out) ?=> |_| Truncated
+        if n == 0 {
+            return Error(Truncated)
+        }
+        got += n
+    }
+    Ok(())
+}
+
+fn scan_apache_rows(g: ColumnGroup, _ctx: u64) -> List[(i64, u8)] {
+    let mut rows: List[(i64, u8)] = list.new()
+    for r in 0u64 .. group_rows(g) {
+        let Signed(id) = col_cell(g, 1, r) else {
+            fail("expected id")
+        }
+        let text = col_var_at(g, 0, r)
+        if list.len(text) != 1 || !list.is_empty(col_var_at(g, 1, r)) {
+            fail("bad string_col or non-text view")
+        }
+        list.push(mut rows, (id, text[0]))
+    }
+    take rows
+}
+
+@test
+pub fn scan_files_matches_apache_corpus(tasks: Tasks, suite: Dir) -> Result[(), String] waits {
+    let names: List[
+        String,
+    ] = ["alltypes_plain.parquet", "alltypes_dictionary.parquet", "alltypes_plain.snappy.parquet"]
+    let q = Query(columns: Some(["string_col", "id"]), groups: None, filter: None)
+    let ids: List[i64] = [4, 5, 6, 7, 2, 3, 0, 1, 0, 1, 6, 7]
+    for w in [1u64, 3u64] {
+        let mut got: List[(i64, u8)] = list.new()
+        let mut seen = 0u64
+        let stats = scan_files_parallel(
+            tasks,
+            w,
+            list.len(names),
+            q,
+            limits(),
+            0u64,
+            scoped fn(i: u64) -> Result[(HostFile, u64), Fault] waits {
+                let mut fd = std.file.open(suite, "\(DATA_ROOT)\(names[i])", Read) ?=> |_| Truncated
+                let size = (std.file.stat(mut fd) ?=> |_| Truncated).size
+                Ok((take fd, size))
+            },
+            load_file_range,
+            scan_apache_rows,
+            scoped fn(
+                file: u64,
+                group: u64,
+                take rows: List[(i64, u8)],
+            ) -> Result[(), Fault] waits {
+                if file != seen || group != 0 {
+                    return Error(Shape("wrong file order"))
+                }
+                seen += 1
+                list.append(mut got, rows)
+                Ok(())
+            },
+        )
+            ?=> |f| "scan failed: \(reason(f))"
+        if stats.files != 3
+            || stats.groups != 3
+            || stats.skipped != 0
+            || seen != 3
+            || stats.workers != w {
+            return Error("unexpected group count for w=\(w)")
+        }
+        if list.len(got) != list.len(ids) || stats.bytes_read >= 1851 + 1698 + 1736 {
+            return Error("projection read the full files or dropped rows")
+        }
+        for r in 0u64 .. list.len(ids) {
+            let (id, byte) = got[r]
+            if id != ids[r] || byte != 48u8 + int.narrow(r % 2) {
+                return Error("PyArrow mismatch at row \(r) for w=\(w)")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan_edges(group_size: u64, hits: bool, width: u8) -> Result[Bytes, String] {
+    let mut w = writer(
+        [
+            Column(name: "key", kind: Int(64), nullable: false),
+            Column(name: "unused", kind: Blob, nullable: false),
+            Column(name: "value", kind: Int(width), nullable: false),
+            Column(name: "note", kind: Text, nullable: true),
+        ],
+        Uncompressed,
+        group_size,
+    )
+        ?=> |_| "writer"
+    for r in 0u64 .. 12 {
+        let v: i64 = if hits && r == 0 {
+            1111
+        } else if hits && r == 11 {
+            9999
+        } else {
+            int.truncate(r)
+        }
+        push_i64(mut w, v)
+        push_bytes(mut w, b"do not load")
+        push_i64(mut w, v)
+        if r == 11 {
+            push_null(mut w)
+        } else if r == 0 {
+            push_text(mut w, "")
+        } else {
+            push_text(mut w, "masked")
+        }
+    }
+    Ok(finish(take w))
+}
+
+fn scan_edge_value(g: ColumnGroup, _ctx: u64) -> i64 {
+    if group_column_count(g) != 2 || group_surviving_rows(g) != 1 || group_rows(g) != 2 {
+        fail("must emit one whole projection with one live physical row")
+    }
+    let first = group_index(g) == 0
+    let r = if first {
+        0u64
+    } else {
+        1u64
+    }
+    let Signed(v) = col_cell(g, 1, r) else {
+        fail("missing value")
+    }
+    if !list.is_empty(col_var_at(g, 0, r)) || !list.is_empty(col_var_at(g, 0, 1 - r)) {
+        fail("empty, null or excluded text leaked data")
+    }
+    let Missing = col_cell(g, 0, 1 - r) else {
+        fail("excluded text present")
+    }
+    let Missing = col_cell(g, 1, 1 - r) else {
+        fail("excluded number present")
+    }
+    if first {
+        let Chars(s) = col_cell(g, 0, r) else {
+            fail("empty string became null")
+        }
+        if s != "" {
+            fail("unexpected text")
+        }
+    } else {
+        let Missing = col_cell(g, 0, r) else {
+            fail("null became empty string")
+        }
+    }
+    v
+}
+
+fn scan_metadata_size(data: Bytes) -> u64 {
+    let n: u32 = list.word_le(data, list.len(data) - 8)
+    int.widen(n) + 12
+}
+
+@test
+pub fn scan_files_skips_middle_groups_and_whole_files(tasks: Tasks) -> Result[(), String] waits {
+    let hit = scan_edges(2, true, 64)?
+    let miss = scan_edges(2, false, 64)?
+    let f = open(hit, limits()) ?=> |_| "read hit fixture"
+    let q = Query(
+        columns: Some(["note", "value"]),
+        groups: None,
+        filter: Some(Or([Eq("key", Signed(1111)), Eq("key", Signed(9999))])),
+    )
+    let mut per_hit = scan_metadata_size(hit)
+    for i in [0u64, 5u64] {
+        for j in [0u64, 2u64, 3u64] {
+            per_hit += f.groups[i].chunks[j].length
+        }
+    }
+    let expected = 2 * per_hit + scan_metadata_size(miss)
+    let oracle: List[(u64, u64, i64)] = [(0, 0, 1111), (0, 5, 9999), (2, 0, 1111), (2, 5, 9999)]
+    for w in [0u64, 1u64, 2u64, 3u64, 6u64] {
+        let mut got: List[(u64, u64, i64)] = list.new()
+        let mut fetched = 0u64
+        let stats = scan_files_parallel(
+            tasks,
+            w,
+            3,
+            q,
+            limits(),
+            0u64,
+            scoped fn(i: u64) -> Result[(u64, u64), Fault] waits {
+                Ok((
+                    i,
+                    if i == 1 {
+                        list.len(miss)
+                    } else {
+                        list.len(hit)
+                    },
+                ))
+            },
+            scoped fn(mut i: u64, at: u64, len: u64, mut out: Bytes) -> Result[(), Fault] waits {
+                fetched += len
+                if i == 1 {
+                    if at >= 4 && at < list.len(miss) - scan_metadata_size(miss) + 4 {
+                        return Error(Shape("read a skipped file's payload"))
+                    }
+                    return k5_load_range(miss, at, len, mut out)
+                }
+                for n in 0u64 .. list.len(f.groups) {
+                    for j in 0u64 .. 4 {
+                        let c = f.groups[n].chunks[j]
+                        if (j == 1 || (n > 0 && n < 5))
+                            && at < c.offset + c.length
+                            && at + len > c.offset {
+                            return Error(Shape("read an unneeded chunk"))
+                        }
+                    }
+                }
+                k5_load_range(hit, at, len, mut out)
+            },
+            scan_edge_value,
+            scoped fn(i: u64, j: u64, take v: i64) -> Result[(), Fault] waits {
+                list.push(mut got, (i, j, v))
+                Ok(())
+            },
+        )
+            ?=> |e| "edge scan w=\(w): \(reason(e))"
+        if got != oracle || stats.groups != 4 || stats.skipped != 14 || stats.files != 3 {
+            return Error("wrong projection, label or group order for w=\(w)")
+        }
+        if fetched != expected || stats.bytes_read != fetched {
+            return Error(
+                "expected \(expected) bytes, read \(fetched), recorded \(stats.bytes_read)",
+            )
+        }
+    }
+    Ok(())
+}
+
+type ScanTrial: key =
+    NoInputs
+    | RejectMerge
+    | ShortLoad
+    | OpenFailed
+    | ChangeKind
+    | DecodeLimit
+    | Complete
+
+fn scan_sum(g: ColumnGroup, _ctx: u64) -> i64 {
+    col_agg_i64(g, 0).sum
+}
+
+@test
+pub fn scan_files_limits_read_ahead_and_releases_workers_on_error(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let source = scan_edges(12, true, 64)?
+    let other = scan_edges(12, true, 32)?
+    let q = Query(columns: Some(["value"]), groups: None, filter: None)
+    let trials: List[
+        ScanTrial,
+    ] = [NoInputs, RejectMerge, ShortLoad, OpenFailed, ChangeKind, DecodeLimit, Complete]
+    for w in [1u64, 4u64] {
+        for trial in trials {
+            let count = if trial == NoInputs {
+                0u64
+            } else {
+                41u64
+            }
+            let mut opened = 0u64
+            let mut merged = 0u64
+            let mut l = limits()
+            if trial == DecodeLimit {
+                l.group_bytes = 1
+            }
+            let result = scan_files_parallel(
+                tasks,
+                w,
+                count,
+                q,
+                l,
+                0u64,
+                scoped fn(i: u64) -> Result[(u64, u64), Fault] waits {
+                    opened += 1
+                    if i == 2 && trial == OpenFailed {
+                        return Error(Shape("open refused"))
+                    }
+                    Ok((
+                        i,
+                        if trial == ChangeKind && i == 2 {
+                            list.len(other)
+                        } else {
+                            list.len(source)
+                        },
+                    ))
+                },
+                scoped fn(
+                    mut i: u64,
+                    at: u64,
+                    len: u64,
+                    mut out: Bytes,
+                ) -> Result[(), Fault] waits {
+                    if trial == ShortLoad && i == 2 {
+                        return k5_load_short(source, at, len, mut out)
+                    }
+                    if trial == ChangeKind && i == 2 {
+                        return k5_load_range(other, at, len, mut out)
+                    }
+                    k5_load_range(source, at, len, mut out)
+                },
+                scan_sum,
+                scoped fn(i: u64, j: u64, take sum: i64) -> Result[(), Fault] waits {
+                    if i != merged || j != 0 || sum != 11165 {
+                        return Error(Shape("bad ordered sum"))
+                    }
+                    merged += 1
+                    if trial == RejectMerge {
+                        return Error(Shape("consumer stopped"))
+                    }
+                    Ok(())
+                },
+            )
+            match trial {
+                NoInputs | Complete => {
+                    let Ok(stats) = result else {
+                        return Error("unexpected scan failure after cleanup")
+                    }
+                    if opened != count
+                        || merged != count
+                        || stats.files != count
+                        || stats.groups != count {
+                        return Error("lost or duplicated a file across ring reuse")
+                    }
+                    let width = if trial == NoInputs {
+                        0u64
+                    } else {
+                        w
+                    }
+                    if stats.workers != width {
+                        return Error("worker budget not restored")
+                    }
+                },
+                RejectMerge => {
+                    let Error(Shape(msg)) = result else {
+                        return Error("lost consumer error")
+                    }
+                    if msg != "consumer stopped" || opened > w || merged != 1 {
+                        return Error("unbounded read-ahead or merge after cancellation")
+                    }
+                },
+                DecodeLimit => {
+                    let Error(Over(_)) = result else {
+                        return Error("decode limit not enforced")
+                    }
+                    if merged != 0 || opened > w {
+                        return Error("extra work after failed decode")
+                    }
+                },
+                ShortLoad | OpenFailed | ChangeKind => {
+                    if opened != 3 || merged != 2 {
+                        return Error("failed stage did not commit exactly the preceding prefix")
+                    }
+                    if trial == ShortLoad {
+                        let Error(MissingRange(0, 4)) = result else {
+                            return Error("short range accepted")
+                        }
+                    } else if trial == OpenFailed {
+                        let Error(Shape(msg)) = result else {
+                            return Error("lost open error")
+                        }
+                        if msg != "open refused" {
+                            return Error("wrong open error")
+                        }
+                    } else {
+                        let Error(Incompatible(name)) = result else {
+                            return Error("changed projected type accepted")
+                        }
+                        if name != "value" {
+                            return Error("wrong changed field")
+                        }
+                    }
+                },
+            }
+        }
+    }
+    Ok(())
+}

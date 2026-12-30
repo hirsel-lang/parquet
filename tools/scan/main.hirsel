@@ -1,0 +1,279 @@
+type Totals: cross {
+    rows: u64,
+    ints: i64,
+    scores: f64,
+    text_bytes: u64,
+    ticks: i64,
+}
+
+fn empty() -> Totals {
+    Totals(rows: 0, ints: 0, scores: 0.0, text_bytes: 0, ticks: 0)
+}
+
+type Filter: key =
+    Unfiltered
+    | Point
+    | Rare
+    | Cluster
+    | Moderate
+    | Dense
+    | WideCluster
+    | Composite
+    | Nonempty
+
+fn choose(name: String) -> Result[Filter, String] {
+    match name {
+        "none" => Ok(Unfiltered),
+        "point" => Ok(Point),
+        "rare" => Ok(Rare),
+        "cluster" => Ok(Cluster),
+        "moderate" => Ok(Moderate),
+        "dense" => Ok(Dense),
+        "wide_cluster" => Ok(WideCluster),
+        "composite" => Ok(Composite),
+        "nonempty" => Ok(Nonempty),
+        _ => Error("unknown case \(name)"),
+    }
+}
+
+fn query(which: Filter, all: bool) -> parquet.Query {
+    let pred: Option[parquet.Pred] = match which {
+        Unfiltered => None,
+        Point => Some(Eq("int64", Signed(9999))),
+        Rare => Some(Gt("float64", Real(99.0))),
+        Cluster => Some(Ge("ts", Signed(9000))),
+        Moderate => Some(Gt("int64", Signed(90))),
+        Dense => Some(Le("float64", Real(99.0))),
+        WideCluster => Some(Lt("ts", Signed(9000))),
+        Composite => Some(And([Gt("float64", Real(99.0)), Ge("ts", Signed(9000))])),
+        Nonempty => Some(Gt("utf8View", Chars(""))),
+    }
+    let columns: List[String] = if all {
+        ["int64", "float64", "utf8View", "ts"]
+    } else {
+        match which {
+            Unfiltered => ["int64", "ts"],
+            Point | Moderate => ["float64", "utf8View", "ts"],
+            Rare | Dense => ["int64", "utf8View", "ts"],
+            Cluster | WideCluster => ["int64", "float64", "utf8View"],
+            Composite => ["int64", "utf8View"],
+            Nonempty => ["int64", "float64", "ts"],
+        }
+    }
+    parquet.Query(columns: Some(take columns), groups: None, filter: take pred)
+}
+
+fn fixture(file: u64, which: Filter, mut oracle: Totals) -> Result[Bytes, String] {
+    let mut ints = std.rand.new(42, file)
+    let mut floats = std.rand.new(43, file)
+    let mut words = std.rand.new(44, file)
+    let point = std.rand.below(mut ints, 100000)
+    let mut run = 0u64
+    let mut text = string.new()
+    let mut w = parquet.writer(
+        [
+            parquet.Column(name: "int64", kind: Int(64), nullable: false),
+            parquet.Column(name: "float64", kind: Double, nullable: false),
+            parquet.Column(name: "utf8View", kind: Text, nullable: true),
+            parquet.Column(name: "ts", kind: Int(64), nullable: false),
+        ],
+        Zstd(3),
+        10000,
+    )
+        ?=> |_| "cannot open writer"
+    for r in 0u64 .. 100000 {
+        let v: i64 = if r == point {
+            9999
+        } else {
+            int.truncate(std.rand.below(mut ints, 100))
+        }
+        let score: f64 = float.from_int(std.rand.below(mut floats, 102400)) / 1024.0
+        let tick: i64 = int.truncate(r % 10000)
+        if run == 0 {
+            run = 1 + std.rand.below(mut words, 3)
+            text = if std.rand.below(mut words, 100) < 85 {
+                ""
+            } else {
+                "word-\(std.rand.next(mut words))"
+            }
+        }
+        run -= 1
+        parquet.push_i64(mut w, v)
+        parquet.push_f64(mut w, score)
+        parquet.push_text(mut w, text)
+        parquet.push_i64(mut w, tick)
+        let keep = match which {
+            Unfiltered => true,
+            Point => r == point,
+            Rare => score > 99.0,
+            Cluster => tick >= 9000,
+            Moderate => v > 90,
+            Dense => score <= 99.0,
+            WideCluster => tick < 9000,
+            Composite => score > 99.0 && tick >= 9000,
+            Nonempty => text != "",
+        }
+        if keep {
+            oracle.rows += 1
+            oracle.ints += v
+            oracle.scores += score
+            oracle.text_bytes += list.len(string.as_bytes(text))
+            oracle.ticks += tick
+        }
+    }
+    Ok(parquet.finish(take w))
+}
+
+fn project(which: Filter, mut expected: Totals) {
+    match which {
+        Unfiltered => {
+            expected.scores = 0.0
+            expected.text_bytes = 0
+        },
+        Point | Moderate => {
+            expected.ints = 0
+        },
+        Rare | Dense => {
+            expected.scores = 0.0
+        },
+        Cluster | WideCluster => {
+            expected.ticks = 0
+        },
+        Composite => {
+            expected.scores = 0.0
+            expected.ticks = 0
+        },
+        Nonempty => {
+            expected.text_bytes = 0
+        },
+    }
+}
+
+fn aggregate(g: parquet.ColumnGroup, _ctx: u64) -> Totals {
+    let mut out = empty()
+    out.rows = parquet.group_surviving_rows(g)
+    let fields = parquet.group_fields(g)
+    for c in 0u64 .. list.len(fields) {
+        match fields[c].name {
+            "int64" => {
+                out.ints = parquet.col_agg_i64(g, c).sum
+            },
+            "float64" => {
+                out.scores = parquet.col_agg_f64(g, c).sum
+            },
+            "utf8View" => {
+                out.text_bytes = parquet.col_agg_var(g, c).total_bytes
+            },
+            "ts" => {
+                out.ticks = parquet.col_agg_i64(g, c).sum
+            },
+            _ => fail("unexpected projection"),
+        }
+    }
+    take out
+}
+
+fn positive(argv: Args, idx: u64) -> Result[u64, String] {
+    let Some(arg) = args.get(argv, idx) else {
+        return Error("missing integer")
+    }
+    let n: u64 = int.parse(arg) ?=> |_| "invalid integer \(arg)"
+    if n == 0 {
+        return Error("expected positive integer")
+    }
+    Ok(n)
+}
+
+pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), String] waits {
+    let usage = "scan WORKERS FILES SAMPLES CASE all|project"
+    if args.len(argv) != 5 {
+        return Error(usage)
+    }
+    let workers = positive(argv, 0)?
+    let files = positive(argv, 1)?
+    let samples = positive(argv, 2)?
+    let Some(name) = args.get(argv, 3) else {
+        return Error(usage)
+    }
+    let Some(projection) = args.get(argv, 4) else {
+        return Error(usage)
+    }
+    if projection != "all" && projection != "project" {
+        return Error(usage)
+    }
+    let parallelism: u64 = int.widen(task.parallelism(tasks))
+    if workers > parallelism {
+        return Error("requested \(workers) workers, executable has \(parallelism)")
+    }
+    let which = choose(name)?
+    let q = query(which, projection == "all")
+    let mut corpus: List[Bytes] = list.new()
+    let mut oracle = empty()
+    for i in 0u64 .. files {
+        list.push(mut corpus, fixture(i, which, mut oracle)?)
+    }
+    if projection == "project" {
+        project(which, mut oracle)
+    }
+    for k in 0u64 .. samples + 1 {
+        let mut got = empty()
+        let start = host.mono_ns(clock)
+        let stats = parquet.scan_files_parallel(
+            tasks,
+            workers,
+            files,
+            q,
+            parquet.limits(),
+            0u64,
+            scoped fn(i: u64) -> Result[(u64, u64), parquet.Fault] waits {
+                Ok((i, list.len(corpus[i])))
+            },
+            scoped fn(
+                mut i: u64,
+                at: u64,
+                length: u64,
+                mut buf: Bytes,
+            ) -> Result[(), parquet.Fault] waits {
+                list.append(mut buf, list.slice(corpus[i], at, at + length))
+                Ok(())
+            },
+            aggregate,
+            scoped fn(
+                _file: u64,
+                _group: u64,
+                take part: Totals,
+            ) -> Result[(), parquet.Fault] waits {
+                got.rows += part.rows
+                got.ints += part.ints
+                got.scores += part.scores
+                got.text_bytes += part.text_bytes
+                got.ticks += part.ticks
+                Ok(())
+            },
+        )
+            ?=> |_| "scan failed"
+        let elapsed = host.mono_ns(clock) - start
+        if stats.workers != workers
+            || stats.files != files
+            || stats.groups + stats.skipped != 10 * files {
+            return Error("worker, file or group count mismatch")
+        }
+        if which == Point && stats.groups != files {
+            return Error("point lookup did not prune nine groups per file")
+        }
+        if got.rows != oracle.rows
+            || got.ints != oracle.ints
+            || !float.eq(got.scores, oracle.scores)
+            || got.text_bytes != oracle.text_bytes
+            || got.ticks != oracle.ticks {
+            return Error("aggregate mismatch for \(name) \(projection), sample \(k)")
+        }
+        if k != 0 {
+            stdout.write_line(
+                out, "{\"case\":\"\(name)\",\"projection\":\"\(projection)\",\"sample\":\(k),\"files\":\(files),\"workers\":\(stats.workers),\"groups\":\(stats.groups),\"skipped\":\(stats.skipped),\"bytes_read\":\(stats.bytes_read),\"elapsed_ns\":\(elapsed),\"rows\":\(got.rows),\"int_sum\":\(got.ints),\"score_sum\":\(got.scores),\"text_bytes\":\(got.text_bytes),\"tick_sum\":\(got.ticks)}",
+            )
+                ?=> |_| "stdout"
+        }
+    }
+    Ok(())
+}

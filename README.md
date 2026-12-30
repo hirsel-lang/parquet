@@ -144,6 +144,42 @@ prove that no row can match. Missing statistics and NaN keep the group, and
 Text in a row that the filter removes is not checked for valid UTF-8, so a
 filtered read can accept a file that an unfiltered read refuses with `Corrupt`.
 
+### Scanning a set of files
+
+`open_io(mut handle, size, limits, load)` reads the header, trailer and
+footer through `open_staged` and returns the file metadata and bytes read.
+To execute one query across immutable files, call
+`scan_files_parallel(tasks, workers, files, query, limits, take ctx, open_file, load, fold, merge)`.
+
+- `open_file(i)` returns a handle and its byte length for zero-based file
+  ordinal `i`. The caller chooses the file order and holds any directory
+  authority. Only the coordinator opens files, one at a time.
+- `load(mut handle, offset, length, mut out)` appends exactly `length` bytes.
+  The buffer has that much spare capacity. Short reads fail with
+  `MissingRange` unless the callback reports its own error first.
+- The scanner checks projected names and logical kinds across files. It
+  skips groups using their statistics and fetches only projected and
+  predicate chunks from surviving groups. Contiguous chunks share a read.
+- `fold(group, ctx)` gets all projected columns together, in projection
+  order. `col_cell(group, col, row)` reads one owned cell at a physical row.
+  `col_var_at(group, col, row)` borrows text or binary bytes, resolving any
+  dictionary ID. Nulls and excluded rows give `Missing` or empty bytes.
+  Use the row mask and `col_cell` to distinguish them from empty values.
+- `merge(file, group, take partial)` runs on the coordinator in file order
+  and original row-group order. A failure leaves earlier merges visible.
+  Returning an error from `merge` stops further merges and closes the pool.
+
+The window holds at most one group per admitted worker, including completed
+results waiting for an earlier group. The coordinator retains one file's
+plan plus metadata needed by in-flight groups. Set the root memory limit
+for this window, worker decode scratch, context and your own accumulator.
+`ScanStats` gives the admitted width, file count, groups decoded and skipped,
+and range bytes including metadata. `workers <= 1` runs serially. A scan
+opens its pool once even when individual files have only one group.
+
+See the [real file and range tests](laws/scan_laws.hirsel) and the
+[packed scan benchmark](tools/scan/README.md).
+
 ### Typed reads and projection
 
 `reader[T](file, evolution)` binds each leaf of `T` to a file column. The
@@ -228,8 +264,8 @@ zero-authority:
     appends exactly those bytes to `out`. `open_fold_pool_parallel` and
     `close_fold_pool_parallel` open and close the pool.
 
-Passing `workers <= 1`, or having `<= 1` surviving row group, falls back
-directly to single-threaded execution without spawning worker units. Build
+For single-file group folds, passing `workers <= 1` or having at most one
+surviving group uses single-threaded execution without spawning workers. Build
 parallel callers with `--set build.workers=N` (and an appropriate
 `build.root_limit` for concurrent row-group working sets) to enable multi-core
 unit execution.

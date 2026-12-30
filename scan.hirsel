@@ -1,0 +1,323 @@
+/// Completed file reads. Skipped groups are the ones rejected by metadata
+/// after explicit group selection. Bytes include headers, footers and chunks.
+/// Workers is the admitted decode width (one for serial, zero for no files).
+pub type ScanStats: plain + cross {
+    files: u64,
+    groups: u64,
+    skipped: u64,
+    bytes_read: u64,
+    workers: u64,
+}
+
+fn read_scan_spans[H](
+    mut h: H,
+    ranges: Spans,
+    load: scoped fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault] waits,
+    mut out: Bytes,
+) -> Result[(), Fault] waits {
+    let mut total = 0u64
+    for (_, length) in ranges {
+        total += length
+    }
+    if list.is_empty(out) {
+        out = list.with_capacity(total)
+    } else {
+        list.try_reserve(mut out, total) ?=> |_| Over("scan buffer")
+    }
+    for (offset, length) in ranges {
+        let base = list.len(out)
+        if list.capacity(out) - base == length {
+            load(mut h, offset, length, mut out)?
+        } else {
+            let mut part: Bytes = list.with_capacity(length)
+            load(mut h, offset, length, mut part)?
+            if list.len(part) != length {
+                return Error(MissingRange(offset, length))
+            }
+            list.append(mut out, part)
+        }
+        if list.len(out) != base + length {
+            return Error(MissingRange(offset, length))
+        }
+    }
+    Ok(())
+}
+
+/// Read only the metadata of an immutable file, returning the opened file
+/// and number of bytes read. Each load appends the requested range into a
+/// buffer with exactly that much spare capacity.
+pub fn open_io[H](
+    mut h: H,
+    size: u64,
+    l: Limits,
+    load: scoped fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault] waits,
+) -> Result[(File, u64), Fault] waits {
+    let mut data: Bytes = list.new()
+    let mut spans: Spans = list.new()
+    loop {
+        match open_staged(size, data, spans, l)? {
+            Ready(take f) => return Ok((take f, list.len(data))),
+            Need(take ranges) => {
+                read_scan_spans(mut h, ranges, load, mut data)?
+                list.append(mut spans, ranges)
+            },
+        }
+    }
+}
+
+type ScanFile[H] {
+    handle: H,
+    f: File,
+    p: Plan,
+    meta: Shared[ReadMeta],
+    next_group: u64,
+}
+
+type ScanGroup {
+    file: u64,
+    meta: Shared[ReadMeta],
+    grp: GroupSpanRef,
+}
+
+fn next_scan_group[H](
+    mut current: Option[ScanFile[H]],
+    mut schema: List[(String, Kind)],
+    mut stats: ScanStats,
+    files: u64,
+    q: Query,
+    l: Limits,
+    open_file: scoped fn(u64) -> Result[(H, u64), Fault] waits,
+    load: scoped fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault] waits,
+) -> Result[Option[ScanGroup], Fault] waits {
+    loop {
+        if let Some(mut file) = current {
+            let n = file.next_group
+            if n < list.len(file.p.groups) {
+                let mut ranges = checked_ranges(file.f, file.p, n, l)?
+                ranges.spans = coalesce_sorted_spans(ranges.spans, 0)
+                let mut raw: Bytes = list.new()
+                read_scan_spans(mut file.handle, ranges.spans, load, mut raw)?
+                stats.bytes_read += list.len(raw)
+                let grp = stage_loaded_group(file.f, file.p, n, ranges, take raw)?
+                file.next_group += 1
+                stats.groups += 1
+                return Ok(Some(ScanGroup(
+                    file: stats.files - 1,
+                    meta: shared.share(file.meta),
+                    grp: take grp,
+                )))
+            }
+        }
+        current = None
+        if stats.files == files {
+            return Ok(None)
+        }
+        let (handle, size) = open_file(stats.files)?
+        let mut h = take handle
+        let (f, metadata_bytes) = open_io(mut h, size, l, load)?
+        stats.bytes_read += metadata_bytes
+        let p = plan(f, q)?
+        if stats.files > 0 && list.len(p.columns) != list.len(schema) {
+            return Error(Shape("different projected width"))
+        }
+        for j in 0u64 .. list.len(p.columns) {
+            let i = p.columns[j]
+            let name = f.fields[i].name
+            let k = readable(f, i)?
+            if stats.files == 0 {
+                list.push(mut schema, (clone(name), k))
+            } else {
+                let (prior, kind) = schema[j]
+                if name != prior || k != kind {
+                    return Error(Incompatible(clone(name)))
+                }
+            }
+        }
+        stats.files += 1
+        stats.skipped += list.len(p.skipped)
+        if !list.is_empty(p.groups) {
+            let meta = shared.new(build_read_meta_untyped(f, p, l)?)
+            current = Some(ScanFile(
+                handle: take h,
+                f: take f,
+                p: take p,
+                meta: take meta,
+                next_group: 0,
+            ))
+        }
+    }
+}
+
+/// Scan caller-owned, immutable files in ordinal order with one query. Each
+/// open returns a handle and its byte length. Each load appends exactly the
+/// requested bytes into a buffer with exactly that much spare capacity.
+/// The coordinator keeps at most one handle open and may
+/// read ahead by a worker window. Only fold runs on workers. Merge consumes
+/// one result per whole projected group in (file, row group) order. An error
+/// leaves the already merged prefix visible and stops further merges.
+pub fn scan_files_parallel[H, C: shareable + cross, A: cross](
+    tasks: Tasks,
+    workers: u64,
+    files: u64,
+    query: Query,
+    l: Limits,
+    take ctx: C,
+    open_file: scoped fn(u64) -> Result[(H, u64), Fault] waits,
+    load: scoped fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault] waits,
+    fold: fn(ColumnGroup, C) -> A,
+    merge: scoped fn(u64, u64, take A) -> Result[(), Fault] waits,
+) -> Result[ScanStats, Fault] waits {
+    let mut stats = ScanStats(files: 0, groups: 0, skipped: 0, bytes_read: 0, workers: 0)
+    if files == 0 {
+        return Ok(stats)
+    }
+    let mut current: Option[ScanFile[H]] = None
+    let mut schema: List[(String, Kind)] = list.new()
+    let empty: Bytes = list.new()
+    let admitted = fold_ordered::[C, A](
+        tasks,
+        workers,
+        shared.new(take empty),
+        take ctx,
+        scoped fn() -> Result[Option[ScanGroup], Fault] waits {
+            next_scan_group(mut current, mut schema, mut stats, files, query, l, open_file, load)
+        },
+        fold,
+        merge,
+    )?
+    stats.workers = admitted
+    Ok(stats)
+}
+
+fn fold_ordered[C: shareable + cross, A: cross](
+    tasks: Tasks,
+    workers: u64,
+    data: Shared[Bytes],
+    take ctx: C,
+    next: scoped fn() -> Result[Option[ScanGroup], Fault] waits,
+    fold: fn(ColumnGroup, C) -> A,
+    emit: scoped fn(u64, u64, take A) -> Result[(), Fault] waits,
+) -> Result[u64, Fault] waits {
+    if workers > 1 {
+        let pool = open_fold_pool_parallel::[C, A](tasks, workers)?
+        if pool.workers > 1 {
+            let admitted = pool.workers
+            let result = parallel_ordered::[C, A](
+                pool,
+                data,
+                shared.new(take ctx),
+                next,
+                fold,
+                emit,
+            )
+            close_fold_pool_parallel(take pool)
+            result?
+            return Ok(admitted)
+        }
+        close_fold_pool_parallel(take pool)
+    }
+    let mut zr = new_decode_reuse()
+    loop {
+        let Some(take item) = next()? else {
+            return Ok(1)
+        }
+        let m = unpack_read_meta(item.meta)
+        let a = col_fold_group_local::[C, A](m, item.grp, data, ctx, fold, mut zr)?
+        emit(item.file, item.grp.group_idx, take a)?
+    }
+}
+
+fn parallel_ordered[C: shareable + cross, A: cross](
+    pool: FoldPool[C, A],
+    data: Shared[Bytes],
+    ctx: Shared[C],
+    next: scoped fn() -> Result[Option[ScanGroup], Fault] waits,
+    fold: fn(ColumnGroup, C) -> A,
+    emit: scoped fn(u64, u64, take A) -> Result[(), Fault] waits,
+) -> Result[(), Fault] waits {
+    let Some(rx) = pool.rx else {
+        return Error(Decode)
+    }
+    let width = pool.workers
+    let mut slots: List[Option[Result[A, Fault]]] = list.with_capacity(width)
+    for _ in 0u64 .. width {
+        list.push(mut slots, None)
+    }
+    let mut labels: List[(u64, u64)] = list.filled(width, (0u64, 0u64))
+    let mut head = 0u64
+    let mut queued = 0u64
+    let mut ended = false
+    let mut stage_fault: Option[Fault] = None
+    loop {
+        while queued < width && !ended {
+            match next() {
+                Ok(None) => {
+                    ended = true
+                },
+                Error(take e) => {
+                    stage_fault = Some(take e)
+                    ended = true
+                },
+                Ok(Some(take item)) => {
+                    let slot = (head + queued) % width
+                    let w = pool.idle[slot]
+                    let ScanGroup(file, meta, grp) = take item
+                    labels[slot] = (file, grp.group_idx)
+                    let req = FoldWhole(
+                        slot,
+                        take meta,
+                        shared.new(take grp),
+                        shared.share(data),
+                        shared.share(ctx),
+                        fold,
+                    )
+                    let st = send_fold_pool_req::[C, A](pool.txs, w, take req)
+                    if st == 1 {
+                        return Error(drain_fold_pool_down::[C, A](rx, w))
+                    }
+                    if st != 0 {
+                        return Error(Shape("worker channel missing"))
+                    }
+                    queued += 1
+                },
+            }
+        }
+        if queued == 0 {
+            break
+        }
+        while option.is_none(slots[head]) {
+            match conn.receive(rx) {
+                Ok(FoldWholeOk(_, slot, take a)) => {
+                    slots[slot] = Some(Ok(take a))
+                },
+                Ok(FoldPoolErr(_, slot, take fm)) => {
+                    slots[slot] = Some(Error(unpack_fault(fm)))
+                    ended = true
+                },
+                Ok(FoldPoolDown(_, take opt)) => return Error(worker_down_fault(take opt)),
+                Ok(
+                    parquet.FoldPoolReady(..)
+                        | parquet.FoldInflated(..)
+                        | parquet.FoldPoolPart(..)
+                        | parquet.FoldPoolMorselOk(..)
+                        | parquet.FoldPoolStage1Ok(..),
+                ) => return Error(Decode),
+                Error(e) => return Error(inbox_err_fault(e)),
+            }
+        }
+        let Some(take result) = replace(mut slots[head], None) else {
+            return Error(Decode)
+        }
+        let (file, group) = labels[head]
+        match take result {
+            Ok(take value) => emit(file, group, take value)?,
+            Error(take e) => return Error(take e),
+        }
+        queued -= 1
+        head = (head + 1) % width
+    }
+    if let Some(take e) = take stage_fault {
+        return Error(take e)
+    }
+    Ok(())
+}
