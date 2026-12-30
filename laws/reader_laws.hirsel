@@ -607,3 +607,216 @@ pub fn flat_projection_skips_repeated_struct_leaves() -> Result[(), String] {
             ) => Error("nested selection"),
     }
 }
+
+fn mixed_byte_columns() -> Result[(Bytes, Bytes), String] {
+    let mut w = writer(
+        [
+            Column(name: "id", kind: Uint(64), nullable: false),
+            Column(name: "label", kind: Text, nullable: true),
+            Column(name: "raw", kind: Blob, nullable: true),
+        ],
+        Uncompressed,
+        128,
+    )
+        ?=> |_| "cannot open byte writer"
+    let mut classes: Bytes = list.new()
+    for i in 0u64 .. 512 {
+        push_u64(mut w, i)
+        let class: u8 = if i < 128 {
+            0
+        } else if i < 256 {
+            if i % 4 == 0 {
+                4
+            } else {
+                int.narrow(i % 4)
+            }
+        } else if i < 384 {
+            if i % 2 == 0 {
+                1
+            } else {
+                3
+            }
+        } else {
+            4
+        }
+        list.push(mut classes, class)
+        if class == 4 {
+            push_null(mut w)
+            push_null(mut w)
+            continue
+        }
+        let text = if class == 0 {
+            ""
+        } else if class == 2 {
+            "é"
+        } else if class == 1 {
+            if i < 256 {
+                "a"
+            } else {
+                "a-\(i)"
+            }
+        } else {
+            if i < 256 {
+                "é!"
+            } else {
+                "é-\(i)"
+            }
+        }
+        push_text(mut w, text)
+        if class == 3 && i < 256 {
+            push_bytes(mut w, [255u8])
+        } else {
+            push_bytes(mut w, string.as_bytes(text))
+        }
+    }
+    Ok((finish(take w), take classes))
+}
+
+fn selected_byte_ids(g: ColumnGroup, _ctx: u64) -> List[u64] {
+    let mut ids: List[u64] = list.new()
+    for i in 0u64 .. group_rows(g) {
+        if let Unsigned(id) = col_cell(g, 0, i) {
+            list.push(mut ids, id)
+        }
+    }
+    take ids
+}
+
+fn check_byte_predicate(
+    tasks: Tasks,
+    f: File,
+    data: Bytes,
+    classes: Bytes,
+    name: String,
+    pred: Pred,
+    keep: Bytes,
+    groups: List[u64],
+) -> Result[(), String] waits {
+    let mut expected: List[u64] = list.new()
+    for i in 0u64 .. list.len(classes) {
+        if std.list.contains(keep, classes[i]) {
+            list.push(mut expected, i)
+        }
+    }
+    let q = Query(columns: Some(["id", clone(name)]), groups: None, filter: Some(clone(pred)))
+    let p = plan(f, q) ?=> |_| "rejected byte predicate for \(name)"
+    if p.groups != groups {
+        return Error("unexpected statistics pruning for \(name)")
+    }
+    let mut actual: List[u64] = list.new()
+    for n in 0u64 .. list.len(p.groups) {
+        let batch = read_group(f, p, n, data, [], limits()) ?=> |_| "mixed read"
+        for i in 0u64 .. batch.rows {
+            let Unsigned(id) = batch.columns[0][i] else {
+                return Error("id changed")
+            }
+            list.push(mut actual, id)
+            let cell = batch.columns[1][i]
+            if classes[id] == 4 {
+                let Missing = cell else {
+                    return Error("null changed kind")
+                }
+            } else if name == "label" {
+                let Chars(_) = cell else {
+                    return Error("text changed kind")
+                }
+            } else {
+                let Octets(_) = cell else {
+                    return Error("binary changed kind")
+                }
+            }
+        }
+    }
+    if expected != actual {
+        return Error("projected byte predicate mismatch for \(name)")
+    }
+    let hidden = Query(columns: Some(["id"]), groups: None, filter: Some(clone(pred)))
+    let pp = plan(f, hidden) ?=> |_| "hidden plan"
+    let parts = fold_column_groups_parallel(
+        tasks,
+        3,
+        f,
+        pp,
+        data,
+        [],
+        limits(),
+        0u64,
+        selected_byte_ids,
+    )
+        ?=> |_| "hidden fold"
+    list.clear(mut actual)
+    for part in parts {
+        list.append(mut actual, part)
+    }
+    if expected != actual {
+        return Error("hidden byte predicate mismatch for \(name)")
+    }
+    Ok(())
+}
+
+@test
+pub fn text_and_binary_predicates_share_unsigned_order(tasks: Tasks) -> Result[(), String] waits {
+    let (data, classes) = mixed_byte_columns()?
+    let f = open(data, limits()) ?=> |_| "open byte columns"
+    let all = plan(f, everything()) ?=> |_| "plan byte columns"
+    let layouts = fold_column_groups(
+        f,
+        all,
+        data,
+        [],
+        limits(),
+        0u64,
+        fn(g: ColumnGroup, _ctx: u64) -> (ColumnLayout, ColumnLayout) {
+            (col_layout(g, 1), col_layout(g, 2))
+        },
+    )
+        ?=> |_| "layouts"
+    if layouts[1] != (DictVarLayout, DictVarLayout) || layouts[2] != (VarLayout, VarLayout) {
+        return Error("need both dictionary and plain byte columns")
+    }
+    for name in ["label", "raw"] {
+        let target = if name == "label" {
+            Octets([195u8, 169u8])
+        } else {
+            Chars("é")
+        }
+        let empty = if name == "label" {
+            Octets([])
+        } else {
+            Chars("")
+        }
+        let cases: List[
+            (Pred, Bytes, List[u64]),
+        ] = [
+            (Eq(clone(name), clone(target)), [2], [1, 2]),
+            (Lt(clone(name), clone(target)), [0, 1], [0, 1, 2]),
+            (Le(clone(name), clone(target)), [0, 1, 2], [0, 1, 2]),
+            (Gt(clone(name), clone(target)), [3], [1, 2]),
+            (Ge(clone(name), clone(target)), [2, 3], [1, 2]),
+            (Eq(clone(name), clone(empty)), [0], [0]),
+            (Gt(clone(name), clone(empty)), [1, 2, 3], [1, 2]),
+            (IsNull(clone(name)), [4], [1, 3]),
+        ]
+        for (pred, keep, groups) in cases {
+            check_byte_predicate(tasks, f, data, classes, name, pred, keep, groups)?
+        }
+    }
+    check_byte_predicate(
+        tasks,
+        f,
+        data,
+        classes,
+        "label",
+        Gt("label", Octets([195u8])),
+        [2, 3],
+        [1, 2],
+    )?
+    let refused: List[Pred] = [Eq("label", Missing), Gt("raw", Signed(0)), Lt("id", Chars("x"))]
+    for pred in refused {
+        let q = Query(columns: None, groups: None, filter: Some(clone(pred)))
+        let Error(Predicate(_)) = plan(f, q) else {
+            return Error("incomparable predicate accepted")
+        }
+    }
+    Ok(())
+}

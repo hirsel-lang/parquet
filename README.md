@@ -138,6 +138,10 @@ siblings remain readable across an unselected nested subtree. Schema paths
 are limited to 64 components.
 
 The filter is a `Pred`: comparisons, `IsNull`, `NotNull`, `And` and `Or`.
+Both `Chars` and `Octets` compare with `Text` and `Blob` columns in unsigned
+byte order. Text uses its UTF-8 bytes. An `Octets` bound may contain any
+bytes, including an incomplete UTF-8 prefix. Returned cells keep the
+column's declared type.
 Comparisons with null are false. A group is skipped only when its statistics
 prove that no row can match. Missing statistics and NaN keep the group, and
 `plan.skipped` lists the skipped groups. A skipped group is never fetched.
@@ -265,6 +269,21 @@ zero-authority:
     `load(ctx, offset, length, out)` for the pages it decodes next, and `load`
     appends exactly those bytes to `out`. `open_fold_pool_parallel` and
     `close_fold_pool_parallel` open and close the pool.
+
+When a fold sends a result between worker units, its owned strings and
+lists must fit the result connection's content room. Each string or list
+contributes its length times element size, rounded up to eight bytes.
+For a planned worker count `w`, column folds and scans have
+`max(65536, 1024 * (4 * w + 4))` bytes of room. Typed row folds have
+`max(65536, 1024 * (3 * w + 4))`. The room is shared by queued items.
+A result that fits waits for enough free room. One that exceeds the
+entire room fails the worker with `Bounds`.
+
+For variable-size results, put large buffers in `Shared` so only their
+handles cross. The payload remains charged to its originating unit until
+the last holder releases it. The [scan laws](laws/scan_laws.hirsel)
+exercise 64 KiB owned results and 1 MiB shared results retained after
+the worker pool closes. Serial folds do not cross a connection.
 
 For single-file group folds, passing `workers <= 1` or having at most one
 surviving group uses single-threaded execution without spawning workers. Build

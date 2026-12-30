@@ -1,5 +1,6 @@
 /// A row predicate. A comparison with a null cell is false, as in SQL; use
-/// `IsNull` to select nulls. Text compares by UTF-8 bytes, floating point by
+/// `IsNull` to select nulls. Text and binary compare by unsigned byte order
+/// using UTF-8 for text. Floating point compares by
 /// IEEE order (any NaN compares false), and integers by value across
 /// signedness.
 pub type Pred: send =
@@ -78,8 +79,7 @@ fn comparable(kind: Kind, value: Cell) -> bool {
             parquet.Bool | parquet.Float | parquet.Double | parquet.Text | parquet.Blob => false,
         },
         Real(_) => kind == Float || kind == Double,
-        Chars(_) => kind == Text,
-        Octets(_) => kind == Blob,
+        Chars(_) | Octets(_) => kind == Text || kind == Blob,
         Missing => false,
     }
 }

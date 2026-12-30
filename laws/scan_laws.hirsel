@@ -392,3 +392,82 @@ pub fn scan_files_limits_read_ahead_and_releases_workers_on_error(
     }
     Ok(())
 }
+
+fn scan_payload(g: ColumnGroup, n: u64) -> Bytes {
+    list.filled(n, int.narrow(group_index(g)))
+}
+
+fn scan_shared_payload(g: ColumnGroup, n: u64) -> Shared[Bytes] {
+    shared.new(scan_payload(g, n))
+}
+
+@test
+pub fn folds_transfer_large_shared_results_and_retain_them_after_close(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let source = scan_edges(2, true, 64)?
+    let f = open(source, limits()) ?=> |_| "cannot open scan fixture"
+    let q = Query(columns: Some(["value"]), groups: None, filter: None)
+    let p = plan(f, q) ?=> |_| "cannot plan projection"
+    let values = fold_column_groups_parallel(
+        tasks,
+        4,
+        f,
+        p,
+        source,
+        [],
+        limits(),
+        65536u64,
+        scan_payload,
+    )
+        ?=> |_| "legal owned payload rejected"
+    if list.len(values) != 6 {
+        return Error("lost group")
+    }
+    for i in 0u64 .. 6 {
+        if values[i] != list.filled(65536, int.narrow(i)) {
+            return Error("incorrect owned result")
+        }
+    }
+    let mut parts: List[Shared[Bytes]] = list.new()
+    let stats = scan_files_parallel(
+        tasks,
+        4,
+        2,
+        q,
+        limits(),
+        1048576u64,
+        scoped fn(i: u64) -> Result[(u64, u64), Fault] waits {
+            Ok((i, list.len(source)))
+        },
+        scoped fn(
+            mut _i: u64,
+            offset: u64,
+            length: u64,
+            mut out: Bytes,
+        ) -> Result[(), Fault] waits {
+            k5_load_range(source, offset, length, mut out)
+        },
+        scan_shared_payload,
+        scoped fn(file: u64, group: u64, take part: Shared[Bytes]) -> Result[(), Fault] waits {
+            if file * 6 + group != list.len(parts) {
+                return Error(Shape("wrong shared result order"))
+            }
+            list.push(mut parts, take part)
+            Ok(())
+        },
+    )
+        ?=> |_| "large Shared payload rejected"
+    if stats.workers != 4 || stats.groups != 12 || list.len(parts) != 12 {
+        return Error("wrong admitted width or group count")
+    }
+    for i in 0u64 .. 12 {
+        let part = parts[i]
+        if list.len(part) != 1048576
+            || part[0] != int.narrow(i % 6)
+            || part[1048575] != int.narrow(i % 6) {
+            return Error("incorrect Shared result after pool close")
+        }
+    }
+    Ok(())
+}
