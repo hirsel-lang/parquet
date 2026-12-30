@@ -178,7 +178,9 @@ and range bytes including metadata. `workers <= 1` runs serially. A scan
 opens its pool once even when individual files have only one group.
 
 See the [real file and range tests](laws/scan_laws.hirsel) and the
-[packed scan benchmark](tools/scan/README.md).
+[packed scan benchmark](tools/scan/README.md). To choose a projection,
+[inspect the footers](tools/inspect/README.md) for per-file schemas,
+row-group bounds and stored column sizes.
 
 ### Typed reads and projection
 

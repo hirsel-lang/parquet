@@ -1,0 +1,166 @@
+// Values from DuckDB's parquet_file_metadata and parquet_metadata on the
+// checked-in Apache corpus, including the absence of statistics on old files.
+@test
+pub fn apache_projection_and_summary(suite: Dir) -> Result[(), String] waits {
+    let mut totals = zero()
+    let names: List[String] = ["alltypes_plain", "alltypes_dictionary"]
+    for i in 0u64 .. list.len(names) {
+        let path = "parquet-testing/data/\(names[i]).parquet"
+        let (f, n) = metadata(suite, path)?
+        let ids = projection(f, ["string_col", "id"])?
+        if ids != [9u64, 0u64] {
+            return Error("projection changed column order")
+        }
+        let line = file_line(f, n, i, path, ids, mut totals)?
+        region r {
+            let doc = std.json.parse(r, line) ?=> |_| "invalid file JSON"
+            let cols = std.json.array_field(doc, "columns") ?=> |_| "no fields"
+            let Some(col) = std.json.array_get(cols, 1) else {
+                return Error("id missing")
+            }
+            if std.json.u64_field(doc, "column_count") != Ok(11)
+                || std.json.array_len(cols) != Some(2)
+                || std.json.text_field(col, "kind") != Ok("Int(32)")
+                || std.json.text_field(col, "physical") != Ok("INT32")
+                || std.json.bool_field(col, "nullable") != Ok(true) {
+                return Error("projected schema")
+            }
+            let Some(Null) = std.json.field(col, "nulls") else {
+                return Error("unknown null count must remain unknown")
+            }
+        }
+    }
+    region r {
+        let doc = std.json.parse(r, summary(2, totals)) ?=> |_| "invalid summary JSON"
+        if std.json.u64_field(doc, "files") != Ok(2)
+            || std.json.u64_field(doc, "rows") != Ok(10)
+            || std.json.u64_field(doc, "groups") != Ok(2)
+            || std.json.u64_field(doc, "file_bytes") != Ok(3549)
+            || std.json.u64_field(doc, "metadata_bytes") != Ok(1477)
+            || std.json.u64_field(doc, "selected_chunk_bytes") != Ok(218) {
+            return Error("dataset totals or footer-only read size")
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn apache_indices_and_bounds(suite: Dir) -> Result[(), String] waits {
+    let path = "parquet-testing/data/alltypes_tiny_pages.parquet"
+    let (f, n) = metadata(suite, path)?
+    let ids = projection(f, ["string_col", "id"])?
+    let line = group_line(0, 0, f.groups[0], ids)
+    region r {
+        let doc = std.json.parse(r, line) ?=> |_| "invalid group JSON"
+        let chunks = std.json.array_field(doc, "chunks") ?=> |_| "no chunks"
+        let Some(text) = std.json.array_get(chunks, 0) else {
+            return Error("missing string_col")
+        }
+        let Some(id) = std.json.array_get(chunks, 1) else {
+            return Error("missing id")
+        }
+        let lo = std.json.object_field(text, "lower") ?=> |_| "missing byte bound"
+        let hi = std.json.object_field(text, "upper") ?=> |_| "missing byte bound"
+        if n != 1733
+            || std.json.u64_field(doc, "rows") != Ok(7300)
+            || std.json.u64_field(text, "chunk_bytes") != Ok(13083)
+            || std.json.text_field(lo, "hex") != Ok("30")
+            || std.json.text_field(hi, "hex") != Ok("39")
+            || std.json.bool_field(id, "offset_index") != Ok(true)
+            || std.json.bool_field(id, "column_index") != Ok(true)
+            || std.json.u64_field(id, "chunk_bytes") != Ok(37325)
+            || std.json.u64_field(id, "nulls") != Ok(0)
+            || std.json.u64_field(id, "lower") != Ok(0)
+            || std.json.u64_field(id, "upper") != Ok(7299) {
+            return Error("Apache tiny pages metadata")
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn discover_unmapped_refuse_bad_projections(suite: Dir) -> Result[(), String] waits {
+    let path = "parquet-testing/data/alltypes_plain.parquet"
+    let (f, n) = metadata(suite, path)?
+    let mut totals = zero()
+    let line = file_line(f, n, 0, path, projection(f, [])?, mut totals)?
+    region r {
+        let doc = std.json.parse(r, line) ?=> |_| "invalid full listing"
+        let cols = std.json.array_field(doc, "columns") ?=> |_| "missing columns"
+        let Some(col) = std.json.array_get(cols, 10) else {
+            return Error("missing INT96")
+        }
+        let Some(Null) = std.json.field(col, "kind") else {
+            return Error("unmapped timestamp acquired a type")
+        }
+        if std.json.text_field(col, "unsupported") != Ok("INT96") {
+            return Error("no reason for unmapped field")
+        }
+    }
+    let invalid: List[List[String]] = [["timestamp_col"], ["unknown"], ["id", "id"]]
+    for names in invalid {
+        if let Ok(_) = projection(f, names) {
+            return Error("accepted invalid projection")
+        }
+    }
+    if let Ok(_) = metadata(suite, "parquet-testing/bad_data/README.md") {
+        return Error("non-Parquet file opened")
+    }
+    Ok(())
+}
+
+@test
+pub fn labels_and_unsorted_data() -> Result[(), String] {
+    let mut w = parquet.writer(
+        [parquet.Column(name: "u", kind: Uint(64), nullable: true)],
+        Uncompressed,
+        3,
+    )
+        ?=> |_| "writer"
+    parquet.push_u64(mut w, 0xffffffffffffffffu64)
+    parquet.push_u64(mut w, 1)
+    parquet.push_u64(mut w, 3)
+    parquet.push_null(mut w)
+    let f = parquet.open(parquet.finish(take w), parquet.limits()) ?=> |e| fault(e)
+    let path = "k=a=b/not-a-label/k=\"quoted\"/file=x.parquet"
+    let mut totals = zero()
+    let line = file_line(f, 0, 0, path, [0], mut totals)?
+    region r {
+        let doc = std.json.parse(r, line) ?=> |_| "invalid escaped file JSON"
+        let labels = std.json.array_field(doc, "partition_labels") ?=> |_| "labels"
+        let Some(first) = std.json.array_get(labels, 0) else {
+            return Error("missing label")
+        }
+        let Some(second) = std.json.array_get(labels, 1) else {
+            return Error("missing repeated key")
+        }
+        let cols = std.json.array_field(doc, "columns") ?=> |_| "columns"
+        let Some(col) = std.json.array_get(cols, 0) else {
+            return Error("missing u")
+        }
+        if std.json.array_len(labels) != Some(2)
+            || std.json.text_field(doc, "path") != Ok(path)
+            || std.json.text_field(first, "value") != Ok("a=b")
+            || std.json.text_field(second, "value") != Ok("\"quoted\"")
+            || std.json.u64_field(col, "nulls") != Ok(1) {
+            return Error("labels or cross-group null count")
+        }
+        let group = std.json.parse(r, group_line(0, 0, f.groups[0], [0])) ?=> |_| "bad group"
+        let chunks = std.json.array_field(group, "chunks") ?=> |_| "chunks"
+        let Some(chunk) = std.json.array_get(chunks, 0) else {
+            return Error("missing u chunk")
+        }
+        if std.json.u64_field(chunk, "upper") != Ok(0xffffffffffffffffu64)
+            || std.json.u64_field(chunk, "lower") != Ok(1)
+            || std.json.bool_field(chunk, "type_order_defined") != Ok(true)
+            || option.is_some(std.json.field(chunk, "sorted")) {
+            return Error("type order does not imply sorted rows")
+        }
+    }
+    if count(Some(3), None, 4) != None
+        || count(None, Some(0), 4) != None
+        || count(Some(0), Some(5), 4) != None {
+        return Error("unknown or invalid counts became known")
+    }
+    Ok(())
+}

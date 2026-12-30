@@ -1,0 +1,335 @@
+// Discovery over the same footer and projection used by native readers.
+type Totals {
+    rows: u64,
+    groups: u64,
+    file_bytes: u64,
+    metadata_bytes: u64,
+    chunk_bytes: u64,
+}
+
+fn zero() -> Totals {
+    Totals(rows: 0, groups: 0, file_bytes: 0, metadata_bytes: 0, chunk_bytes: 0)
+}
+
+fn plus(a: u64, b: u64) -> Result[u64, String] {
+    if b > 0xffffffffffffffffu64 - a {
+        return Error("metadata total exceeds u64")
+    }
+    Ok(a + b)
+}
+
+fn count(total: Option[u64], part: Option[u64], values: u64) -> Option[u64] {
+    let (Some(a), Some(b)) = (total, part) else {
+        return None
+    }
+    if b > values || b > 0xffffffffffffffffu64 - a {
+        return None
+    }
+    Some(a + b)
+}
+
+fn fault(f: parquet.Fault) -> String {
+    match f {
+        NotParquet => "invalid Parquet header or trailer",
+        Truncated => "short metadata read",
+        MissingRange(offset, length) => "cannot read \(length) bytes at \(offset)",
+        Corrupt(s) => "corrupt metadata: \(s)",
+        Unsupported(s) => "unsupported \(s)",
+        Over(s) => "exceeds \(s)",
+        NoColumn(s) => "no column \(s)",
+        Shape(s) => clone(s),
+        MissingColumn(..)
+            | Incompatible(..)
+            | Nullability(..)
+            | Narrowing(..)
+            | UnexpectedNull(..)
+            | OutOfRange(..)
+            | Partial(..)
+            | Predicate(..)
+            | Rejected(..)
+            | Decode => "invalid Parquet metadata",
+    }
+}
+
+fn read_range(
+    mut fd: HostFile,
+    offset: u64,
+    length: u64,
+    mut buf: Bytes,
+) -> Result[(), parquet.Fault] waits {
+    let mut at = 0u64
+    while at < length {
+        let n = std.file.read_at(mut fd, offset + at, mut buf)
+            ?=> |_| parquet.MissingRange(offset, length)
+        if n == 0 {
+            return Error(Truncated)
+        }
+        at += n
+    }
+    Ok(())
+}
+
+fn metadata(root: Dir, path: String) -> Result[(parquet.File, u64), String] waits {
+    let mut fd = std.file.open(root, path, Read) ?=> |_| "cannot open file"
+    let size = (std.file.stat(mut fd) ?=> |_| "cannot stat file").size
+    let mut l = parquet.limits()
+    l.file_bytes = size
+    Ok(parquet.open_io(mut fd, size, l, read_range) ?=> |f| fault(f))
+}
+
+// Listing includes unmapped fields. Explicit projections must type-check.
+fn projection(f: parquet.File, names: List[String]) -> Result[List[u64], String] {
+    if list.is_empty(names) {
+        let mut ids: List[u64] = list.with_capacity(list.len(f.fields))
+        for i in 0u64 .. list.len(f.fields) {
+            list.push(mut ids, i)
+        }
+        return Ok(take ids)
+    }
+    let q = parquet.Query(columns: Some(clone(names)), groups: None, filter: None)
+    let p = parquet.plan(f, q) ?=> |e| fault(e)
+    Ok(clone(p.columns))
+}
+
+fn physical(n: u8) -> String {
+    match n {
+        0 => "BOOLEAN",
+        1 => "INT32",
+        2 => "INT64",
+        3 => "INT96",
+        4 => "FLOAT",
+        5 => "DOUBLE",
+        6 => "BYTE_ARRAY",
+        7 => "FIXED_LEN_BYTE_ARRAY",
+        _ => "UNKNOWN(\(n))",
+    }
+}
+
+fn kind_name(k: parquet.Kind) -> String {
+    match k {
+        Bool => "Bool",
+        Int(n) => "Int(\(n))",
+        Uint(n) => "Uint(\(n))",
+        Float => "Float",
+        Double => "Double",
+        Text => "Text",
+        Blob => "Blob",
+        Micros => "Micros",
+    }
+}
+
+// Report raw path components in order, never inferred values or sort keys.
+fn path_labels(mut b: std.json.Builder, path: String) {
+    std.json.builder_field_array(mut b, "partition_labels")
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(path, at, "/") {
+        if next > string.byte_len(path) {
+            break
+        }
+        if let Some((key, value)) = string.split_once(part, "=") {
+            if key != "" {
+                std.json.begin_object(mut b)
+                std.json.builder_field_str(mut b, "key", key)
+                std.json.builder_field_str(mut b, "value", value)
+                std.json.end_object(mut b)
+            }
+        }
+        at = next
+    }
+    std.json.end_array(mut b)
+}
+
+fn write_totals(mut b: std.json.Builder, t: Totals) {
+    std.json.builder_field_u64(mut b, "rows", t.rows)
+    std.json.builder_field_u64(mut b, "groups", t.groups)
+    std.json.builder_field_u64(mut b, "file_bytes", t.file_bytes)
+    std.json.builder_field_u64(mut b, "metadata_bytes", t.metadata_bytes)
+    std.json.builder_field_u64(mut b, "selected_chunk_bytes", t.chunk_bytes)
+}
+
+fn file_line(
+    f: parquet.File,
+    bytes_read: u64,
+    id: u64,
+    path: String,
+    ids: List[u64],
+    mut totals: Totals,
+) -> Result[String, String] {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "record", "file")
+    std.json.builder_field_u64(mut b, "file", id)
+    std.json.builder_field_str(mut b, "path", path)
+    path_labels(mut b, path)
+    std.json.builder_field_u64(mut b, "column_count", list.len(f.fields))
+    std.json.builder_field_array(mut b, "columns")
+    let mut selected = 0u64
+    for i in ids {
+        let field = f.fields[i]
+        let mut size = 0u64
+        let mut nulls = Some(0u64)
+        let mut nans = Some(0u64)
+        for g in f.groups {
+            let c = g.chunks[i]
+            size = plus(size, c.length)?
+            nulls = count(nulls, c.stats.nulls, c.values)
+            nans = count(nans, c.stats.nans, c.values)
+        }
+        selected = plus(selected, size)?
+        std.json.begin_object(mut b)
+        std.json.builder_field_u64(mut b, "column", i)
+        std.json.builder_field_str(mut b, "name", field.name)
+        std.json.builder_field_str(mut b, "physical", physical(field.physical))
+        match field.kind {
+            Some(k) => std.json.builder_field_str(mut b, "kind", kind_name(k)),
+            None => {
+                std.json.builder_field_null(mut b, "kind")
+                std.json.builder_field_str(mut b, "unsupported", field.why)
+            },
+        }
+        std.json.builder_field_bool(mut b, "nullable", field.nullable)
+        std.json.builder_field_u64(mut b, "chunk_bytes", size)
+        std.json.builder_field_opt_u64(mut b, "nulls", nulls)
+        std.json.builder_field_opt_u64(mut b, "nans", nans)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    write_totals(
+        mut b,
+        Totals(
+            rows: f.rows,
+            groups: list.len(f.groups),
+            file_bytes: f.size,
+            metadata_bytes: bytes_read,
+            chunk_bytes: selected,
+        ),
+    )
+    std.json.end_object(mut b)
+    totals.rows = plus(totals.rows, f.rows)?
+    totals.groups = plus(totals.groups, list.len(f.groups))?
+    totals.file_bytes = plus(totals.file_bytes, f.size)?
+    totals.metadata_bytes = plus(totals.metadata_bytes, bytes_read)?
+    totals.chunk_bytes = plus(totals.chunk_bytes, selected)?
+    Ok(std.json.finish_builder(take b))
+}
+
+// BYTE_ARRAY bounds can be truncated and need not be valid UTF-8.
+fn bound(mut b: std.json.Builder, key: String, cell: Option[parquet.Cell]) {
+    std.json.builder_key(mut b, key)
+    match cell {
+        None | Some(Missing) => std.json.builder_null(mut b),
+        Some(Flag(v)) => std.json.builder_bool(mut b, v),
+        Some(Signed(v)) => std.json.builder_i64(mut b, v),
+        Some(Unsigned(v)) => std.json.builder_u64(mut b, v),
+        Some(Chars(v)) => std.json.builder_string(mut b, v),
+        Some(Octets(v)) => {
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "hex", std.hex.encode(v))
+            std.json.end_object(mut b)
+        },
+        Some(Real(v)) => if std.float.is_infinite(v) {
+            std.json.builder_string(
+                mut b,
+                if v < 0.0 {
+                    "-Infinity"
+                } else {
+                    "Infinity"
+                },
+            )
+        } else {
+            std.json.builder_f64(mut b, v)
+        },
+    }
+}
+
+fn group_line(id: u64, number: u64, g: parquet.RowGroup, ids: List[u64]) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "record", "group")
+    std.json.builder_field_u64(mut b, "file", id)
+    std.json.builder_field_u64(mut b, "group", number)
+    std.json.builder_field_u64(mut b, "rows", g.rows)
+    std.json.builder_field_array(mut b, "chunks")
+    for i in ids {
+        let c = g.chunks[i]
+        std.json.begin_object(mut b)
+        std.json.builder_field_u64(mut b, "column", i)
+        std.json.builder_field_u64(mut b, "offset", c.offset)
+        std.json.builder_field_u64(mut b, "chunk_bytes", c.length)
+        std.json.builder_field_u64(mut b, "codec", c.codec)
+        std.json.builder_field_u64(mut b, "values", c.values)
+        std.json.builder_field_bool(mut b, "offset_index", option.is_some(c.offset_index))
+        std.json.builder_field_bool(mut b, "column_index", option.is_some(c.column_index))
+        std.json.builder_field_bool(mut b, "type_order_defined", c.ordered)
+        std.json.builder_field_opt_u64(mut b, "nulls", count(Some(0), c.stats.nulls, c.values))
+        std.json.builder_field_opt_u64(mut b, "nans", count(Some(0), c.stats.nans, c.values))
+        bound(mut b, "lower", c.stats.min)
+        bound(mut b, "upper", c.stats.max)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+fn summary(files: u64, totals: Totals) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "record", "summary")
+    std.json.builder_field_u64(mut b, "files", files)
+    write_totals(mut b, totals)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+pub fn main(argv: Args, root: Dir, out: Stdout) -> Result[(), String] waits {
+    let usage = "inspect [--groups] [--column NAME ...] [--] FILE.parquet ..."
+    let mut paths: List[String] = list.new()
+    let mut names: List[String] = list.new()
+    let mut detail = false
+    let mut options = true
+    let mut i = 0u64
+    while i < args.len(argv) {
+        let Some(arg) = args.get(argv, i) else {
+            return Error(usage)
+        }
+        i += 1
+        if options && arg == "--" {
+            options = false
+        } else if options && arg == "--help" {
+            stdout.write_line(out, usage) ?=> |_| "cannot write stdout"
+            return Ok(())
+        } else if options && arg == "--groups" {
+            detail = true
+        } else if options && arg == "--column" {
+            let Some(name) = args.get(argv, i) else {
+                return Error(usage)
+            }
+            i += 1
+            list.push(mut names, string.from(name))
+        } else if options && string.starts_with(arg, "-") {
+            return Error(usage)
+        } else {
+            list.push(mut paths, string.from(arg))
+        }
+    }
+    if list.is_empty(paths) {
+        return Error(usage)
+    }
+    let mut totals = zero()
+    for n in 0u64 .. list.len(paths) {
+        let path = paths[n]
+        let (f, loaded) = metadata(root, path) ?=> |s| "\(path): \(s)"
+        let ids = projection(f, names) ?=> |s| "\(path): \(s)"
+        let line = file_line(f, loaded, n, path, ids, mut totals) ?=> |s| "\(path): \(s)"
+        stdout.write_line(out, line) ?=> |_| "cannot write stdout"
+        if detail {
+            for j in 0u64 .. list.len(f.groups) {
+                stdout.write_line(out, group_line(n, j, f.groups[j], ids))
+                    ?=> |_| "cannot write stdout"
+            }
+        }
+    }
+    stdout.write_line(out, summary(list.len(paths), totals)) ?=> |_| "cannot write stdout"
+    Ok(())
+}
