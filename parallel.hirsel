@@ -4760,37 +4760,42 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
     )
 }
 
-/// Decodes and folds surviving planned row groups in native columnar layout on
-/// one task, reusing both decode buffers and the raw group buffer across row
-/// groups. `load(spans, mut buf)` reads the requested byte ranges of a single
-/// row group back-to-back into `buf` (the same layout as `group_ranges`).
-pub fn fold_column_groups_io[C, A](
+/// Reusable single-task decoder state for decoding planned row groups one at
+/// a time via `fold_column_group_with`, preserving decode scratch buffers
+/// across groups while letting the caller isolate each group under a memory
+/// bound and stop on the first error.
+pub type ColumnGroupDecoder {
+    umeta: UnpackedReadMeta,
+    zr: core.Cell[DecodeReuse],
+}
+
+/// Builds a reusable single-task decoder for the planned row groups of `p`.
+pub fn column_group_decoder(f: File, p: Plan, l: Limits) -> Result[ColumnGroupDecoder, Fault] {
+    let meta = build_read_meta_untyped(f, p, l)?
+    let umeta = unpack_read_meta(meta)
+    Ok(ColumnGroupDecoder(umeta: take umeta, zr: cell.new(new_decode_reuse())))
+}
+
+/// Decodes and folds planned row group `n` using `d`'s reused decode buffers.
+/// `data` holds the byte ranges requested by `group_ranges(f, p, n, l)` back
+/// to back.
+pub fn fold_column_group_with[C, A](
+    d: ColumnGroupDecoder,
     f: File,
     p: Plan,
+    n: u64,
+    data: Bytes,
+    spans: Spans,
     l: Limits,
     ctx: C,
-    load: scoped fn(Spans, mut Bytes) -> Result[(), Fault] waits,
     fold: fn(ColumnGroup, C) -> A,
-) -> Result[List[A], Fault] waits {
-    let ng = list.len(p.groups)
-    if ng == 0 {
-        return Ok(list.new())
-    }
-    let meta = build_read_meta_untyped(f, p, l)?
-    let empty: Bytes = list.new()
-    fold_column_groups_staged_serial::[C, A](
-        ng,
-        meta,
-        empty,
-        ctx,
-        scoped fn(n: u64, mut buf: Bytes) -> Result[GroupSpanRef, Fault] waits {
-            let ranges = checked_ranges(f, p, n, l)?
-            load(ranges.spans, mut buf)?
-            let sidx = build_span_index(f.size, list.len(buf), ranges.spans)?
-            stage_group_ref(f, p, n, sidx, l)
-        },
-        fold,
-    )
+) -> Result[A, Fault] {
+    let sidx = build_span_index(f.size, list.len(data), spans)?
+    let grp = stage_group_ref(f, p, n, sidx, l)?
+    let mut zr = cell.replace(d.zr, new_decode_reuse())
+    let acc = col_fold_group_local::[C, A](d.umeta, grp, data, ctx, fold, mut zr)?
+    cell.set(d.zr, take zr)
+    Ok(take acc)
 }
 
 /// Decodes and folds surviving planned row groups in native columnar layout in

@@ -324,20 +324,19 @@ pub fn tier0a_span_index_and_zero_copy_staging_match_naive_oracle(
             return Error("parallel_io fold mismatch w=\(workers)")
         }
     }
-    let ser_io = fold_column_groups_io(
-        f,
-        p,
-        limits(),
-        0u64,
-        scoped fn(req: Spans, mut out: Bytes) -> Result[(), Fault] waits {
-            for (off, ln) in req {
-                list.append(mut out, list.slice(file_bytes, off, off + ln))
-            }
-            Ok(())
-        },
-        t0a_fold_step,
-    )
-        ?=> |_| "serial io"
+    let dec = column_group_decoder(f, p, limits()) ?=> |_| "serial decoder"
+    let mut ser_io: List[(u64, u64, i64, u64)] = list.new()
+    let mut buf: Bytes = list.new()
+    for n in 0u64 .. list.len(p.groups) {
+        let req = group_ranges(f, p, n, limits()) ?=> |_| "serial ranges"
+        list.clear(mut buf)
+        for (off, ln) in req {
+            list.append(mut buf, list.slice(file_bytes, off, off + ln))
+        }
+        let part = fold_column_group_with(dec, f, p, n, buf, req, limits(), 0u64, t0a_fold_step)
+            ?=> |_| "serial io"
+        list.push(mut ser_io, take part)
+    }
     if ser_io != ref_parts {
         return Error("serial_io fold mismatch")
     }
