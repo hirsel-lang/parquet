@@ -3719,17 +3719,40 @@ fn append_var_buf(
         sum
     }
     let off_base = list.len(offsets)
-    list.reserve(mut offsets, count)
-    list.fill(mut offsets, count, 0u64)
-    list.reserve(mut chars, total)
-    let mut prev = src_offsets[0]
+    if !list.fill_within(mut offsets, count, 0u64) {
+        list.fill(mut offsets, count, 0u64)
+    }
     let mut cur = list.len(chars)
+    let out_end = cur + total
+    if total > 0 {
+        if !list.fill_within(mut chars, total, 0u8) {
+            list.fill(mut chars, total, 0u8)
+        }
+    }
+    let data_len = list.len(data)
+    let mut prev = src_offsets[0]
     for i in 0u64 .. count {
         let next = src_offsets[i + 1]
         if next - prev > 4 {
-            let len = next - prev - 4
-            if !list.append_within(mut chars, list.slice(data, prev + 4, next)) {
-                list.append(mut chars, list.slice(data, prev + 4, next))
+            let start = prev + 4
+            let len = next - start
+            if len <= 16 && start + 16 <= data_len && cur + 16 <= out_end {
+                let v: Simd[u8, 16] = list.lanes(data, start)
+                list.set_lanes(mut chars, cur, v)
+            } else if len <= 32 && start + 32 <= data_len && cur + 32 <= out_end {
+                let v: Simd[u8, 32] = list.lanes(data, start)
+                list.set_lanes(mut chars, cur, v)
+            } else if len > 32 && len <= 128 {
+                let mut k = 0u64
+                while k + 32 < len {
+                    let v: Simd[u8, 32] = list.lanes(data, start + k)
+                    list.set_lanes(mut chars, cur + k, v)
+                    k += 32
+                }
+                let tail: Simd[u8, 32] = list.lanes(data, next - 32)
+                list.set_lanes(mut chars, cur + len - 32, tail)
+            } else {
+                list.copy_from_slice(mut chars, cur, list.slice(data, start, next))
             }
             cur += len
         }

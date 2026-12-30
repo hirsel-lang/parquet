@@ -850,6 +850,30 @@ fn knockout5_bulk_var_and_masked_decode_oracle_with_utf8_rejection() -> Result[(
             return Error("col_var_append mismatch on DictVarLayout")
         }
     }
+    // Check append_var_buf across SIMD length boundaries (0..260) and final-tail elements.
+    let lens: List[u64] = [0, 1, 15, 16, 17, 31, 32, 33, 64, 65, 96, 127, 128, 129, 260, 17, 1]
+    let mut b_data: Bytes = list.new()
+    let mut b_src_off: List[u64] = [0u64]
+    let mut b_want_buf: Bytes = list.new()
+    let mut b_want_off: List[u64] = [0u64]
+    let mut salt = 0u64
+    for l in lens {
+        k5_put_u32_le(mut b_data, int.narrow(l))
+        for j in 0u64 .. l {
+            let ch: u8 = int.narrow(0x21 + ((salt + j) % 90))
+            list.push(mut b_data, ch)
+            list.push(mut b_want_buf, ch)
+        }
+        list.push(mut b_src_off, list.len(b_data))
+        list.push(mut b_want_off, list.len(b_want_buf))
+        salt += 7
+    }
+    let mut b_got_off: List[u64] = [0u64]
+    let mut b_got_buf: Bytes = list.new()
+    append_var_buf(b_data, b_src_off, list.len(lens), true, mut b_got_off, mut b_got_buf)
+    if b_got_off != b_want_off || b_got_buf != b_want_buf {
+        return Error("append_var_buf mismatch across length boundaries")
+    }
     Ok(())
 }
 
