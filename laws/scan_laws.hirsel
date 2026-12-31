@@ -540,16 +540,25 @@ pub fn scan_files_keeps_disjoint_reads_and_reports_a_short_middle_range(
     let f = open(data, limits()) ?=> |_| "open"
     let mut names: List[String] = []
     let mut expected = scan_metadata_size(data)
+    let mut largest = 0u64
     for i in 0u64 .. count {
         list.push(mut names, "i_\((count - 1 - i) * 4)")
         for g in f.groups {
             expected += g.chunks[i * 4].length
+            largest = order.max(largest, g.chunks[i * 4].length)
         }
     }
     let q = Query(columns: Some(take names), groups: None, filter: None)
     let bad = f.groups[1].chunks[128]
+    let trials: List[ScanTrial] = [Complete, ShortLoad, DecodeLimit]
     for width in [1u64, 3u64] {
-        for short in [false, true] {
+        for trial in trials {
+            let mut l = limits()
+            if trial == DecodeLimit {
+                // Any one uncompressed chunk fits. Dropping its read must
+                // leave the decoded page bytes charged to this group.
+                l.group_bytes = largest
+            }
             let mut merged = 0u64
             let mut fetched = 0u64
             let result = scan_files_parallel(
@@ -557,14 +566,14 @@ pub fn scan_files_keeps_disjoint_reads_and_reports_a_short_middle_range(
                 width,
                 1,
                 q,
-                limits(),
+                l,
                 count,
                 scoped fn(i: u64) -> Result[(u64, u64), Fault] {
                     Ok((i, list.len(data)))
                 },
                 scoped fn(mut _i: u64, at: u64, len: u64, mut out: Bytes) -> Result[(), Fault] {
                     fetched += len
-                    if short && at == bad.offset {
+                    if trial == ShortLoad && at == bad.offset {
                         return k5_load_short(data, at, len, mut out)
                     }
                     k5_load_range(data, at, len, mut out)
@@ -578,7 +587,14 @@ pub fn scan_files_keeps_disjoint_reads_and_reports_a_short_middle_range(
                     Ok(())
                 },
             )
-            if short {
+            if trial == DecodeLimit {
+                let Error(Over("group_bytes")) = result else {
+                    return Error("released reads reset the group budget")
+                }
+                if merged != 0 {
+                    return Error("merged a group over budget")
+                }
+            } else if trial == ShortLoad {
                 let Error(MissingRange(at, len)) = result else {
                     return Error("short range accepted or misreported")
                 }

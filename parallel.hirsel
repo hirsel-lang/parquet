@@ -2331,7 +2331,7 @@ type GroupSpanRef: shareable + cross {
     // 4 u64s per decoded column: off_idx_off, off_idx_len, col_idx_off, col_idx_len
     idx_spans: List[u64],
     // Absent when a group borrows the caller's contiguous source.
-    group_bytes: Option[GroupBytes],
+    group_bytes: Option[Bytes],
 }
 
 fn pack_limits(l: Limits) -> List[u64] {
@@ -2519,12 +2519,10 @@ fn stage_loaded_group(
     p: Plan,
     n: u64,
     ranges: Ranges,
-    take raw: GroupBytes,
+    length: u64,
 ) -> Result[GroupSpanRef, Fault] {
-    let sidx = build_span_index(f.size, span_bytes(raw), ranges.spans)?
-    let mut grp = stage_checked_group(f, p, n, sidx, ranges.work)?
-    grp.group_bytes = Some(take raw)
-    Ok(take grp)
+    let sidx = build_span_index(f.size, length, ranges.spans)?
+    stage_checked_group(f, p, n, sidx, ranges.work)
 }
 
 fn stage_checked_group(
@@ -2707,7 +2705,7 @@ fn stage_group_inline(
         buf_offs: take buf_offs,
         raw_lens: take raw_lens,
         idx_spans: take idx_spans,
-        group_bytes: Some(SpanLeaf(take raw)),
+        group_bytes: Some(take raw),
     ))
 }
 
@@ -2728,6 +2726,9 @@ fn build_group_slices(grp: GroupSpanRef, width: u64) -> List[ChunkSlice] {
         list.push(
             mut slices,
             ChunkSlice(
+                raw: None,
+                offset_index: None,
+                column_index: None,
                 buf_off: grp.buf_offs[i],
                 raw_len: grp.raw_lens[i],
                 info: take info,
@@ -2745,14 +2746,16 @@ fn decode_group_colbufs(
     meta: UnpackedReadMeta,
     grp: GroupSpanRef,
     data: Bytes,
+    take parts: Option[GroupBytes],
     mut zr: DecodeReuse,
 ) -> Result[Decoded, Fault] {
     let width = list.len(meta.fields)
     let src = match grp.group_bytes {
-        Some(parts) => SpansInput(view parts),
-        None => FlatInput(view data),
+        Some(raw) => view raw,
+        None => view data,
     }
-    let slices = build_group_slices(grp, width)
+    let mut slices = build_group_slices(grp, width)
+    pin_group(take parts, mut slices)
     let pred = if grp.all_pass {
         None
     } else {
@@ -2760,7 +2763,7 @@ fn decode_group_colbufs(
     }
     decode_group_two_stage(
         src,
-        slices,
+        mut slices,
         meta.fields,
         meta.kinds,
         meta.proj_count,
@@ -2779,7 +2782,7 @@ fn group_cells(
     data: Bytes,
     mut zr: DecodeReuse,
 ) -> Result[(List[List[Cell]], u64), Fault] {
-    let d = decode_group_colbufs(meta, grp, data, mut zr)?
+    let d = decode_group_colbufs(meta, grp, data, None, mut zr)?
     materialize_masked(
         d.cols,
         grp.rows,
@@ -2797,7 +2800,7 @@ fn typed_columns(
     data: Bytes,
     mut zr: DecodeReuse,
 ) -> Result[Decoded, Fault] {
-    let d = decode_group_colbufs(meta, grp, data, mut zr)?
+    let d = decode_group_colbufs(meta, grp, data, None, mut zr)?
     let _ = admit_output_masked(
         d.cols,
         grp.rows,
@@ -4319,6 +4322,7 @@ fn col_fold_group_local[C, A](
     meta: UnpackedReadMeta,
     grp: GroupSpanRef,
     data: Bytes,
+    take parts: Option[GroupBytes],
     ctx: C,
     fold: fn(ColumnGroup, C) -> A,
     mut zr: DecodeReuse,
@@ -4328,7 +4332,7 @@ fn col_fold_group_local[C, A](
         all_pass,
         row_mask,
         kept: _,
-    ) = decode_group_colbufs(meta, grp, data, mut zr)?
+    ) = decode_group_colbufs(meta, grp, data, take parts, mut zr)?
     let cg = make_column_group(
         grp.group_idx,
         grp.rows,
@@ -4372,7 +4376,7 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
             }
             let grp = stage_group(n)?
             n += 1
-            Ok(Some(ScanGroup(file: 0, meta: shared.share(meta), grp: take grp)))
+            Ok(Some(ScanGroup(file: 0, meta: shared.share(meta), grp: take grp, parts: None)))
         },
         fold,
         scoped fn(_i: u64, _j: u64, take a: A) -> Result[(), Fault] {
@@ -4491,7 +4495,7 @@ pub fn fold_column_group_with[C, A](
     let sidx = build_span_index(f.size, list.len(data), spans)?
     let grp = stage_group_ref(f, p, n, sidx, l)?
     let mut zr = cell.replace(d.zr, new_decode_reuse())
-    let acc = col_fold_group_local::[C, A](d.umeta, grp, data, ctx, fold, mut zr)?
+    let acc = col_fold_group_local::[C, A](d.umeta, grp, data, None, ctx, fold, mut zr)?
     cell.set(d.zr, take zr)
     Ok(take acc)
 }
@@ -4528,7 +4532,9 @@ pub fn fold_column_groups_io_parallel[C: shareable + cross, A: cross](
         scoped fn(n: u64) -> Result[GroupSpanRef, Fault] {
             let ranges = checked_ranges(f, p, n, l)?
             let raw = load(ranges.spans)?
-            stage_loaded_group(f, p, n, ranges, SpanLeaf(take raw))
+            let mut grp = stage_loaded_group(f, p, n, ranges, list.len(raw))?
+            grp.group_bytes = Some(take raw)
+            Ok(take grp)
         },
         fold,
     )

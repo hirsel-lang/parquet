@@ -77,6 +77,7 @@ type ScanGroup {
     file: u64,
     meta: Shared[ReadMeta],
     grp: GroupSpanRef,
+    parts: Option[GroupBytes],
 }
 
 // Keep each coalesced read in its own allocation. A chunk or page index
@@ -90,13 +91,13 @@ fn read_group_spans[H](
     if n <= 1 {
         let mut data: Bytes = list.new()
         read_scan_spans(mut h, ranges, load, mut data)?
-        return Ok(SpanLeaf(take data))
+        return Ok(SpanLeaf(shared.new(take data)))
     }
     let mid = n / 2
     let a = read_group_spans(mut h, list.slice(ranges, 0, mid), load)?
     let b = read_group_spans(mut h, list.slice(ranges, mid, n), load)?
     let length = span_bytes(a) + span_bytes(b)
-    Ok(SpanBranch(length, shared.new(take a), shared.new(take b)))
+    Ok(SpanBranch(shared.new(ReadPair(total: length, left: take a, right: take b))))
 }
 
 fn next_scan_group[H](
@@ -117,13 +118,14 @@ fn next_scan_group[H](
                 ranges.spans = coalesce_sorted_spans(ranges.spans, 0)
                 let raw = read_group_spans(mut file.handle, ranges.spans, load)?
                 stats.bytes_read += span_bytes(raw)
-                let grp = stage_loaded_group(file.f, file.p, n, ranges, take raw)?
+                let grp = stage_loaded_group(file.f, file.p, n, ranges, span_bytes(raw))?
                 file.next_group += 1
                 stats.groups += 1
                 return Ok(Some(ScanGroup(
                     file: stats.files - 1,
                     meta: shared.share(file.meta),
                     grp: take grp,
+                    parts: Some(take raw),
                 )))
             }
         }
@@ -240,9 +242,10 @@ fn fold_ordered[C: shareable + cross, A: cross](
         let Some(take item) = next()? else {
             return Ok(1)
         }
-        let m = unpack_read_meta(item.meta)
-        let a = col_fold_group_local::[C, A](m, item.grp, data, ctx, fold, mut zr)?
-        emit(item.file, item.grp.group_idx, take a)?
+        let ScanGroup(file, meta, grp, parts) = take item
+        let m = unpack_read_meta(meta)
+        let a = col_fold_group_local::[C, A](m, grp, data, take parts, ctx, fold, mut zr)?
+        emit(file, grp.group_idx, take a)?
     }
 }
 
@@ -280,13 +283,14 @@ fn parallel_ordered[C: shareable + cross, A: cross](
                 Ok(Some(take item)) => {
                     let slot = (head + queued) % width
                     let w = pool.idle[slot]
-                    let ScanGroup(file, meta, grp) = take item
+                    let ScanGroup(file, meta, grp, parts) = take item
                     labels[slot] = (file, grp.group_idx)
                     let req = FoldWhole(
                         slot,
                         take meta,
                         shared.new(take grp),
                         shared.share(data),
+                        take parts,
                         shared.share(ctx),
                         fold,
                     )

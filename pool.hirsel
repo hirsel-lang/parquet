@@ -990,8 +990,8 @@ fn answer_pool_req(
             let width = list.len(umeta.fields)
             let slices = build_group_slices(grp_sh, width)
             let src_view = match grp_sh.group_bytes {
-                Some(parts) => SpansInput(view parts),
-                None => FlatInput(list.slice(data_sh, 0, list.len(data_sh))),
+                Some(raw) => view raw,
+                None => list.slice(data_sh, 0, list.len(data_sh)),
             }
             list.clear(mut out)
             if prev_out_len > list.capacity(out) {
@@ -1006,7 +1006,7 @@ fn answer_pool_req(
             let mut err: Option[Fault] = None
             for c in col_lo .. col_hi {
                 let s = slices[c]
-                let raw_view = group_slice(src_view, s.buf_off, s.raw_len)
+                let raw_view = list.slice(src_view, s.buf_off, s.buf_off + s.raw_len)
                 match decode_chunk_buf(
                     raw_view,
                     umeta.fields[c],
@@ -1064,7 +1064,7 @@ fn answer_pool_req(
             let umeta = unpack_read_meta(src_meta_sh)
             let dst_cols = unpack_col_schema(dst_schema_sh)
             ensure_page_comp(mut cached_comp, mut page_comp, dst_schema_sh.compression)
-            match decode_group_colbufs(umeta, grp_sh, data_sh, mut zr) {
+            match decode_group_colbufs(umeta, grp_sh, data_sh, None, mut zr) {
                 Ok(Decoded(cols: dcols, all_pass, row_mask, kept)) => {
                     list.clear(mut out)
                     if prev_out_len > list.capacity(out) {
@@ -2479,6 +2479,7 @@ type FoldPoolReq[
         Shared[ReadMeta],
         Shared[GroupSpanRef],
         Shared[Bytes],
+        Option[GroupBytes],
         Shared[C],
         fn(ColumnGroup, C) -> A,
     )
@@ -2781,9 +2782,9 @@ fn answer_fold_req[C: shareable + cross, A: cross](
     mut zr: DecodeReuse,
 ) -> FoldPoolRes[C, A] {
     match take req {
-        FoldWhole(slot, take meta, take grp, take data, take ctx, fold) => {
+        FoldWhole(slot, take meta, take grp, take data, take parts, take ctx, fold) => {
             let m = unpack_read_meta(meta)
-            match col_fold_group_local::[C, A](m, grp, data, ctx, fold, mut zr) {
+            match col_fold_group_local::[C, A](m, grp, data, take parts, ctx, fold, mut zr) {
                 Ok(take a) => FoldWholeOk(worker_id, slot, take a),
                 Error(take e) => FoldPoolErr(worker_id, slot, pack_fault(e)),
             }

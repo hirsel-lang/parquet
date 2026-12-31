@@ -828,6 +828,9 @@ type Decoded {
 }
 
 type ChunkSlice {
+    raw: Option[Shared[Bytes]],
+    offset_index: Option[Shared[Bytes]],
+    column_index: Option[Shared[Bytes]],
     buf_off: u64,
     raw_len: u64,
     info: ChunkInfo,
@@ -917,45 +920,77 @@ fn col_filter_priority(terms: List[ColTerm], kind: Kind) -> u64 {
     }
 }
 
-// Shared children let one group cross to a worker without copying its payload.
-type GroupBytes: shareable + cross =
-    SpanLeaf(Bytes)
-    | SpanBranch(u64, Shared[GroupBytes], Shared[GroupBytes])
+type GroupBytes: shareable + cross = SpanLeaf(Shared[Bytes]) | SpanBranch(Shared[ReadPair])
 
-scoped type GroupInput = FlatInput(View[Bytes]) | SpansInput(View[GroupBytes])
+type ReadPair: shareable + cross {
+    total: u64,
+    left: GroupBytes,
+    right: GroupBytes,
+}
+
+scoped type GroupInput {
+    flat: View[Bytes],
+    leaf: View[Option[Shared[Bytes]]],
+}
 
 fn span_bytes(parts: GroupBytes) -> u64 noalloc {
     match parts {
         SpanLeaf(data) => list.len(data),
-        SpanBranch(total, _, _) => total,
+        SpanBranch(pair) => pair.total,
     }
 }
 
-// The span index already checked that the entire slice belongs to one leaf.
-fn span_slice(parts: GroupBytes, at: u64, len: u64) -> View[Bytes] in parts noalloc {
+// Staging checked that each slice belongs to a single read. Give each
+// consumer a reference to that read and translate the offset once.
+fn pin_range(parts: GroupBytes, mut at: u64) -> Shared[Bytes] noalloc {
     match parts {
-        SpanLeaf(data) => list.slice(data, at, at + len),
-        SpanBranch(_, a, b) => {
-            let left = span_bytes(a)
+        SpanLeaf(data) => shared.share(data),
+        SpanBranch(pair) => {
+            let left = span_bytes(pair.left)
             if at < left {
-                span_slice(a, at, len)
+                pin_range(pair.left, mut at)
             } else {
-                span_slice(b, at - left, len)
+                at -= left
+                pin_range(pair.right, mut at)
             }
         },
     }
 }
 
+fn pin_chunk(root: GroupBytes, mut s: ChunkSlice) {
+    if s.raw_len > 0 {
+        s.raw = Some(pin_range(root, mut s.buf_off))
+    }
+    if s.off_idx_len > 0 && s.col_idx_len > 0 {
+        s.offset_index = Some(pin_range(root, mut s.off_idx_off))
+        s.column_index = Some(pin_range(root, mut s.col_idx_off))
+    }
+}
+
+fn pin_group(take input: Option[GroupBytes], mut slices: List[ChunkSlice]) {
+    if let Some(root) = input {
+        for i in 0u64 .. list.len(slices) {
+            pin_chunk(root, mut slices[i])
+        }
+    }
+}
+
+fn release_chunk(mut s: ChunkSlice) {
+    s.raw = None
+    s.offset_index = None
+    s.column_index = None
+}
+
 fn group_slice(src: GroupInput, at: u64, len: u64) -> View[Bytes] in src noalloc {
-    match src {
-        FlatInput(data) => list.slice(data, at, at + len),
-        SpansInput(parts) => span_slice(parts, at, len),
+    match src.leaf {
+        Some(data) => list.slice(data, at, at + len),
+        None => list.slice(src.flat, at, at + len),
     }
 }
 
 fn decode_group_two_stage(
-    src: GroupInput,
-    slices: List[ChunkSlice],
+    data: Bytes,
+    mut slices: List[ChunkSlice],
     fields: List[Field],
     kinds: List[Kind],
     proj_count: u64,
@@ -973,7 +1008,11 @@ fn decode_group_two_stage(
         let mut cols: List[ColBuf] = list.with_capacity(proj_count)
         for i in 0u64 .. proj_count {
             let s = slices[i]
-            let raw_view = group_slice(src, s.buf_off, s.raw_len)
+            let raw_view = group_slice(
+                GroupInput(flat: view data, leaf: view s.raw),
+                s.buf_off,
+                s.raw_len,
+            )
             list.push(
                 mut cols,
                 decode_chunk_buf(
@@ -987,6 +1026,7 @@ fn decode_group_two_stage(
                     mut zr,
                 )?,
             )
+            release_chunk(mut slices[i])
         }
         return Ok(Decoded(cols: take cols, all_pass: true, row_mask: list.new(), kept: rows))
     }
@@ -1048,11 +1088,23 @@ fn decode_group_two_stage(
             break
         }
         let s = slices[c]
-        let raw_view = group_slice(src, s.buf_off, s.raw_len)
+        let raw_view = group_slice(
+            GroupInput(flat: view data, leaf: view s.raw),
+            s.buf_off,
+            s.raw_len,
+        )
         let page_stats = if s.off_idx_len > 0 && s.col_idx_len > 0 {
             parse_page_index(
-                group_slice(src, s.off_idx_off, s.off_idx_len),
-                group_slice(src, s.col_idx_off, s.col_idx_len),
+                group_slice(
+                    GroupInput(flat: view data, leaf: view s.offset_index),
+                    s.off_idx_off,
+                    s.off_idx_len,
+                ),
+                group_slice(
+                    GroupInput(flat: view data, leaf: view s.column_index),
+                    s.col_idx_off,
+                    s.col_idx_len,
+                ),
                 kinds[c],
                 s.info.ordered,
                 rows,
@@ -1080,6 +1132,7 @@ fn decode_group_two_stage(
             page_stats,
             need_mat,
         )?
+        release_chunk(mut slices[c])
         if !applied && kept > 0 {
             eval_col_terms_and_into(single[c], cb, rows, mut mask, mut kept)
         }
@@ -1091,7 +1144,11 @@ fn decode_group_two_stage(
         for c in 0u64 .. width {
             if in_residual[c] && !decoded_flag[c] {
                 let s = slices[c]
-                let raw_view = group_slice(src, s.buf_off, s.raw_len)
+                let raw_view = group_slice(
+                    GroupInput(flat: view data, leaf: view s.raw),
+                    s.buf_off,
+                    s.raw_len,
+                )
                 let (
                     take cb,
                     _,
@@ -1111,6 +1168,7 @@ fn decode_group_two_stage(
                     None,
                     true,
                 )?
+                release_chunk(mut slices[c])
                 cols[c] = take cb
                 decoded_flag[c] = true
             }
@@ -1127,7 +1185,11 @@ fn decode_group_two_stage(
         for c in 0u64 .. proj_count {
             if !decoded_flag[c] {
                 let s = slices[c]
-                let raw_view = group_slice(src, s.buf_off, s.raw_len)
+                let raw_view = group_slice(
+                    GroupInput(flat: view data, leaf: view s.raw),
+                    s.buf_off,
+                    s.raw_len,
+                )
                 let (
                     take cb,
                     _,
@@ -1147,6 +1209,7 @@ fn decode_group_two_stage(
                     None,
                     true,
                 )?
+                release_chunk(mut slices[c])
                 cols[c] = take cb
                 decoded_flag[c] = true
             }
@@ -1522,6 +1585,9 @@ fn decode_staged_with_index(
         list.push(
             mut slices,
             ChunkSlice(
+                raw: None,
+                offset_index: None,
+                column_index: None,
                 buf_off: pos,
                 raw_len: info.length,
                 info: clone(info),
@@ -1541,8 +1607,8 @@ fn decode_staged_with_index(
     }
     let all_pass = !option.is_some(pred)
     decode_group_two_stage(
-        FlatInput(view data),
-        slices,
+        data,
+        mut slices,
         fields,
         kinds,
         list.len(p.columns),
