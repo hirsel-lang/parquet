@@ -442,7 +442,7 @@ fn fault_text(f: parquet.Fault) -> String {
     }
 }
 
-fn put(d: Dir, name: String, data: Bytes) -> Result[(), Exit] waits {
+fn put(d: Dir, name: String, data: Bytes) -> Result[(), Exit] {
     match std.file.replace(d, name, data) {
         Ok(()) => Ok(()),
         Error(_) => Error(Exit(status: 1)),
@@ -481,7 +481,7 @@ fn floating() -> Bytes {
     parquet.finish(take w)
 }
 
-pub fn main(d: Dir) -> Result[(), Exit] waits {
+pub fn main(d: Dir) -> Result[(), Exit] {
     put(d, "floating.parquet", floating())?
     put(d, "plain.parquet", flat(Uncompressed))?
     put(d, "zstd.parquet", flat(Zstd(3)))?

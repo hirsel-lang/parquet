@@ -166,7 +166,7 @@ fn serial_par_bytes(
     Ok(table_finish(take t))
 }
 
-fn check_parallel_writes_for(tasks: Tasks, comp: Compression) -> Result[(), String] waits {
+fn check_parallel_writes_for(tasks: Tasks, comp: Compression) -> Result[(), String] {
     let group_rows = 137u64
     let total_rows = 1300u64
     let groups = (total_rows + group_rows - 1) / group_rows
@@ -270,7 +270,7 @@ fn check_parallel_writes_for(tasks: Tasks, comp: Compression) -> Result[(), Stri
 }
 
 @test
-pub fn parallel_write_is_bit_identical_to_serial(tasks: Tasks) -> Result[(), String] waits {
+pub fn parallel_write_is_bit_identical_to_serial(tasks: Tasks) -> Result[(), String] {
     check_parallel_writes_for(tasks, Zstd(3))?
     check_parallel_writes_for(tasks, Uncompressed)?
     let cols: List[
@@ -308,7 +308,7 @@ pub fn parallel_write_is_bit_identical_to_serial(tasks: Tasks) -> Result[(), Str
     Ok(())
 }
 
-fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), String] waits {
+fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), String] {
     let group_rows = 128u64
     let total_rows = 1100u64
     let data = serial_par_bytes(total_rows, group_rows, comp, list.new())?
@@ -486,14 +486,14 @@ fn check_parallel_reads_for(tasks: Tasks, comp: Compression) -> Result[(), Strin
 }
 
 @test
-pub fn parallel_reads_match_serial_full_proj_and_pred(tasks: Tasks) -> Result[(), String] waits {
+pub fn parallel_reads_match_serial_full_proj_and_pred(tasks: Tasks) -> Result[(), String] {
     check_parallel_reads_for(tasks, Zstd(3))?
     check_parallel_reads_for(tasks, Uncompressed)?
     Ok(())
 }
 
 @test
-pub fn parallel_reads_handle_complex_wide_and_evolution(tasks: Tasks) -> Result[(), String] waits {
+pub fn parallel_reads_handle_complex_wide_and_evolution(tasks: Tasks) -> Result[(), String] {
     // Non-flat `Wide` (sums, JSON lists/maps, recursive Chain, nested options) exercises
     // the general build_expr fallback inside parallel workers.
     let mut wide_rows: List[Wide] = list.new()
@@ -627,7 +627,7 @@ fn wide_narrow_step(mut acc: u64, row: ParRowNarrow, _ctx: u64) {
 }
 
 @test
-pub fn parallel_edge_cases_and_error_propagation(tasks: Tasks) -> Result[(), String] waits {
+pub fn parallel_edge_cases_and_error_propagation(tasks: Tasks) -> Result[(), String] {
     // 1. 0 groups write_groups_parallel and 0 rows ParallelTable match serial empty file.
     let serial_empty = serial_par_bytes(0, 64, Zstd(3), list.new())?
     let mut par_empty: Bytes = list.new()

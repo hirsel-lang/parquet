@@ -417,8 +417,8 @@ fn emit_empty_parquet(
     columns: List[Column],
     compression: Compression,
     notes: List[(String, String)],
-    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     let mut out = b"PAR1"
     let tail = build_footer_tail(
         columns,
@@ -439,8 +439,8 @@ fn write_columns_serial_shared_stream(
     notes: List[(String, String)],
     cols: List[ColumnInput],
     total_rows: u64,
-    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     let mut w = writer(clone(columns), compression, group_rows) ?=> |e| Rejected(e)
     for (k, v) in notes {
         note(mut w, clone(k), clone(v))
@@ -490,8 +490,8 @@ fn transcode_serial_stream(
     notes: List[(String, String)],
     l: Limits,
     mut zr: DecodeReuse,
-    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     let columns = plan_columns(f, p)?
     let mut w = writer(take columns, compression, 0x7fffffff) ?=> |e| Rejected(e)
     for (k, v) in notes {
@@ -591,9 +591,9 @@ fn transcode_io_serial_stream(
     notes: List[(String, String)],
     l: Limits,
     mut zr: DecodeReuse,
-    load: scoped fn(Spans) -> Result[Shared[Bytes], Fault] waits,
-    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    load: scoped fn(Spans) -> Result[Shared[Bytes], Fault],
+    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     let columns = plan_columns(f, p)?
     let mut w = writer(take columns, compression, 0x7fffffff) ?=> |e| Rejected(e)
     for (k, v) in notes {
@@ -784,8 +784,8 @@ fn write_columns_serial_shared_list_stream(
     group_rows: u64,
     notes: List[(String, String)],
     batch: SharedColumns,
-    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     let mut w = writer(clone(columns), compression, group_rows) ?=> |e| Rejected(e)
     for (k, v) in notes {
         note(mut w, clone(k), clone(v))
@@ -872,7 +872,7 @@ fn make_pool_down(w: u64, take opt: Option[FaultMsg]) -> PoolRes {
     PoolDown(w, take opt)
 }
 
-fn send_pool_req(txs: List[Option[Client[PoolReq]]], w: u64, take req: PoolReq) -> u8 waits {
+fn send_pool_req(txs: List[Option[Client[PoolReq]]], w: u64, take req: PoolReq) -> u8 {
     match txs[w] {
         Some(wtx) => match conn.send(wtx, take req) {
             Ok(()) => 0u8,
@@ -882,7 +882,7 @@ fn send_pool_req(txs: List[Option[Client[PoolReq]]], w: u64, take req: PoolReq) 
     }
 }
 
-fn drain_pool_down(rx: Inbox[PoolRes], target_w: u64) -> Fault waits {
+fn drain_pool_down(rx: Inbox[PoolRes], target_w: u64) -> Fault {
     loop {
         match conn.receive(rx) {
             Ok(PoolDown(w, take opt)) => {
@@ -1145,7 +1145,7 @@ fn answer_pool_req(
     }
 }
 
-fn parquet_pool_worker(take init: PoolInit) waits {
+fn parquet_pool_worker(take init: PoolInit) {
     let PoolInit(worker_id, workers, tx) = take init
     let Ok((take wtx, take rx)) = conn.new::[PoolReq](2, bytes PAR_CONN_BYTES) else {
         return
@@ -1200,7 +1200,7 @@ pub opaque type ParquetPool {
 /// Opens a persistent `ParquetPool` with up to `workers` worker units.
 /// Automatically falls back to serial execution when `workers <= 1` or unit
 /// budget does not fit multiple workers.
-pub fn open_parquet_pool_parallel(tasks: Tasks, workers: u64) -> Result[ParquetPool, Fault] waits {
+pub fn open_parquet_pool_parallel(tasks: Tasks, workers: u64) -> Result[ParquetPool, Fault] {
     let (plan_workers, worker_budget) = choose_pool_plan(workers)
     if plan_workers <= 1 {
         return Ok(ParquetPool(
@@ -1324,7 +1324,7 @@ pub fn open_parquet_pool_parallel(tasks: Tasks, workers: u64) -> Result[ParquetP
 }
 
 /// Shuts down a `ParquetPool` cleanly and joins all worker units.
-pub fn close_parquet_pool_parallel(take pool: ParquetPool) waits {
+pub fn close_parquet_pool_parallel(take pool: ParquetPool) {
     let mut p = take pool
     list.clear(mut p.txs)
     p.rx = None
@@ -1391,9 +1391,9 @@ fn pool_execute_write_tasks(
     task_is_last: List[bool],
     group_budget_limit: u64,
     group_work_limits: List[u64],
-    build_req: scoped fn(u64, u64) -> Result[PoolReq, Fault] waits,
-    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    build_req: scoped fn(u64, u64) -> Result[PoolReq, Fault],
+    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     let Some(take rx) = replace(mut pool.rx, None) else {
         return Error(Shape(string.from("worker pool closed")))
     }
@@ -1731,8 +1731,8 @@ pub fn pool_write_columns_stream_parallel(
     compression: Compression,
     group_rows: u64,
     notes: List[(String, String)],
-    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     if group_rows == 0 || group_rows > 0x7fffffff {
         return Error(Rejected(GroupRows))
     }
@@ -1844,7 +1844,7 @@ pub fn pool_write_columns_stream_parallel(
         task_is_last,
         0u64,
         list.new(),
-        scoped fn(tid: u64, _idle: u64) -> Result[PoolReq, Fault] waits {
+        scoped fn(tid: u64, _idle: u64) -> Result[PoolReq, Fault] {
             Ok(PoolWriteShard(
                 tid,
                 shared.share(schema_sh),
@@ -1868,15 +1868,15 @@ pub fn pool_write_columns_shared_parallel(
     compression: Compression,
     group_rows: u64,
     notes: List[(String, String)],
-    emit: scoped fn(Bytes) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    emit: scoped fn(Bytes) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     pool_write_columns_stream_parallel(
         mut pool,
         batch,
         compression,
         group_rows,
         notes,
-        scoped fn(take sh: Shared[Bytes]) -> Result[(), Fault] waits {
+        scoped fn(take sh: Shared[Bytes]) -> Result[(), Fault] {
             emit(sh)
         },
     )
@@ -1894,8 +1894,8 @@ pub fn write_columns_parallel(
     group_rows: u64,
     notes: List[(String, String)],
     take cols: List[ColumnInput],
-    emit: scoped fn(Bytes) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    emit: scoped fn(Bytes) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     validate_columns_schema(columns)?
     if group_rows == 0 || group_rows > 0x7fffffff {
         return Error(Rejected(GroupRows))
@@ -1916,7 +1916,7 @@ pub fn write_columns_parallel(
             notes,
             cols,
             total_rows,
-            scoped fn(take sh: Shared[Bytes]) -> Result[(), Fault] waits {
+            scoped fn(take sh: Shared[Bytes]) -> Result[(), Fault] {
                 emit(sh)
             },
         )
@@ -1946,8 +1946,8 @@ pub fn pool_transcode_stream_parallel(
     compression: Compression,
     notes: List[(String, String)],
     l: Limits,
-    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     validate_compression(compression)?
     let columns = plan_columns(f, p)?
     let ng = list.len(p.groups)
@@ -2061,7 +2061,7 @@ pub fn pool_transcode_stream_parallel(
         task_is_last,
         l.group_bytes,
         grp_work_limits,
-        scoped fn(tid: u64, _idle: u64) -> Result[PoolReq, Fault] waits {
+        scoped fn(tid: u64, _idle: u64) -> Result[PoolReq, Fault] {
             let lgi = task_g[tid]
             if task_filtered[tid] {
                 Ok(PoolTranscodeFilteredGroup(
@@ -2099,8 +2099,8 @@ pub fn pool_transcode_shared_parallel(
     compression: Compression,
     notes: List[(String, String)],
     l: Limits,
-    emit: scoped fn(Bytes) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    emit: scoped fn(Bytes) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     pool_transcode_stream_parallel(
         mut pool,
         f,
@@ -2109,7 +2109,7 @@ pub fn pool_transcode_shared_parallel(
         compression,
         notes,
         l,
-        scoped fn(take sh: Shared[Bytes]) -> Result[(), Fault] waits {
+        scoped fn(take sh: Shared[Bytes]) -> Result[(), Fault] {
             emit(sh)
         },
     )
@@ -2123,9 +2123,9 @@ fn pool_transcode_io_impl(
     notes: List[(String, String)],
     l: Limits,
     wave_cap: u64,
-    load_batch: scoped fn(List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits,
-    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    load_batch: scoped fn(List[Spans]) -> Result[List[Shared[Bytes]], Fault],
+    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     validate_compression(compression)?
     let columns = plan_columns(f, p)?
     let ng = list.len(p.groups)
@@ -2170,7 +2170,7 @@ fn pool_transcode_io_impl(
             notes,
             l,
             mut zr,
-            scoped fn(spans: Spans) -> Result[Shared[Bytes], Fault] waits {
+            scoped fn(spans: Spans) -> Result[Shared[Bytes], Fault] {
                 let mut req: List[Spans] = list.with_capacity(1)
                 list.push(mut req, clone(spans))
                 let mut got = load_batch(req)?
@@ -2245,7 +2245,7 @@ fn pool_transcode_io_impl(
             notes,
             l,
             mut zr,
-            scoped fn(spans: Spans) -> Result[Shared[Bytes], Fault] waits {
+            scoped fn(spans: Spans) -> Result[Shared[Bytes], Fault] {
                 let mut req: List[Spans] = list.with_capacity(1)
                 list.push(mut req, clone(spans))
                 let mut got = load_batch(req)?
@@ -2283,7 +2283,7 @@ fn pool_transcode_io_impl(
         task_is_last,
         l.group_bytes,
         grp_work_limits,
-        scoped fn(tid: u64, idle_now: u64) -> Result[PoolReq, Fault] waits {
+        scoped fn(tid: u64, idle_now: u64) -> Result[PoolReq, Fault] {
             if tid >= prefetch_head {
                 let batch_want = order.min(eff_wave, order.max(1u64, idle_now))
                 let wave_end = order.min(total_tasks, tid + batch_want)
@@ -2360,9 +2360,9 @@ pub fn pool_transcode_batch_io_stream_parallel(
     compression: Compression,
     notes: List[(String, String)],
     l: Limits,
-    load_batch: scoped fn(List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits,
-    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    load_batch: scoped fn(List[Spans]) -> Result[List[Shared[Bytes]], Fault],
+    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     let wcap = order.min(order.max(1u64, pool.workers), 8u64)
     pool_transcode_io_impl(mut pool, f, p, compression, notes, l, wcap, load_batch, emit)
 }
@@ -2377,9 +2377,9 @@ pub fn pool_transcode_io_stream_parallel(
     compression: Compression,
     notes: List[(String, String)],
     l: Limits,
-    load: scoped fn(Spans) -> Result[Bytes, Fault] waits,
-    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    load: scoped fn(Spans) -> Result[Bytes, Fault],
+    emit: scoped fn(take Shared[Bytes]) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     pool_transcode_io_impl(
         mut pool,
         f,
@@ -2388,7 +2388,7 @@ pub fn pool_transcode_io_stream_parallel(
         notes,
         l,
         1u64,
-        scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
+        scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] {
             let mut out: List[Shared[Bytes]] = list.with_capacity(list.len(batches))
             for sp in batches {
                 let raw = load(sp)?
@@ -2411,8 +2411,8 @@ pub fn transcode_shared_parallel(
     compression: Compression,
     notes: List[(String, String)],
     l: Limits,
-    emit: scoped fn(Bytes) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    emit: scoped fn(Bytes) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     let mut total_raw = 0u64
     let proj_count = list.len(p.columns)
     for n in 0u64 .. list.len(p.groups) {
@@ -2547,7 +2547,7 @@ fn send_fold_pool_req[C: shareable + cross, A: cross](
     txs: List[Option[Client[FoldPoolReq[C, A]]]],
     w: u64,
     take req: FoldPoolReq[C, A],
-) -> u8 waits {
+) -> u8 {
     match txs[w] {
         Some(wtx) => match conn.send(wtx, take req) {
             Ok(()) => 0u8,
@@ -2560,7 +2560,7 @@ fn send_fold_pool_req[C: shareable + cross, A: cross](
 fn drain_fold_pool_down[C: shareable + cross, A: cross](
     rx: Inbox[FoldPoolRes[C, A]],
     target_w: u64,
-) -> Fault waits {
+) -> Fault {
     loop {
         match conn.receive(rx) {
             Ok(FoldPoolDown(w, take opt)) => {
@@ -2597,8 +2597,8 @@ fn fold_columns[C: shareable + cross, A](
     mut budget: u64,
     mut work: u64,
     mut zr: DecodeReuse,
-    emit: scoped fn(take A) -> Result[(), Fault] waits,
-) -> Result[(), Fault] waits {
+    emit: scoped fn(take A) -> Result[(), Fault],
+) -> Result[(), Fault] {
     let slices = build_group_slices(grp, list.len(meta.fields))
     let use_mask = kept < grp.rows
     let mut mask: Bytes = if use_mask {
@@ -2659,8 +2659,8 @@ fn fold_filter_columns[C: shareable + cross, A](
     mut budget: u64,
     mut work: u64,
     mut zr: DecodeReuse,
-    emit: scoped fn(take A) -> Result[(), Fault] waits,
-) -> Result[(Shared[RowSelection], u64, Bytes), Fault] waits {
+    emit: scoped fn(take A) -> Result[(), Fault],
+) -> Result[(Shared[RowSelection], u64, Bytes), Fault] {
     let Some(cp) = meta.pred else {
         return Error(Decode)
     }
@@ -2722,8 +2722,8 @@ fn fold_group_morsels[C: shareable + cross, A](
     ctx: C,
     fold: fn(ColumnGroup, C) -> A,
     mut zr: DecodeReuse,
-    emit: scoped fn(take A) -> Result[(), Fault] waits,
-) -> Result[(), Fault] waits {
+    emit: scoped fn(take A) -> Result[(), Fault],
+) -> Result[(), Fault] {
     let mut budget = meta.limits.group_bytes
     let mut work = grp.work
     let mut slots: List[u64] = list.with_capacity(meta.proj_count)
@@ -2780,7 +2780,7 @@ fn answer_fold_req[C: shareable + cross, A: cross](
     worker_id: u64,
     tx: Client[FoldPoolRes[C, A]],
     mut zr: DecodeReuse,
-) -> FoldPoolRes[C, A] waits {
+) -> FoldPoolRes[C, A] {
     match take req {
         FoldWhole(slot, take meta, take grp, take data, take ctx, fold) => {
             let m = unpack_read_meta(meta)
@@ -2827,7 +2827,7 @@ fn answer_fold_req[C: shareable + cross, A: cross](
                 ctx_sh,
                 fold_fn,
                 mut zr,
-                scoped fn(take acc: A) -> Result[(), Fault] waits {
+                scoped fn(take acc: A) -> Result[(), Fault] {
                     conn.send(tx, FoldPoolPart(pidx, 0u64, take acc)) ?=> |_| Decode
                     Ok(())
                 },
@@ -2871,7 +2871,7 @@ fn answer_fold_req[C: shareable + cross, A: cross](
                 mut budget,
                 mut work,
                 mut zr,
-                scoped fn(take acc: A) -> Result[(), Fault] waits {
+                scoped fn(take acc: A) -> Result[(), Fault] {
                     conn.send(tx, FoldPoolPart(pidx, sidx, take acc)) ?=> |_| Decode
                     Ok(())
                 },
@@ -2904,7 +2904,7 @@ fn answer_fold_req[C: shareable + cross, A: cross](
                 mut budget,
                 mut work,
                 mut zr,
-                scoped fn(take acc: A) -> Result[(), Fault] waits {
+                scoped fn(take acc: A) -> Result[(), Fault] {
                     conn.send(tx, FoldPoolPart(pidx, 0u64, take acc)) ?=> |_| Decode
                     Ok(())
                 },
@@ -2954,7 +2954,7 @@ fn answer_fold_req[C: shareable + cross, A: cross](
                 mut budget,
                 mut work,
                 mut zr,
-                scoped fn(take acc: A) -> Result[(), Fault] waits {
+                scoped fn(take acc: A) -> Result[(), Fault] {
                     conn.send(tx, FoldPoolPart(pidx, sidx, take acc)) ?=> |_| Decode
                     Ok(())
                 },
@@ -2976,7 +2976,7 @@ fn answer_fold_req[C: shareable + cross, A: cross](
     }
 }
 
-fn fold_pool_worker[C: shareable + cross, A: cross](take init: FoldPoolInit[C, A]) waits {
+fn fold_pool_worker[C: shareable + cross, A: cross](take init: FoldPoolInit[C, A]) {
     let FoldPoolInit(worker_id, workers, tx) = take init
     let Ok((take wtx, take rx)) = conn.new::[FoldPoolReq[C, A]](2, bytes PAR_CONN_BYTES) else {
         return
@@ -3015,7 +3015,7 @@ pub opaque type FoldPool[C: shareable + cross, A: cross] {
 pub fn open_fold_pool_parallel[C: shareable + cross, A: cross](
     tasks: Tasks,
     workers: u64,
-) -> Result[FoldPool[C, A], Fault] waits {
+) -> Result[FoldPool[C, A], Fault] {
     let (plan_workers, worker_budget) = choose_pool_plan(workers)
     if plan_workers <= 1 {
         return Ok(FoldPool(
@@ -3044,7 +3044,7 @@ pub fn open_fold_pool_parallel[C: shareable + cross, A: cross](
     }
     let worker_fn: fn(
         take FoldPoolInit[C, A],
-    ) -> () waits = fn(take winit: FoldPoolInit[C, A]) -> () waits {
+    ) -> () = fn(take winit: FoldPoolInit[C, A]) -> () {
         fold_pool_worker::[C, A](take winit)
     }
     let down_fn: fn(
@@ -3157,7 +3157,7 @@ pub fn open_fold_pool_parallel[C: shareable + cross, A: cross](
 }
 
 /// Shuts down a `FoldPool` cleanly and joins all worker units.
-pub fn close_fold_pool_parallel[C: shareable + cross, A: cross](take pool: FoldPool[C, A]) waits {
+pub fn close_fold_pool_parallel[C: shareable + cross, A: cross](take pool: FoldPool[C, A]) {
     let mut p = take pool
     list.clear(mut p.txs)
     p.rx = None
@@ -3293,7 +3293,7 @@ fn inflate_ranges[C: shareable + cross, A: cross](
     data: Shared[Bytes],
     take plan: FramePlan,
     mut zr: DecodeReuse,
-) -> Result[(), Fault] waits {
+) -> Result[(), Fault] {
     let ranges = split_weighted_ranges(plan.weights, list.len(pool.idle))
     let FramePlan(take headers, take frames, weights: _) = take plan
     let spans = shared.new(take frames)
@@ -3375,7 +3375,7 @@ fn fold_single_job[C: shareable + cross, A: cross](
     ctx: Shared[C],
     fold: fn(ColumnGroup, C) -> A,
     mut zr: DecodeReuse,
-) -> Result[List[A], Fault] waits {
+) -> Result[List[A], Fault] {
     let mut src = open_source(share_source(source), ctx, mut zr)
     if grp.all_pass
         && meta.proj_count == 1
@@ -3416,7 +3416,7 @@ fn fold_single_job[C: shareable + cross, A: cross](
         ctx,
         fold,
         mut zr,
-        scoped fn(take acc: A) -> Result[(), Fault] waits {
+        scoped fn(take acc: A) -> Result[(), Fault] {
             list.push(mut out, take acc)
             Ok(())
         },
@@ -3438,7 +3438,7 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
     fold: fn(ColumnGroup, C) -> A,
     source: FoldSource[C],
     span_idx: SpanIndex,
-) -> Result[List[A], Fault] waits {
+) -> Result[List[A], Fault] {
     let ng = list.len(p.groups)
     let proj_count = list.len(p.columns)
     let active = pool.workers
@@ -3896,7 +3896,7 @@ fn fold_groups_inline[C: shareable + cross, A: cross](
     span_idx: SpanIndex,
     ctx: Shared[C],
     fold: fn(ColumnGroup, C) -> A,
-) -> Result[List[A], Fault] waits {
+) -> Result[List[A], Fault] {
     let umeta = unpack_read_meta(meta)
     let mut zr = replace(mut pool.zr, new_decode_reuse())
     let mut out: List[A] = list.with_capacity(list.len(p.groups))
@@ -3913,7 +3913,7 @@ fn fold_groups_inline[C: shareable + cross, A: cross](
                 ctx,
                 fold,
                 mut zr,
-                scoped fn(take acc: A) -> Result[(), Fault] waits {
+                scoped fn(take acc: A) -> Result[(), Fault] {
                     list.push(mut out, take acc)
                     Ok(())
                 },
@@ -3943,7 +3943,7 @@ fn fold_groups[C: shareable + cross, A: cross](
     span_idx: SpanIndex,
     take ctx: C,
     fold: fn(ColumnGroup, C) -> A,
-) -> Result[List[A], Fault] waits {
+) -> Result[List[A], Fault] {
     let ctx_sh = shared.new(take ctx)
     if pool.workers <= 1 || pool.broken {
         fold_groups_inline(mut pool, f, p, meta, l, source, span_idx, ctx_sh, fold)
@@ -3966,7 +3966,7 @@ pub fn pool_fold_morsels_shared_parallel[C: shareable + cross, A: cross](
     l: Limits,
     take ctx: C,
     fold: fn(ColumnGroup, C) -> A,
-) -> Result[List[A], Fault] waits {
+) -> Result[List[A], Fault] {
     let ng = list.len(p.groups)
     if ng == 0 {
         return Ok(list.new())
@@ -3988,9 +3988,9 @@ pub fn pool_fold_morsels_io_parallel[C: shareable + cross, A: cross](
     p: Plan,
     l: Limits,
     take ctx: C,
-    load: fn(C, u64, u64, mut Bytes) -> Result[(), Fault] waits,
+    load: fn(C, u64, u64, mut Bytes) -> Result[(), Fault],
     fold: fn(ColumnGroup, C) -> A,
-) -> Result[List[A], Fault] waits {
+) -> Result[List[A], Fault] {
     if list.len(p.groups) == 0 {
         return Ok(list.new())
     }

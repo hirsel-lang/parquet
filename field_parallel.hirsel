@@ -36,7 +36,7 @@ fn fold_field_group[T: buildable, C, A](
 
 fn field_fold_worker[T: buildable, C: shareable + cross, A: cross](
     take input: FoldInit[T, C, A],
-) waits {
+) {
     let FoldInit(worker_id, workers, meta: m, data, ctx, init, step, tx) = take input
     let Ok((take wtx, take rx)) = conn.new::[Shared[GroupSpanRef]](1, bytes PAR_CONN_BYTES) else {
         return
@@ -85,7 +85,7 @@ fn field_fold_rows_parallel[T: buildable, C: shareable + cross, A: cross](
     take ctx: C,
     init: fn(u64, C) -> A,
     step: fn(mut A, T, C) -> (),
-) -> Result[List[A], Fault] waits {
+) -> Result[List[A], Fault] {
     if list.len(p.groups) == 0 {
         return Ok([])
     }
@@ -102,10 +102,10 @@ fn field_fold_rows_parallel[T: buildable, C: shareable + cross, A: cross](
         take ctx,
         init,
         step,
-        fn(take winit: FoldInit[T, C, A]) -> () waits {
+        fn(take winit: FoldInit[T, C, A]) -> () {
             field_fold_worker::[T, C, A](take winit)
         },
-        scoped fn(m: ReadMeta, idx: SpanIndex, c: C) -> Result[List[A], Fault] waits {
+        scoped fn(m: ReadMeta, idx: SpanIndex, c: C) -> Result[List[A], Fault] {
             let local = unpack_read_meta(m)
             let mut zr = new_decode_reuse()
             let mut out: List[A] = list.with_capacity(list.len(p.groups))
@@ -248,7 +248,7 @@ fn received_columns(m: ReadMeta, g: FieldGroup) -> List[ColBuf] {
     take cols
 }
 
-fn field_read_worker(take input: WireInit[FieldGroup]) waits {
+fn field_read_worker(take input: WireInit[FieldGroup]) {
     let WireInit(worker_id, workers, meta: m, data, tx) = take input
     let Ok((take wtx, take rx)) = conn.new::[Shared[GroupSpanRef]](1, bytes PAR_CONN_BYTES) else {
         return
@@ -284,8 +284,8 @@ fn field_read_rows_parallel[T: buildable](
     data: Bytes,
     spans: Spans,
     l: Limits,
-    emit: scoped fn(u64, take List[T]) -> Result[(), Fault] waits,
-) -> Result[(), Fault] waits {
+    emit: scoped fn(u64, take List[T]) -> Result[(), Fault],
+) -> Result[(), Fault] {
     if list.len(p.groups) == 0 {
         return Ok(())
     }
@@ -301,7 +301,7 @@ fn field_read_rows_parallel[T: buildable](
         l,
         m,
         field_read_worker,
-        scoped fn(group: u64, g: FieldGroup) -> Result[(), Fault] waits {
+        scoped fn(group: u64, g: FieldGroup) -> Result[(), Fault] {
             let d = Decoded(
                 cols: received_columns(m, g),
                 all_pass: g.all_pass,
@@ -343,7 +343,7 @@ fn field_read_all_rows_parallel[T: buildable](
     data: Bytes,
     spans: Spans,
     l: Limits,
-) -> Result[List[T], Fault] waits {
+) -> Result[List[T], Fault] {
     let mut out: List[T] = []
     field_read_rows_parallel(
         tasks,

@@ -691,7 +691,7 @@ fn check_byte_predicate(
     pred: Pred,
     keep: Bytes,
     groups: List[u64],
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut expected: List[u64] = list.new()
     for i in 0u64 .. list.len(classes) {
         if std.list.contains(keep, classes[i]) {
@@ -755,7 +755,7 @@ fn check_byte_predicate(
 }
 
 @test
-pub fn text_and_binary_predicates_share_unsigned_order(tasks: Tasks) -> Result[(), String] waits {
+pub fn text_and_binary_predicates_share_unsigned_order(tasks: Tasks) -> Result[(), String] {
     let (data, classes) = mixed_byte_columns()?
     let f = open(data, limits()) ?=> |_| "open byte columns"
     let all = plan(f, everything()) ?=> |_| "plan byte columns"

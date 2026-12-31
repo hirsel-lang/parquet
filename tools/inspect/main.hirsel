@@ -56,7 +56,7 @@ fn read_range(
     offset: u64,
     length: u64,
     mut buf: Bytes,
-) -> Result[(), parquet.Fault] waits {
+) -> Result[(), parquet.Fault] {
     let mut at = 0u64
     while at < length {
         let n = std.file.read_at(mut fd, offset + at, mut buf)
@@ -69,7 +69,7 @@ fn read_range(
     Ok(())
 }
 
-fn metadata(root: Dir, path: String) -> Result[(parquet.File, u64), String] waits {
+fn metadata(root: Dir, path: String) -> Result[(parquet.File, u64), String] {
     let mut fd = std.file.open(root, path, Read) ?=> |_| "cannot open file"
     let size = (std.file.stat(mut fd) ?=> |_| "cannot stat file").size
     let mut l = parquet.limits()
@@ -282,7 +282,7 @@ fn summary(files: u64, totals: Totals) -> String {
     std.json.finish_builder(take b)
 }
 
-pub fn main(argv: Args, root: Dir, out: Stdout) -> Result[(), String] waits {
+pub fn main(argv: Args, root: Dir, out: Stdout) -> Result[(), String] {
     let usage = "inspect [--groups] [--column NAME ...] [--] FILE.parquet ..."
     let mut paths: List[String] = list.new()
     let mut names: List[String] = list.new()

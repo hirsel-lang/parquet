@@ -73,7 +73,7 @@ fn t0a_fold_step(g: ColumnGroup, _ctx: u64) -> (u64, u64, i64, u64) {
 @test
 pub fn tier0a_span_index_and_zero_copy_staging_match_naive_oracle(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut rng = 0x51a7c0de12345678u64
 
     // 1. 220 randomized span-set trials (unsorted, adjacent, gapped, overlapping,
@@ -310,7 +310,7 @@ pub fn tier0a_span_index_and_zero_copy_staging_match_naive_oracle(
             p,
             limits(),
             0u64,
-            scoped fn(req: Spans) -> Result[Bytes, Fault] waits {
+            scoped fn(req: Spans) -> Result[Bytes, Fault] {
                 let mut out: Bytes = list.new()
                 for (off, ln) in req {
                     list.append(mut out, list.slice(file_bytes, off, off + ln))
@@ -432,7 +432,7 @@ fn t0b_verify_no_checksum_in_file(data: Bytes) -> Result[u64, String] {
 @test
 pub fn tier0b_zstd_decoder_reuse_and_checksum_free_frames_match_oneshot(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut rng = 0x257dc0de99887766u64
     let mut zr = new_decode_reuse()
     let mut out: Bytes = list.new()
@@ -648,7 +648,7 @@ pub fn tier0b_zstd_decoder_reuse_and_checksum_free_frames_match_oneshot(
             b_par,
             [],
             limits(),
-            scoped fn(take b: Batch) -> Result[(), Fault] waits {
+            scoped fn(take b: Batch) -> Result[(), Fault] {
                 list.push(mut got_par, take b)
                 Ok(())
             },
@@ -997,7 +997,7 @@ fn check_query_against_oracle(
     all_rows: List[List[Cell]],
     q: Query,
     label: String,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     // 1. Compute reference answer via naive unpruned full-table scan.
     let mut proj_idx: List[u64] = list.new()
     match q.columns {
@@ -1051,7 +1051,7 @@ fn check_query_against_oracle(
         data,
         [],
         limits(),
-        scoped fn(take b: Batch) -> Result[(), Fault] waits {
+        scoped fn(take b: Batch) -> Result[(), Fault] {
             list.push(mut par_batches, take b)
             Ok(())
         },
@@ -1713,7 +1713,7 @@ fn gen_random_atom(mut rng: u64) -> Pred {
 @test
 pub fn tier0c_late_materialization_and_pruning_match_naive_full_decode_oracle(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut rng = 0xc0decafe00112233u64
 
     // 1. Verify ColumnIndex + OffsetIndex + V1 DataPageHeader.statistics pruning.

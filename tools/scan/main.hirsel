@@ -219,7 +219,7 @@ fn positive(argv: Args, idx: u64) -> Result[u64, String] {
     Ok(n)
 }
 
-pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), String] waits {
+pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), String] {
     let usage =
         "scan WORKERS FILES SAMPLES CASE all|project|strings [agg|views|compact [GROUP_ROWS]]"
     if args.len(argv) < 5 || args.len(argv) > 7 {
@@ -286,7 +286,7 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), S
             q,
             parquet.limits(),
             mode,
-            scoped fn(i: u64) -> Result[(u64, u64), parquet.Fault] waits {
+            scoped fn(i: u64) -> Result[(u64, u64), parquet.Fault] {
                 Ok((i, list.len(corpus[i])))
             },
             scoped fn(
@@ -294,14 +294,14 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), S
                 at: u64,
                 length: u64,
                 mut buf: Bytes,
-            ) -> Result[(), parquet.Fault] waits {
+            ) -> Result[(), parquet.Fault] {
                 let t = host.mono_ns(clock)
                 list.append(mut buf, list.slice(corpus[i], at, at + length))
                 load_ns += host.mono_ns(clock) - t
                 Ok(())
             },
             aggregate,
-            scoped fn(file: u64, group: u64, take part: Totals) -> Result[(), parquet.Fault] waits {
+            scoped fn(file: u64, group: u64, take part: Totals) -> Result[(), parquet.Fault] {
                 let t = host.mono_ns(clock)
                 if let Some((i, j)) = previous {
                     if file < i || (file == i && group <= j) {

@@ -12,9 +12,9 @@ pub type ScanStats: plain + cross {
 fn read_scan_spans[H](
     mut h: H,
     ranges: Spans,
-    load: scoped fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault] waits,
+    load: scoped fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault],
     mut out: Bytes,
-) -> Result[(), Fault] waits {
+) -> Result[(), Fault] {
     let mut total = 0u64
     for (_, length) in ranges {
         total += length
@@ -50,8 +50,8 @@ pub fn open_io[H](
     mut h: H,
     size: u64,
     l: Limits,
-    load: scoped fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault] waits,
-) -> Result[(File, u64), Fault] waits {
+    load: scoped fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault],
+) -> Result[(File, u64), Fault] {
     let mut data: Bytes = list.new()
     let mut spans: Spans = list.new()
     loop {
@@ -86,9 +86,9 @@ fn next_scan_group[H](
     files: u64,
     q: Query,
     l: Limits,
-    open_file: scoped fn(u64) -> Result[(H, u64), Fault] waits,
-    load: scoped fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault] waits,
-) -> Result[Option[ScanGroup], Fault] waits {
+    open_file: scoped fn(u64) -> Result[(H, u64), Fault],
+    load: scoped fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault],
+) -> Result[Option[ScanGroup], Fault] {
     loop {
         if let Some(mut file) = current {
             let n = file.next_group
@@ -162,11 +162,11 @@ pub fn scan_files_parallel[H, C: shareable + cross, A: cross](
     query: Query,
     l: Limits,
     take ctx: C,
-    open_file: scoped fn(u64) -> Result[(H, u64), Fault] waits,
-    load: scoped fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault] waits,
+    open_file: scoped fn(u64) -> Result[(H, u64), Fault],
+    load: scoped fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault],
     fold: fn(ColumnGroup, C) -> A,
-    merge: scoped fn(u64, u64, take A) -> Result[(), Fault] waits,
-) -> Result[ScanStats, Fault] waits {
+    merge: scoped fn(u64, u64, take A) -> Result[(), Fault],
+) -> Result[ScanStats, Fault] {
     let mut stats = ScanStats(files: 0, groups: 0, skipped: 0, bytes_read: 0, workers: 0)
     if files == 0 {
         return Ok(stats)
@@ -179,7 +179,7 @@ pub fn scan_files_parallel[H, C: shareable + cross, A: cross](
         workers,
         shared.new(take empty),
         take ctx,
-        scoped fn() -> Result[Option[ScanGroup], Fault] waits {
+        scoped fn() -> Result[Option[ScanGroup], Fault] {
             next_scan_group(mut current, mut schema, mut stats, files, query, l, open_file, load)
         },
         fold,
@@ -194,10 +194,10 @@ fn fold_ordered[C: shareable + cross, A: cross](
     workers: u64,
     data: Shared[Bytes],
     take ctx: C,
-    next: scoped fn() -> Result[Option[ScanGroup], Fault] waits,
+    next: scoped fn() -> Result[Option[ScanGroup], Fault],
     fold: fn(ColumnGroup, C) -> A,
-    emit: scoped fn(u64, u64, take A) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    emit: scoped fn(u64, u64, take A) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     if workers > 1 {
         let pool = open_fold_pool_parallel::[C, A](tasks, workers)?
         if pool.workers > 1 {
@@ -231,10 +231,10 @@ fn parallel_ordered[C: shareable + cross, A: cross](
     pool: FoldPool[C, A],
     data: Shared[Bytes],
     ctx: Shared[C],
-    next: scoped fn() -> Result[Option[ScanGroup], Fault] waits,
+    next: scoped fn() -> Result[Option[ScanGroup], Fault],
     fold: fn(ColumnGroup, C) -> A,
-    emit: scoped fn(u64, u64, take A) -> Result[(), Fault] waits,
-) -> Result[(), Fault] waits {
+    emit: scoped fn(u64, u64, take A) -> Result[(), Fault],
+) -> Result[(), Fault] {
     let Some(rx) = pool.rx else {
         return Error(Decode)
     }

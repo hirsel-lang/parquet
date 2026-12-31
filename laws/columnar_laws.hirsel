@@ -292,7 +292,7 @@ fn fill_col_group_fail_on_2(
 @test
 pub fn columnar_write_all_types_bit_identical_to_row_writer(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let total_rows = 410u64
     let group_rows = 130u64
     let groups = 4u64
@@ -376,7 +376,7 @@ pub fn columnar_write_all_types_bit_identical_to_row_writer(
 @test
 pub fn columnar_write_high_cardinality_plain_and_empty_bit_identical(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     // 1,200 rows in 2 groups of 650 (> 512 dict bailout) exercises the direct
     // PLAIN fast paths for i64/f64/i32/f32 and masked var-len PLAIN + dict.
     let cols_schema: List[
@@ -510,7 +510,7 @@ pub fn columnar_write_high_cardinality_plain_and_empty_bit_identical(
 }
 
 @test
-pub fn columnar_validation_and_error_propagation(tasks: Tasks) -> Result[(), String] waits {
+pub fn columnar_validation_and_error_propagation(tasks: Tasks) -> Result[(), String] {
     let schema2: List[
         Column,
     ] = [
@@ -943,7 +943,7 @@ fn merge_col_fold(parts: List[ColFoldSum]) -> ColFoldSum {
 @test
 pub fn columnar_fold_reads_match_row_reads_full_proj_and_pred(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let data = serial_par_bytes(500, 64, Zstd(3), list.new())?
     let f = open(data, limits()) ?=> |_| "open"
     let rd: Reader[ParRow] = reader(f, Exact) ?=> |_| "reader"
@@ -1323,7 +1323,7 @@ fn fold_wide_dict_group(g: ColumnGroup, _ctx: u64) -> WideDictFold {
 @test
 pub fn wide_dictionary_width_16_roundtrips_serial_and_parallel(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let group_rows = 120000u64
     let total_rows = 120100u64
     let groups = 2u64
@@ -1552,7 +1552,7 @@ fn fold_big_plain_sum(cg: ColumnGroup, _ctx: u64) -> (u64, u64) {
 @test
 pub fn large_uncompressed_and_wide_parallel_writes_match_serial(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     // 1. Multi-MB (> 4 MiB) uncompressed row groups in both write_columns_parallel
     // and write_column_groups_parallel at w=4: 4 groups x 8 cols x 66,000 f64 =
     // ~4.22 MiB per group (~16.9 MiB total), exercising direct large-group emit
@@ -1751,7 +1751,7 @@ fn string_contains_bytes(hay: String, needle: Bytes) -> bool {
 @test
 pub fn parallel_worker_death_never_deadlocks_and_reports_cause(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     // 1. Worker panic in write_column_groups_parallel (w=4, 8 groups, group 2 fails):
     // surviving workers stay blocked in conn.receive, coordinator MUST wake via
     // supervisor Down message and return Shape("worker failed: ..."), never hang or Decode.

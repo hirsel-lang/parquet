@@ -559,7 +559,7 @@ fn expected_cells(text: String, column: String) -> Option[List[String]] {
 }
 
 // The differences between one file and its expected cells.
-fn check_data_file(d: Dir, name: String, rows: List[Refusal], mut wrong: List[String]) waits {
+fn check_data_file(d: Dir, name: String, rows: List[Refusal], mut wrong: List[String]) {
     let mut data: Bytes = list.new()
     let mut raw: Bytes = list.new()
     let stored = std.file.read(d, mut data, "\(DATA_ROOT)\(name)")
@@ -615,7 +615,7 @@ fn check_data_file(d: Dir, name: String, rows: List[Refusal], mut wrong: List[St
 }
 
 @test
-pub fn parquet_testing_data(suite: Dir) -> Result[(), String] waits {
+pub fn parquet_testing_data(suite: Dir) -> Result[(), String] {
     let rows = data_refusals()
     let mut names: List[String] = list.new()
     let mut w = std.dir.walk(suite, Some("parquet-testing/data"))
@@ -716,7 +716,7 @@ fn check_damage(name: String, data: Bytes, mut wrong: List[String]) {
 }
 
 @test
-pub fn damaged_files_read_alike_or_are_refused(suite: Dir) -> Result[(), String] waits {
+pub fn damaged_files_read_alike_or_are_refused(suite: Dir) -> Result[(), String] {
     let mut wrong: List[String] = list.new()
     for name in [
         "concatenated_gzip_members.parquet",

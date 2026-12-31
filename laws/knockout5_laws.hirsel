@@ -2069,7 +2069,7 @@ fn k5_load_from_bytes(src: Bytes, spans: Spans) -> Result[Bytes, Fault] {
 
 // `out` must have room for the range and no more, so that a load that fills the buffer stops
 // at its end.
-fn k5_load_range(src: Bytes, at: u64, length: u64, mut out: Bytes) -> Result[(), Fault] waits {
+fn k5_load_range(src: Bytes, at: u64, length: u64, mut out: Bytes) -> Result[(), Fault] {
     if at > list.len(src) || length > list.len(src) - at {
         return Error(MissingRange(at, length))
     }
@@ -2080,7 +2080,7 @@ fn k5_load_range(src: Bytes, at: u64, length: u64, mut out: Bytes) -> Result[(),
     Ok(())
 }
 
-fn k5_load_short(src: Bytes, at: u64, length: u64, mut out: Bytes) -> Result[(), Fault] waits {
+fn k5_load_short(src: Bytes, at: u64, length: u64, mut out: Bytes) -> Result[(), Fault] {
     k5_load_range(src, at, length, mut out)?
     let _ = list.pop(mut out)
     Ok(())
@@ -2244,7 +2244,7 @@ fn mixed_pages_validate_only_live_ids_against_the_original_dictionary() -> Resul
 @test
 fn disjoint_projection_reads_single_spans_in_projection_order(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     // Enough rows that a chunk is loaded in several ranges: the integers have more distinct
     // values than a dictionary holds, and the doubles 16.
     let rows = 280000u64
@@ -2315,7 +2315,7 @@ fn disjoint_projection_reads_single_spans_in_projection_order(
 @test
 fn a_returned_pool_call_leaves_none_of_its_arguments_held(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let (take schema, take cols) = k5_make_wide_table(800, 64)
     let data = write_columns(clone(schema), Uncompressed, 64, [], cols) ?=> |_| "write"
     let f = open(data, limits()) ?=> |_| "open"
@@ -2349,7 +2349,7 @@ fn a_returned_pool_call_leaves_none_of_its_arguments_held(
     let mut writes = open_parquet_pool_parallel(tasks, 4) ?=> |_| "open writes"
     for round in 0u64 .. 60 {
         let free = probe_available_bytes()
-        let none = scoped fn(_: Bytes) -> Result[(), Fault] waits {
+        let none = scoped fn(_: Bytes) -> Result[(), Fault] {
             Ok(())
         }
         let got = if round % 3 == 2 {
@@ -2382,7 +2382,7 @@ fn a_returned_pool_call_leaves_none_of_its_arguments_held(
 }
 
 @test
-fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[(), String] waits {
+fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[(), String] {
     // Regime A: Multi-RG (10 RGs x 8 cols)
     // Regime B: Few-RG wide-column (2 RGs x 32 cols, > 400 KiB per RG -> forces intra-RG sharding!)
     let (schema_a, cols_a) = k5_make_wide_table(8u64, 2500u64)
@@ -2506,7 +2506,7 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             Uncompressed,
             250u64,
             list.new(),
-            scoped fn(take ch: Shared[Bytes]) -> Result[(), Fault] waits {
+            scoped fn(take ch: Shared[Bytes]) -> Result[(), Fault] {
                 list.append(mut got_a, ch)
                 Ok(())
             },
@@ -2524,7 +2524,7 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             Uncompressed,
             2000u64,
             list.new(),
-            scoped fn(take ch: Shared[Bytes]) -> Result[(), Fault] waits {
+            scoped fn(take ch: Shared[Bytes]) -> Result[(), Fault] {
                 list.append(mut got_b_plain, ch)
                 Ok(())
             },
@@ -2542,7 +2542,7 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             Zstd(3),
             2000u64,
             list.new(),
-            scoped fn(ch: Bytes) -> Result[(), Fault] waits {
+            scoped fn(ch: Bytes) -> Result[(), Fault] {
                 list.append(mut got_b_zstd, ch)
                 Ok(())
             },
@@ -2563,7 +2563,7 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             Zstd(3),
             list.new(),
             limits(),
-            scoped fn(ch: Bytes) -> Result[(), Fault] waits {
+            scoped fn(ch: Bytes) -> Result[(), Fault] {
                 list.append(mut got_tc_sh, ch)
                 Ok(())
             },
@@ -2582,10 +2582,10 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             Zstd(3),
             list.new(),
             limits(),
-            scoped fn(spans: Spans) -> Result[Bytes, Fault] waits {
+            scoped fn(spans: Spans) -> Result[Bytes, Fault] {
                 k5_load_from_bytes(serial_b_plain, spans)
             },
-            scoped fn(take ch: Shared[Bytes]) -> Result[(), Fault] waits {
+            scoped fn(take ch: Shared[Bytes]) -> Result[(), Fault] {
                 list.append(mut got_tc_io, ch)
                 Ok(())
             },
@@ -2604,10 +2604,10 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             Zstd(3),
             list.new(),
             limits(),
-            scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
+            scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] {
                 k5_load_batch_from_bytes(serial_b_plain, batches)
             },
-            scoped fn(take ch: Shared[Bytes]) -> Result[(), Fault] waits {
+            scoped fn(take ch: Shared[Bytes]) -> Result[(), Fault] {
                 list.append(mut got_tc_bio, ch)
                 Ok(())
             },
@@ -2626,10 +2626,10 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             Uncompressed,
             list.new(),
             limits(),
-            scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
+            scoped fn(batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] {
                 k5_load_batch_from_bytes(serial_b_plain, batches)
             },
-            scoped fn(take ch: Shared[Bytes]) -> Result[(), Fault] waits {
+            scoped fn(take ch: Shared[Bytes]) -> Result[(), Fault] {
                 list.append(mut got_tc_bio_pred, ch)
                 Ok(())
             },
@@ -2648,10 +2648,10 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             Uncompressed,
             list.new(),
             limits(),
-            scoped fn(_batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] waits {
+            scoped fn(_batches: List[Spans]) -> Result[List[Shared[Bytes]], Fault] {
                 Ok(list.new())
             },
-            scoped fn(take _ch: Shared[Bytes]) -> Result[(), Fault] waits {
+            scoped fn(take _ch: Shared[Bytes]) -> Result[(), Fault] {
                 Ok(())
             },
         ) {
@@ -2691,7 +2691,7 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             Uncompressed,
             list.new(),
             limits(),
-            scoped fn(ch: Bytes) -> Result[(), Fault] waits {
+            scoped fn(ch: Bytes) -> Result[(), Fault] {
                 list.append(mut got_tc_pred, ch)
                 Ok(())
             },
@@ -2713,7 +2713,7 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             Uncompressed,
             list.new(),
             tight,
-            scoped fn(_ch: Bytes) -> Result[(), Fault] waits {
+            scoped fn(_ch: Bytes) -> Result[(), Fault] {
                 Ok(())
             },
         ) {
@@ -2751,7 +2751,7 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             Uncompressed,
             250u64,
             list.new(),
-            scoped fn(ch: Bytes) -> Result[(), Fault] waits {
+            scoped fn(ch: Bytes) -> Result[(), Fault] {
                 list.append(mut after_err, ch)
                 Ok(())
             },
@@ -3157,7 +3157,7 @@ fn checked_runs_sparse_sums_and_compressed_mixed_pages() -> Result[(), String] {
 @test
 fn batch_boundaries_dictionary_reuse_and_ordered_emission(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut table = small_table()
     let stamp = next_generation(mut table)
     table.slots[65535] = stamp | 123u32
@@ -3239,7 +3239,7 @@ fn batch_boundaries_dictionary_reuse_and_ordered_emission(
             Zstd(3),
             16384,
             [],
-            scoped fn(take payload: Shared[Bytes]) -> Result[(), Fault] waits {
+            scoped fn(take payload: Shared[Bytes]) -> Result[(), Fault] {
                 list.append(mut actual, payload)
                 Ok(())
             },
@@ -3267,7 +3267,7 @@ fn skewed_payload_sum(g: ColumnGroup, _file: Bytes) -> (u64, u64) {
 }
 
 @test
-fn skewed_compressed_frames_preserve_order_and_limits(tasks: Tasks) -> Result[(), String] waits {
+fn skewed_compressed_frames_preserve_order_and_limits(tasks: Tasks) -> Result[(), String] {
     let schema = Column(name: "payload", kind: Blob, nullable: true)
     let mut w = writer([clone(schema)], Zstd(3), 65536) ?=> |_| "writer"
     let mut buf: Bytes = list.new()

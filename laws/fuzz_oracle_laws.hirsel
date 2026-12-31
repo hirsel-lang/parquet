@@ -2302,7 +2302,7 @@ pub fn multitype_roundtrip_differential_oracle(tasks: Tasks) -> Result[(), Strin
                 row_bytes,
                 [],
                 l,
-                fn(take b: Batch) -> Result[(), Fault] waits {
+                fn(take b: Batch) -> Result[(), Fault] {
                     for r in 0u64 .. b.rows {
                         for c in 0u64 .. ncols {
                             if !same_cell(b.columns[c][r], col_cells[c][par_row_idx]) {
@@ -2694,7 +2694,7 @@ pub fn randomized_filter_pushdown_differential_oracle(tasks: Tasks) -> Result[()
                 data,
                 [],
                 l,
-                fn(take b: Batch) -> Result[(), Fault] waits {
+                fn(take b: Batch) -> Result[(), Fault] {
                     for r in 0u64 .. b.rows {
                         if pr >= list.len(want) {
                             return Error(corrupt("parallel extra rows"))

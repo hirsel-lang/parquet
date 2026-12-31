@@ -3,7 +3,7 @@ fn load_file_range(
     offset: u64,
     length: u64,
     mut out: Bytes,
-) -> Result[(), Fault] waits {
+) -> Result[(), Fault] {
     if list.capacity(out) - list.len(out) != length {
         return Error(Shape("wrong range room"))
     }
@@ -34,7 +34,7 @@ fn scan_apache_rows(g: ColumnGroup, _ctx: u64) -> List[(i64, u8)] {
 }
 
 @test
-pub fn scan_files_matches_apache_corpus(tasks: Tasks, suite: Dir) -> Result[(), String] waits {
+pub fn scan_files_matches_apache_corpus(tasks: Tasks, suite: Dir) -> Result[(), String] {
     let names: List[
         String,
     ] = ["alltypes_plain.parquet", "alltypes_dictionary.parquet", "alltypes_plain.snappy.parquet"]
@@ -50,7 +50,7 @@ pub fn scan_files_matches_apache_corpus(tasks: Tasks, suite: Dir) -> Result[(), 
             q,
             limits(),
             0u64,
-            scoped fn(i: u64) -> Result[(HostFile, u64), Fault] waits {
+            scoped fn(i: u64) -> Result[(HostFile, u64), Fault] {
                 let mut fd = std.file.open(suite, "\(DATA_ROOT)\(names[i])", Read) ?=> |_| Truncated
                 let size = (std.file.stat(mut fd) ?=> |_| Truncated).size
                 Ok((take fd, size))
@@ -61,7 +61,7 @@ pub fn scan_files_matches_apache_corpus(tasks: Tasks, suite: Dir) -> Result[(), 
                 file: u64,
                 group: u64,
                 take rows: List[(i64, u8)],
-            ) -> Result[(), Fault] waits {
+            ) -> Result[(), Fault] {
                 if file != seen || group != 0 {
                     return Error(Shape("wrong file order"))
                 }
@@ -205,7 +205,7 @@ fn scan_metadata_size(data: Bytes) -> u64 {
 }
 
 @test
-pub fn scan_files_skips_middle_groups_and_whole_files(tasks: Tasks) -> Result[(), String] waits {
+pub fn scan_files_skips_middle_groups_and_whole_files(tasks: Tasks) -> Result[(), String] {
     let hit = scan_edges(2, true, 64)?
     let miss = scan_edges(2, false, 64)?
     let f = open(hit, limits()) ?=> |_| "read hit fixture"
@@ -232,7 +232,7 @@ pub fn scan_files_skips_middle_groups_and_whole_files(tasks: Tasks) -> Result[()
             q,
             limits(),
             0u64,
-            scoped fn(i: u64) -> Result[(u64, u64), Fault] waits {
+            scoped fn(i: u64) -> Result[(u64, u64), Fault] {
                 Ok((
                     i,
                     if i == 1 {
@@ -242,7 +242,7 @@ pub fn scan_files_skips_middle_groups_and_whole_files(tasks: Tasks) -> Result[()
                     },
                 ))
             },
-            scoped fn(mut i: u64, at: u64, len: u64, mut out: Bytes) -> Result[(), Fault] waits {
+            scoped fn(mut i: u64, at: u64, len: u64, mut out: Bytes) -> Result[(), Fault] {
                 fetched += len
                 if i == 1 {
                     if at >= 4 && at < list.len(miss) - scan_metadata_size(miss) + 4 {
@@ -263,7 +263,7 @@ pub fn scan_files_skips_middle_groups_and_whole_files(tasks: Tasks) -> Result[()
                 k5_load_range(hit, at, len, mut out)
             },
             scan_edge_value,
-            scoped fn(i: u64, j: u64, take v: i64) -> Result[(), Fault] waits {
+            scoped fn(i: u64, j: u64, take v: i64) -> Result[(), Fault] {
                 list.push(mut got, (i, j, v))
                 Ok(())
             },
@@ -297,7 +297,7 @@ fn scan_sum(g: ColumnGroup, _ctx: u64) -> i64 {
 @test
 pub fn scan_files_limits_read_ahead_and_releases_workers_on_error(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let source = scan_edges(12, true, 64)?
     let other = scan_edges(12, true, 32)?
     let q = Query(columns: Some(["value"]), groups: None, filter: None)
@@ -324,7 +324,7 @@ pub fn scan_files_limits_read_ahead_and_releases_workers_on_error(
                 q,
                 l,
                 0u64,
-                scoped fn(i: u64) -> Result[(u64, u64), Fault] waits {
+                scoped fn(i: u64) -> Result[(u64, u64), Fault] {
                     opened += 1
                     if i == 2 && trial == OpenFailed {
                         return Error(Shape("open refused"))
@@ -343,7 +343,7 @@ pub fn scan_files_limits_read_ahead_and_releases_workers_on_error(
                     at: u64,
                     len: u64,
                     mut out: Bytes,
-                ) -> Result[(), Fault] waits {
+                ) -> Result[(), Fault] {
                     if trial == ShortLoad && i == 2 {
                         return k5_load_short(source, at, len, mut out)
                     }
@@ -353,7 +353,7 @@ pub fn scan_files_limits_read_ahead_and_releases_workers_on_error(
                     k5_load_range(source, at, len, mut out)
                 },
                 scan_sum,
-                scoped fn(i: u64, j: u64, take sum: i64) -> Result[(), Fault] waits {
+                scoped fn(i: u64, j: u64, take sum: i64) -> Result[(), Fault] {
                     if i != merged || j != 0 || sum != 11165 {
                         return Error(Shape("bad ordered sum"))
                     }
@@ -441,7 +441,7 @@ fn scan_shared_payload(g: ColumnGroup, n: u64) -> Shared[Bytes] {
 @test
 pub fn folds_transfer_large_shared_results_and_retain_them_after_close(
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let source = scan_edges(2, true, 64)?
     let f = open(source, limits()) ?=> |_| "cannot open scan fixture"
     let q = Query(columns: Some(["value"]), groups: None, filter: None)
@@ -474,7 +474,7 @@ pub fn folds_transfer_large_shared_results_and_retain_them_after_close(
         q,
         limits(),
         1048576u64,
-        scoped fn(i: u64) -> Result[(u64, u64), Fault] waits {
+        scoped fn(i: u64) -> Result[(u64, u64), Fault] {
             Ok((i, list.len(source)))
         },
         scoped fn(
@@ -482,11 +482,11 @@ pub fn folds_transfer_large_shared_results_and_retain_them_after_close(
             offset: u64,
             length: u64,
             mut out: Bytes,
-        ) -> Result[(), Fault] waits {
+        ) -> Result[(), Fault] {
             k5_load_range(source, offset, length, mut out)
         },
         scan_shared_payload,
-        scoped fn(file: u64, group: u64, take part: Shared[Bytes]) -> Result[(), Fault] waits {
+        scoped fn(file: u64, group: u64, take part: Shared[Bytes]) -> Result[(), Fault] {
             if file * 6 + group != list.len(parts) {
                 return Error(Shape("wrong shared result order"))
             }

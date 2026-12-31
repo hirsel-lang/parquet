@@ -134,7 +134,7 @@ fn read_mapped_cells(data: Bytes, skip: Option[String]) -> Result[List[List[Cell
     Ok(out)
 }
 
-fn check_bad_row(d: Dir, r: BadRow) -> Result[(), String] waits {
+fn check_bad_row(d: Dir, r: BadRow) -> Result[(), String] {
     let mut path = string.from(BAD_ROOT)
     string.push(mut path, r.path)
     let mut data: Bytes = list.new()
@@ -235,7 +235,7 @@ fn check_bad_row(d: Dir, r: BadRow) -> Result[(), String] waits {
 }
 
 // Every vendored .parquet file has exactly one row.
-fn bad_covered(d: Dir, rows: List[BadRow]) -> Result[(), String] waits {
+fn bad_covered(d: Dir, rows: List[BadRow]) -> Result[(), String] {
     let mut seen: u64 = 0
     let mut w = std.dir.walk(d, Some("parquet-testing/bad_data"))
     loop {
@@ -269,7 +269,7 @@ fn bad_covered(d: Dir, rows: List[BadRow]) -> Result[(), String] waits {
 }
 
 @test
-pub fn parquet_testing_bad_data(suite: Dir) -> Result[(), String] waits {
+pub fn parquet_testing_bad_data(suite: Dir) -> Result[(), String] {
     let rows = bad_data_rows()
     bad_covered(suite, rows)?
     for r in rows {

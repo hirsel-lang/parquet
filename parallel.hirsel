@@ -303,12 +303,12 @@ type SupervisedInit[X: cross, R: cross]: send {
     worker_id: u64,
     worker_budget: u64,
     init: X,
-    worker: fn(take X) -> () waits,
+    worker: fn(take X) -> (),
     tx: Client[R],
     make_down: fn(u64, take Option[FaultMsg]) -> R,
 }
 
-fn run_supervised_worker[X: cross, R: cross](take sup: SupervisedInit[X, R]) waits {
+fn run_supervised_worker[X: cross, R: cross](take sup: SupervisedInit[X, R]) {
     let SupervisedInit(tasks, worker_id, worker_budget, init, worker, tx, make_down) = take sup
     let opt = match task.try_spawn_unit(tasks, bytes worker_budget, take init, worker) {
         Ok(take h) => match task.join(take h) {
@@ -339,13 +339,13 @@ fn spawn_supervised_adaptive[X: cross, R: cross](
     desired: u64,
     worker_id: u64,
     take init: X,
-    worker: fn(take X) -> () waits,
+    worker: fn(take X) -> (),
     take tx: Client[R],
     make_down: fn(u64, take Option[FaultMsg]) -> R,
 ) -> Option[(Task[()], u64)] {
     let runner: fn(
         take SupervisedInit[X, R],
-    ) -> () waits = fn(take sup: SupervisedInit[X, R]) -> () waits {
+    ) -> () = fn(take sup: SupervisedInit[X, R]) -> () {
         run_supervised_worker::[X, R](take sup)
     }
     let sup = SupervisedInit(
@@ -377,7 +377,7 @@ fn spawn_supervised_adaptive[X: cross, R: cross](
     }
 }
 
-fn send_u64_to_worker(txs: List[Option[Client[u64]]], w: u64, v: u64) -> u8 waits {
+fn send_u64_to_worker(txs: List[Option[Client[u64]]], w: u64, v: u64) -> u8 {
     match txs[w] {
         Some(wtx) => match conn.send(wtx, v) {
             Ok(()) => 0u8,
@@ -391,7 +391,7 @@ fn send_group_to_worker(
     txs: List[Option[Client[Shared[GroupSpanRef]]]],
     w: u64,
     take gsh: Shared[GroupSpanRef],
-) -> u8 waits {
+) -> u8 {
     match txs[w] {
         Some(wtx) => match conn.send(wtx, take gsh) {
             Ok(()) => 0u8,
@@ -577,7 +577,7 @@ fn make_field_write_down(w: u64, take opt: Option[FaultMsg]) -> FieldWriteRes {
     FieldWriteDown(w, take opt)
 }
 
-fn drain_field_write_down(rx: Inbox[FieldWriteRes], target_w: u64) -> Fault waits {
+fn drain_field_write_down(rx: Inbox[FieldWriteRes], target_w: u64) -> Fault {
     loop {
         match conn.receive(rx) {
             Ok(FieldWriteDown(w, take opt)) => {
@@ -593,7 +593,7 @@ fn drain_field_write_down(rx: Inbox[FieldWriteRes], target_w: u64) -> Fault wait
     }
 }
 
-fn field_write_worker[T: readable, C: shareable + cross](take init: FieldWriteInit[T, C]) waits {
+fn field_write_worker[T: readable, C: shareable + cross](take init: FieldWriteInit[T, C]) {
     let FieldWriteInit(worker_id, compression, group_rows, ctx, fill, tx) = take init
     let Ok((take wtx, take rx)) = conn.new::[u64](1, bytes 1024) else {
         return
@@ -674,8 +674,8 @@ fn write_groups_serial[T: readable, C: shareable + cross](
     notes: List[(String, String)],
     ctx: C,
     fill: fn(u64, C, scoped fn(T) -> Result[(), Fault]) -> Result[(), Fault],
-    emit: scoped fn(Bytes) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    emit: scoped fn(Bytes) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     let mut t = table::[T](compression, group_rows)?
     for (k, v) in notes {
         note(mut t.writer, clone(k), clone(v))
@@ -717,8 +717,8 @@ pub fn write_groups_parallel[T: readable, C: shareable + cross](
     notes: List[(String, String)],
     take ctx: C,
     fill: fn(u64, C, scoped fn(T) -> Result[(), Fault]) -> Result[(), Fault],
-    emit: scoped fn(Bytes) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    emit: scoped fn(Bytes) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     let layout = field_layout::[T]()?
     let cols = leaf_columns(layout.leaves)
     if list.len(cols) == 0 {
@@ -743,7 +743,7 @@ pub fn write_groups_parallel[T: readable, C: shareable + cross](
     let comp_code = pack_compression(compression)
     let worker_fn: fn(
         take FieldWriteInit[T, C],
-    ) -> () waits = fn(take init: FieldWriteInit[T, C]) -> () waits {
+    ) -> () = fn(take init: FieldWriteInit[T, C]) -> () {
         field_write_worker::[T, C](take init)
     }
     let mut watchers: List[Task[()]] = list.with_capacity(plan_workers)
@@ -1137,7 +1137,7 @@ fn col_write_down_message(opt: Option[FaultMsg]) -> String {
     }
 }
 
-fn abort_parallel_writer(mut w: ParallelWriter, take msg: String) waits {
+fn abort_parallel_writer(mut w: ParallelWriter, take msg: String) {
     list.clear(mut w.txs)
     w.rx = None
     let handles = replace(mut w.handles, list.new())
@@ -1269,7 +1269,7 @@ fn unpack_col_schema(p: ColSchemaPack) -> List[Column] {
     take out
 }
 
-fn col_write_worker(take init: ColWriteInit) waits {
+fn col_write_worker(take init: ColWriteInit) {
     let ColWriteInit(worker_id, chan_cap, schema, tx) = take init
     let columns = unpack_col_schema(schema)
     let chan_bytes = order.max(PAR_CONN_BYTES, chan_cap * 512u64)
@@ -1352,7 +1352,7 @@ pub fn writer_parallel(
     compression: Compression,
     group_rows: u64,
     workers: u64,
-) -> Result[ParallelWriter, Error] waits {
+) -> Result[ParallelWriter, Error] {
     let count = list.len(columns)
     if count == 0 {
         return Error(NoColumns)
@@ -1632,7 +1632,7 @@ fn poll_parallel_writer(mut w: ParallelWriter) {
     drain_ready_parallel_writer(mut w)
 }
 
-fn wait_one_parallel_writer(mut w: ParallelWriter) waits {
+fn wait_one_parallel_writer(mut w: ParallelWriter) {
     let num_cols = list.len(w.columns)
     let mut err_msg: Option[String] = None
     {
@@ -1665,7 +1665,7 @@ fn wait_one_parallel_writer(mut w: ParallelWriter) waits {
     poll_parallel_writer(mut w)
 }
 
-fn submit_group_parallel(mut w: ParallelWriter) waits {
+fn submit_group_parallel(mut w: ParallelWriter) {
     if w.pending_rows == 0 {
         return
     }
@@ -1697,7 +1697,7 @@ fn submit_group_parallel(mut w: ParallelWriter) waits {
     w.pending_bytes = 0
 }
 
-fn advance_cursor_parallel(mut w: ParallelWriter, n: u64) waits {
+fn advance_cursor_parallel(mut w: ParallelWriter, n: u64) {
     w.pending_bytes += n
     w.cursor += 1
     if w.cursor == list.len(w.columns) {
@@ -1735,7 +1735,7 @@ pub fn release_parallel(mut w: ParallelWriter) -> Bytes {
     }
 }
 
-pub fn flush_group_parallel(mut w: ParallelWriter) waits {
+pub fn flush_group_parallel(mut w: ParallelWriter) {
     match w.serial_fallback {
         Some(mut sw) => flush_group(mut sw),
         None => {
@@ -1747,7 +1747,7 @@ pub fn flush_group_parallel(mut w: ParallelWriter) waits {
     }
 }
 
-pub fn push_bool_parallel(mut w: ParallelWriter, v: bool) waits {
+pub fn push_bool_parallel(mut w: ParallelWriter, v: bool) {
     match w.serial_fallback {
         Some(mut sw) => push_bool(mut sw, v),
         None => {
@@ -1763,7 +1763,7 @@ pub fn push_bool_parallel(mut w: ParallelWriter, v: bool) waits {
     }
 }
 
-pub fn push_i64_parallel(mut w: ParallelWriter, v: i64) waits {
+pub fn push_i64_parallel(mut w: ParallelWriter, v: i64) {
     match w.serial_fallback {
         Some(mut sw) => push_i64(mut sw, v),
         None => {
@@ -1800,7 +1800,7 @@ pub fn push_i64_parallel(mut w: ParallelWriter, v: i64) waits {
     }
 }
 
-pub fn push_u64_parallel(mut w: ParallelWriter, v: u64) waits {
+pub fn push_u64_parallel(mut w: ParallelWriter, v: u64) {
     match w.serial_fallback {
         Some(mut sw) => push_u64(mut sw, v),
         None => {
@@ -1833,7 +1833,7 @@ pub fn push_u64_parallel(mut w: ParallelWriter, v: u64) waits {
     }
 }
 
-pub fn push_f32_parallel(mut w: ParallelWriter, v: f32) waits {
+pub fn push_f32_parallel(mut w: ParallelWriter, v: f32) {
     match w.serial_fallback {
         Some(mut sw) => push_f32(mut sw, v),
         None => {
@@ -1849,7 +1849,7 @@ pub fn push_f32_parallel(mut w: ParallelWriter, v: f32) waits {
     }
 }
 
-pub fn push_f64_parallel(mut w: ParallelWriter, v: f64) waits {
+pub fn push_f64_parallel(mut w: ParallelWriter, v: f64) {
     match w.serial_fallback {
         Some(mut sw) => push_f64(mut sw, v),
         None => {
@@ -1865,7 +1865,7 @@ pub fn push_f64_parallel(mut w: ParallelWriter, v: f64) waits {
     }
 }
 
-pub fn push_bytes_parallel(mut w: ParallelWriter, v: Bytes) waits {
+pub fn push_bytes_parallel(mut w: ParallelWriter, v: Bytes) {
     match w.serial_fallback {
         Some(mut sw) => push_bytes(mut sw, v),
         None => {
@@ -1885,7 +1885,7 @@ pub fn push_bytes_parallel(mut w: ParallelWriter, v: Bytes) waits {
     }
 }
 
-pub fn push_text_parallel(mut w: ParallelWriter, v: String) waits {
+pub fn push_text_parallel(mut w: ParallelWriter, v: String) {
     match w.serial_fallback {
         Some(mut sw) => push_text(mut sw, v),
         None => {
@@ -1906,7 +1906,7 @@ pub fn push_text_parallel(mut w: ParallelWriter, v: String) waits {
     }
 }
 
-pub fn push_null_parallel(mut w: ParallelWriter) waits {
+pub fn push_null_parallel(mut w: ParallelWriter) {
     match w.serial_fallback {
         Some(mut sw) => push_null(mut sw),
         None => {
@@ -1920,7 +1920,7 @@ pub fn push_null_parallel(mut w: ParallelWriter) waits {
     }
 }
 
-pub fn push_cells_parallel(mut w: ParallelWriter, cells: List[Cell]) waits {
+pub fn push_cells_parallel(mut w: ParallelWriter, cells: List[Cell]) {
     if let Some(mut sw) = w.serial_fallback {
         push_cells(mut sw, cells)
         return
@@ -1951,7 +1951,7 @@ fn fast_shred_push_parallel(
     mut w: ParallelWriter,
     ops: List[FastShredOp],
     raw: Bytes,
-) -> Result[(), Fault] waits {
+) -> Result[(), Fault] {
     if let Some(mut sw) = w.serial_fallback {
         return fast_shred_push(mut sw, ops, raw)
     }
@@ -2088,7 +2088,7 @@ fn fast_shred_push_parallel(
 
 /// Completes the file, waits for all in-flight row groups in deterministic
 /// order, joins all workers, and returns the unreleased bytes.
-pub fn finish_parallel(take w0: ParallelWriter) -> Bytes waits {
+pub fn finish_parallel(take w0: ParallelWriter) -> Bytes {
     let mut w = take w0
     if let Some(take sw) = replace(mut w.serial_fallback, None) {
         return finish(take sw)
@@ -2135,7 +2135,7 @@ pub fn table_parallel[T: readable](
     workers: u64,
     compression: Compression,
     group_rows: u64,
-) -> Result[ParallelTable[T], Fault] waits {
+) -> Result[ParallelTable[T], Fault] {
     let layout = field_layout::[T]()?
     let w = writer_parallel(tasks, leaf_columns(layout.leaves), compression, group_rows, workers)
         ?=> |e| Rejected(e)
@@ -2143,7 +2143,7 @@ pub fn table_parallel[T: readable](
     Ok(ParallelTable(writer: take w, steps: take steps))
 }
 
-pub fn append_parallel[T: readable](mut t: ParallelTable[T], x: T) -> Result[(), Fault] waits {
+pub fn append_parallel[T: readable](mut t: ParallelTable[T], x: T) -> Result[(), Fault] {
     if let Some(mut sw) = t.writer.serial_fallback {
         return append_fields(mut sw, t.steps, x)
     }
@@ -2169,7 +2169,7 @@ pub fn table_release_parallel[T](mut t: ParallelTable[T]) -> Bytes {
     release_parallel(mut t.writer)
 }
 
-pub fn table_finish_parallel[T](take t: ParallelTable[T]) -> Bytes waits {
+pub fn table_finish_parallel[T](take t: ParallelTable[T]) -> Bytes {
     let ParallelTable(writer, steps: _) = take t
     finish_parallel(take writer)
 }
@@ -2835,7 +2835,7 @@ fn make_fold_down[A: cross](w: u64, take opt: Option[FaultMsg]) -> FoldRes[A] {
     FoldDown(w, take opt)
 }
 
-fn drain_fold_down[A: cross](rx: Inbox[FoldRes[A]], target_w: u64) -> Fault waits {
+fn drain_fold_down[A: cross](rx: Inbox[FoldRes[A]], target_w: u64) -> Fault {
     loop {
         match conn.receive(rx) {
             Ok(FoldDown(w, take opt)) => {
@@ -2861,7 +2861,7 @@ pub fn fold_rows_parallel[T: buildable, C: shareable + cross, A: cross](
     take ctx: C,
     init: fn(u64, C) -> A,
     step: fn(mut A, T, C) -> (),
-) -> Result[List[A], Fault] waits {
+) -> Result[List[A], Fault] {
     field_fold_rows_parallel(tasks, workers, r, f, p, data, spans, l, take ctx, init, step)
 }
 
@@ -2877,9 +2877,9 @@ fn run_row_folds[T, C: shareable + cross, A: cross](
     take ctx: C,
     init: fn(u64, C) -> A,
     step: fn(mut A, T, C) -> (),
-    worker_fn: fn(take FoldInit[T, C, A]) -> () waits,
-    serial: scoped fn(ReadMeta, SpanIndex, C) -> Result[List[A], Fault] waits,
-) -> Result[List[A], Fault] waits {
+    worker_fn: fn(take FoldInit[T, C, A]) -> (),
+    serial: scoped fn(ReadMeta, SpanIndex, C) -> Result[List[A], Fault],
+) -> Result[List[A], Fault] {
     let ng = list.len(p.groups)
     let span_idx = build_span_index(f.size, list.len(data), spans)?
     let desired = order.min(workers, ng)
@@ -3126,7 +3126,7 @@ fn make_wire_down[G: shareable + cross](w: u64, take opt: Option[FaultMsg]) -> W
     WireDown(w, take opt)
 }
 
-fn drain_wire_down[G: shareable + cross](rx: Inbox[WireRes[G]], target_w: u64) -> Fault waits {
+fn drain_wire_down[G: shareable + cross](rx: Inbox[WireRes[G]], target_w: u64) -> Fault {
     loop {
         match conn.receive(rx) {
             Ok(WireDown(w, take opt)) => {
@@ -3157,9 +3157,9 @@ fn run_row_reads[G: shareable + cross](
     span_idx: SpanIndex,
     l: Limits,
     meta_sh: Shared[ReadMeta],
-    worker_fn: fn(take WireInit[G]) -> () waits,
-    deliver: scoped fn(u64, G) -> Result[(), Fault] waits,
-) -> Result[bool, Fault] waits {
+    worker_fn: fn(take WireInit[G]) -> (),
+    deliver: scoped fn(u64, G) -> Result[(), Fault],
+) -> Result[bool, Fault] {
     let ng = list.len(p.groups)
     let desired = order.min(workers, ng)
     let (plan_workers, worker_budget) = choose_pool_plan(desired)
@@ -3410,8 +3410,8 @@ pub fn read_rows_parallel[T: buildable](
     data: Bytes,
     spans: Spans,
     l: Limits,
-    emit: scoped fn(u64, take List[T]) -> Result[(), Fault] waits,
-) -> Result[(), Fault] waits {
+    emit: scoped fn(u64, take List[T]) -> Result[(), Fault],
+) -> Result[(), Fault] {
     field_read_rows_parallel(tasks, workers, r, f, p, data, spans, l, emit)
 }
 
@@ -3424,7 +3424,7 @@ pub fn read_all_rows_parallel[T: buildable](
     data: Bytes,
     spans: Spans,
     l: Limits,
-) -> Result[List[T], Fault] waits {
+) -> Result[List[T], Fault] {
     field_read_all_rows_parallel(tasks, workers, r, f, p, data, spans, l)
 }
 
@@ -3443,7 +3443,7 @@ fn make_batch_down(w: u64, take opt: Option[FaultMsg]) -> BatchRes {
     BatchDown(w, take opt)
 }
 
-fn drain_batch_down(rx: Inbox[BatchRes], target_w: u64) -> Fault waits {
+fn drain_batch_down(rx: Inbox[BatchRes], target_w: u64) -> Fault {
     loop {
         match conn.receive(rx) {
             Ok(BatchDown(w, take opt)) => {
@@ -3489,7 +3489,7 @@ fn unpack_batch_cells(group: u64, fields: List[Field], bout: BatchGroupOut) -> B
     Batch(group, fields: clone(fields), columns: take columns, rows: bout.rows)
 }
 
-fn batch_read_worker(take init: BatchInit) waits {
+fn batch_read_worker(take init: BatchInit) {
     let BatchInit(worker_id, workers, meta: meta_sh, data: data_sh, tx) = take init
     let Ok((take wtx, take rx)) = conn.new::[Shared[GroupSpanRef]](1, bytes PAR_CONN_BYTES) else {
         return
@@ -3528,8 +3528,8 @@ fn read_groups_serial(
     data: Bytes,
     span_idx: SpanIndex,
     l: Limits,
-    emit: scoped fn(take Batch) -> Result[(), Fault] waits,
-) -> Result[(), Fault] waits {
+    emit: scoped fn(take Batch) -> Result[(), Fault],
+) -> Result[(), Fault] {
     let mut fields: List[Field] = list.new()
     for i in p.columns {
         list.push(mut fields, clone(f.fields[i]))
@@ -3565,8 +3565,8 @@ pub fn read_groups_parallel(
     data: Bytes,
     spans: Spans,
     l: Limits,
-    emit: scoped fn(take Batch) -> Result[(), Fault] waits,
-) -> Result[(), Fault] waits {
+    emit: scoped fn(take Batch) -> Result[(), Fault],
+) -> Result[(), Fault] {
     let ng = list.len(p.groups)
     if ng == 0 {
         return Ok(())
@@ -3822,7 +3822,7 @@ type ColGroupWriteInit[C: shareable + cross]: cross {
     tx: Client[FieldWriteRes],
 }
 
-fn col_group_write_worker[C: shareable + cross](take init: ColGroupWriteInit[C]) waits {
+fn col_group_write_worker[C: shareable + cross](take init: ColGroupWriteInit[C]) {
     let ColGroupWriteInit(worker_id, schema, ctx, fill, tx) = take init
     let Ok((take wtx, take rx)) = conn.new::[u64](1, bytes 1024) else {
         return
@@ -3899,8 +3899,8 @@ fn write_column_groups_serial[C: shareable + cross](
     notes: List[(String, String)],
     ctx: C,
     fill: fn(u64, C, scoped fn(List[ColumnInput]) -> Result[(), Fault]) -> Result[(), Fault],
-    emit: scoped fn(Bytes) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    emit: scoped fn(Bytes) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     let mut w = writer(clone(columns), compression, 1u64) ?=> |e| Rejected(e)
     for (k, v) in notes {
         note(mut w, clone(k), clone(v))
@@ -3943,8 +3943,8 @@ pub fn write_column_groups_parallel[C: shareable + cross](
     notes: List[(String, String)],
     take ctx: C,
     fill: fn(u64, C, scoped fn(List[ColumnInput]) -> Result[(), Fault]) -> Result[(), Fault],
-    emit: scoped fn(Bytes) -> Result[(), Fault] waits,
-) -> Result[u64, Fault] waits {
+    emit: scoped fn(Bytes) -> Result[(), Fault],
+) -> Result[u64, Fault] {
     let count = list.len(columns)
     if count == 0 {
         return Error(Rejected(NoColumns))
@@ -3984,7 +3984,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
     let shared_ctx = shared.new(take ctx)
     let worker_fn: fn(
         take ColGroupWriteInit[C],
-    ) -> () waits = fn(take init: ColGroupWriteInit[C]) -> () waits {
+    ) -> () = fn(take init: ColGroupWriteInit[C]) -> () {
         col_group_write_worker::[C](take init)
     }
     let mut watchers: List[Task[()]] = list.with_capacity(plan_workers)
@@ -4353,9 +4353,9 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
     data_sh: Shared[Bytes],
     l: Limits,
     take ctx: C,
-    stage_group: scoped fn(u64) -> Result[GroupSpanRef, Fault] waits,
+    stage_group: scoped fn(u64) -> Result[GroupSpanRef, Fault],
     fold: fn(ColumnGroup, C) -> A,
-) -> Result[List[A], Fault] waits {
+) -> Result[List[A], Fault] {
     let count = list.len(p.groups)
     if count == 0 {
         return Ok(list.new())
@@ -4368,7 +4368,7 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
         order.min(workers, count),
         data_sh,
         take ctx,
-        scoped fn() -> Result[Option[ScanGroup], Fault] waits {
+        scoped fn() -> Result[Option[ScanGroup], Fault] {
             if n == count {
                 return Ok(None)
             }
@@ -4377,7 +4377,7 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
             Ok(Some(ScanGroup(file: 0, meta: shared.share(meta), grp: take grp)))
         },
         fold,
-        scoped fn(_i: u64, _j: u64, take a: A) -> Result[(), Fault] waits {
+        scoped fn(_i: u64, _j: u64, take a: A) -> Result[(), Fault] {
             list.push(mut out, take a)
             Ok(())
         },
@@ -4399,7 +4399,7 @@ pub fn fold_column_groups_shared_parallel[C: shareable + cross, A: cross](
     l: Limits,
     take ctx: C,
     fold: fn(ColumnGroup, C) -> A,
-) -> Result[List[A], Fault] waits {
+) -> Result[List[A], Fault] {
     let ng = list.len(p.groups)
     if ng == 0 {
         return Ok(list.new())
@@ -4413,7 +4413,7 @@ pub fn fold_column_groups_shared_parallel[C: shareable + cross, A: cross](
         data_sh,
         l,
         take ctx,
-        scoped fn(n: u64) -> Result[GroupSpanRef, Fault] waits {
+        scoped fn(n: u64) -> Result[GroupSpanRef, Fault] {
             stage_group_ref(f, p, n, span_idx, l)
         },
         fold,
@@ -4434,7 +4434,7 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
     l: Limits,
     take ctx: C,
     fold: fn(ColumnGroup, C) -> A,
-) -> Result[List[A], Fault] waits {
+) -> Result[List[A], Fault] {
     let ng = list.len(p.groups)
     if ng == 0 {
         return Ok(list.new())
@@ -4453,7 +4453,7 @@ pub fn fold_column_groups_parallel[C: shareable + cross, A: cross](
         empty_sh,
         l,
         take ctx,
-        scoped fn(n: u64) -> Result[GroupSpanRef, Fault] waits {
+        scoped fn(n: u64) -> Result[GroupSpanRef, Fault] {
             stage_group_inline(f, p, n, data, span_idx, l)
         },
         fold,
@@ -4510,9 +4510,9 @@ pub fn fold_column_groups_io_parallel[C: shareable + cross, A: cross](
     p: Plan,
     l: Limits,
     take ctx: C,
-    load: scoped fn(Spans) -> Result[Bytes, Fault] waits,
+    load: scoped fn(Spans) -> Result[Bytes, Fault],
     fold: fn(ColumnGroup, C) -> A,
-) -> Result[List[A], Fault] waits {
+) -> Result[List[A], Fault] {
     let ng = list.len(p.groups)
     if ng == 0 {
         return Ok(list.new())
@@ -4527,7 +4527,7 @@ pub fn fold_column_groups_io_parallel[C: shareable + cross, A: cross](
         empty_sh,
         l,
         take ctx,
-        scoped fn(n: u64) -> Result[GroupSpanRef, Fault] waits {
+        scoped fn(n: u64) -> Result[GroupSpanRef, Fault] {
             let ranges = checked_ranges(f, p, n, l)?
             let raw = load(ranges.spans)?
             stage_loaded_group(f, p, n, ranges, take raw)

@@ -1134,7 +1134,7 @@ type Stage1Decoded {
 
 // Appends the `length` bytes stored at an offset of the file to a buffer with exactly that
 // much room.
-type LoadRange[C] = fn(C, u64, u64, mut Bytes) -> Result[(), Fault] waits
+type LoadRange[C] = fn(C, u64, u64, mut Bytes) -> Result[(), Fault]
 
 // The stored bytes a fold decodes: a buffer laid out as the group's offsets say, or ranges
 // loaded one at a time into a buffer that serves the next one.
@@ -1147,7 +1147,7 @@ fn fetch[C: shareable + cross](
     mut src: ChunkSource[C],
     at: u64,
     length: u64,
-) -> Result[u64, Fault] waits {
+) -> Result[u64, Fault] {
     match src {
         InBuffer(_) => Ok(at),
         InRanges(ctx, load, mut buf) => {
@@ -1196,7 +1196,7 @@ fn decode_source_chunk[C: shareable + cross](
     col_preds: List[ColTerm],
     page_stats: Option[List[PageStatsEntry]],
     materialize_col: bool,
-) -> Result[(ColBuf, bool), Fault] waits {
+) -> Result[(ColBuf, bool), Fault] {
     let mut part = new_column_part()
     let mut done = 0u64
     let mut window = match src {
@@ -1246,7 +1246,7 @@ fn decode_group_stage1[C: shareable + cross](
     l: Limits,
     work_init: u64,
     mut zr: DecodeReuse,
-) -> Result[Stage1Decoded, Fault] waits {
+) -> Result[Stage1Decoded, Fault] {
     let width = list.len(fields)
     let mut budget = l.group_bytes
     let mut work = work_init

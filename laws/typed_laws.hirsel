@@ -207,7 +207,7 @@ fn wides(n: u64) -> List[Wide] {
 }
 
 @test
-pub fn char_columns_round_trip_utf8_boundaries(tasks: Tasks) -> Result[(), String] waits {
+pub fn char_columns_round_trip_utf8_boundaries(tasks: Tasks) -> Result[(), String] {
     let values: List[
         char,
     ] = [
