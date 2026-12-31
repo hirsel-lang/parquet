@@ -1904,16 +1904,30 @@ pub fn col_cell(g: ColumnGroup, col: u64, row: u64) -> Cell {
 /// dictionary code when present. Excluded rows, nulls and other kinds return
 /// an empty view. Use col_cell when null and empty must be distinguished.
 pub fn col_var_at(g: ColumnGroup, col: u64, row: u64) -> View[Bytes] in g {
-    if (!g.all_pass && g.selection.mask[row] == 0) || buf_is_null(g.cols[col], row) {
+    if !g.all_pass && g.selection.mask[row] == 0 {
         return list.slice(g.empty_bytes, 0, 0)
     }
-    let ids = col_dict_ids(g, col)
-    let index = if list.is_empty(ids) {
-        row
-    } else {
-        int.widen(ids[row])
+    match g.cols[col] {
+        BufVar(data, offsets, valid, _) => {
+            if !list.is_empty(valid) && valid[row] == 0 {
+                return list.slice(g.empty_bytes, 0, 0)
+            }
+            list.slice(data, offsets[row] + 4, offsets[row + 1])
+        },
+        BufDictVar(data, offsets, ids, _) => {
+            let id = ids[row]
+            if id == NULL_ID {
+                return list.slice(g.empty_bytes, 0, 0)
+            }
+            let i: u64 = int.widen(id)
+            list.slice(data, offsets[i] + 4, offsets[i + 1])
+        },
+        parquet.BufRaw32(..)
+            | parquet.BufDict32(..)
+            | parquet.BufRaw64(..)
+            | parquet.BufDict64(..)
+            | parquet.BufBool(..) => list.slice(g.empty_bytes, 0, 0),
     }
-    col_var_bytes(g, col, index)
 }
 
 /// Projected column fields of `g` in `Plan.columns` order.

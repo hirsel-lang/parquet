@@ -91,6 +91,43 @@ pub fn scan_files_matches_apache_corpus(tasks: Tasks, suite: Dir) -> Result[(), 
     Ok(())
 }
 
+@test
+fn overlapping_page_rejections_preserve_selected_rows_and_count() {
+    let runs: List[
+        (u64, u64),
+    ] = [(0, 0), (3, 31), (1, 32), (33, 33), (17, 127), (17, 127), (130, 129), (0, 259), (259, 0)]
+    for stride in [1u64, 2u64, 19u64, 259u64] {
+        let mut mask: Bytes = []
+        let mut kept = 0u64
+        for r in 0u64 .. 259 {
+            let live = r % stride == 0
+            list.push(
+                mut mask,
+                if live {
+                    1u8
+                } else {
+                    0u8
+                },
+            )
+            if live {
+                kept += 1
+            }
+        }
+        let mut expected = clone(mask)
+        for (start, count) in runs {
+            zero_mask_range(mut mask, mut kept, start, count)
+            let mut remaining = 0u64
+            for r in 0u64 .. list.len(expected) {
+                if r >= start && r < start + count {
+                    expected[r] = 0u8
+                }
+                remaining += int.widen(expected[r])
+            }
+            assert(mask == expected && kept == remaining)
+        }
+    }
+}
+
 fn scan_edges(group_size: u64, hits: bool, width: u8) -> Result[Bytes, String] {
     let mut w = writer(
         [

@@ -36,7 +36,7 @@ fn choose(name: String) -> Result[Filter, String] {
     }
 }
 
-fn query(which: Filter, all: bool) -> parquet.Query {
+fn query(which: Filter, projection: String) -> parquet.Query {
     let pred: Option[parquet.Pred] = match which {
         Unfiltered => None,
         Point => Some(Eq("int64", Signed(9999))),
@@ -48,7 +48,9 @@ fn query(which: Filter, all: bool) -> parquet.Query {
         Composite => Some(And([Gt("float64", Real(99.0)), Ge("ts", Signed(9000))])),
         Nonempty => Some(Gt("utf8View", Chars(""))),
     }
-    let columns: List[String] = if all {
+    let columns: List[String] = if projection == "strings" {
+        ["utf8View"]
+    } else if projection == "all" {
         ["int64", "float64", "utf8View", "ts"]
     } else {
         match which {
@@ -63,7 +65,7 @@ fn query(which: Filter, all: bool) -> parquet.Query {
     parquet.Query(columns: Some(take columns), groups: None, filter: take pred)
 }
 
-fn fixture(file: u64, which: Filter, mut oracle: Totals) -> Result[Bytes, String] {
+fn fixture(file: u64, which: Filter, group_rows: u64, mut oracle: Totals) -> Result[Bytes, String] {
     let mut ints = std.rand.new(42, file)
     let mut floats = std.rand.new(43, file)
     let mut words = std.rand.new(44, file)
@@ -78,7 +80,7 @@ fn fixture(file: u64, which: Filter, mut oracle: Totals) -> Result[Bytes, String
             parquet.Column(name: "ts", kind: Int(64), nullable: false),
         ],
         Zstd(3),
-        10000,
+        group_rows,
     )
         ?=> |_| "cannot open writer"
     for r in 0u64 .. 100000 {
@@ -149,7 +151,40 @@ fn project(which: Filter, mut expected: Totals) {
     }
 }
 
-fn aggregate(g: parquet.ColumnGroup, _ctx: u64) -> Totals {
+type Delivery: key + shareable + cross = Aggregate | Views | Compact
+
+fn text_bytes(g: parquet.ColumnGroup, c: u64, mode: Delivery) -> u64 {
+    let mut total = 0u64
+    match mode {
+        Aggregate => return parquet.col_agg_var(g, c).total_bytes,
+        Views => for row in 0u64 .. parquet.group_rows(g) {
+            total += list.len(parquet.col_var_at(g, c, row))
+        },
+        Compact => {
+            let mut offsets: List[u64] = [0u64]
+            let mut chars: Bytes = []
+            parquet.col_var_append(g, c, mut offsets, mut chars)
+            let mask = parquet.group_row_mask(g)
+            let ids = parquet.col_dict_ids(g, c)
+            for row in 0u64 .. parquet.group_rows(g) {
+                if !list.is_empty(mask) && mask[row] == 0 {
+                    continue
+                }
+                let i = if list.is_empty(ids) {
+                    row
+                } else if ids[row] == 0xffffffffu32 {
+                    continue
+                } else {
+                    int.widen(ids[row])
+                }
+                total += list.len(list.slice(chars, offsets[i], offsets[i + 1]))
+            }
+        },
+    }
+    total
+}
+
+fn aggregate(g: parquet.ColumnGroup, mode: Delivery) -> Totals {
     let mut out = empty()
     out.rows = parquet.group_surviving_rows(g)
     let fields = parquet.group_fields(g)
@@ -162,7 +197,7 @@ fn aggregate(g: parquet.ColumnGroup, _ctx: u64) -> Totals {
                 out.scores = parquet.col_agg_f64(g, c).sum
             },
             "utf8View" => {
-                out.text_bytes = parquet.col_agg_var(g, c).total_bytes
+                out.text_bytes = text_bytes(g, c, mode)
             },
             "ts" => {
                 out.ticks = parquet.col_agg_i64(g, c).sum
@@ -185,8 +220,9 @@ fn positive(argv: Args, idx: u64) -> Result[u64, String] {
 }
 
 pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), String] waits {
-    let usage = "scan WORKERS FILES SAMPLES CASE all|project"
-    if args.len(argv) != 5 {
+    let usage =
+        "scan WORKERS FILES SAMPLES CASE all|project|strings [agg|views|compact [GROUP_ROWS]]"
+    if args.len(argv) < 5 || args.len(argv) > 7 {
         return Error(usage)
     }
     let workers = positive(argv, 0)?
@@ -198,25 +234,50 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), S
     let Some(projection) = args.get(argv, 4) else {
         return Error(usage)
     }
-    if projection != "all" && projection != "project" {
+    if projection != "all" && projection != "project" && projection != "strings" {
         return Error(usage)
+    }
+    let delivery = match args.get(argv, 5) {
+        None => "agg",
+        Some(s) => clone(s),
+    }
+    let mode = match delivery {
+        "agg" => Aggregate,
+        "views" => Views,
+        "compact" => Compact,
+        _ => return Error(usage),
+    }
+    let group_rows = if args.len(argv) == 7 {
+        positive(argv, 6)?
+    } else {
+        10000u64
+    }
+    if group_rows > 100000 {
+        return Error("group size exceeds rows per file")
     }
     let parallelism: u64 = int.widen(task.parallelism(tasks))
     if workers > parallelism {
         return Error("requested \(workers) workers, executable has \(parallelism)")
     }
     let which = choose(name)?
-    let q = query(which, projection == "all")
+    let q = query(which, projection)
     let mut corpus: List[Bytes] = list.new()
     let mut oracle = empty()
     for i in 0u64 .. files {
-        list.push(mut corpus, fixture(i, which, mut oracle)?)
+        list.push(mut corpus, fixture(i, which, group_rows, mut oracle)?)
     }
     if projection == "project" {
         project(which, mut oracle)
+    } else if projection == "strings" {
+        oracle.ints = 0
+        oracle.scores = 0.0
+        oracle.ticks = 0
     }
     for k in 0u64 .. samples + 1 {
         let mut got = empty()
+        let mut load_ns = 0u64
+        let mut merge_ns = 0u64
+        let mut previous: Option[(u64, u64)] = None
         let start = host.mono_ns(clock)
         let stats = parquet.scan_files_parallel(
             tasks,
@@ -224,7 +285,7 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), S
             files,
             q,
             parquet.limits(),
-            0u64,
+            mode,
             scoped fn(i: u64) -> Result[(u64, u64), parquet.Fault] waits {
                 Ok((i, list.len(corpus[i])))
             },
@@ -234,20 +295,26 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), S
                 length: u64,
                 mut buf: Bytes,
             ) -> Result[(), parquet.Fault] waits {
+                let t = host.mono_ns(clock)
                 list.append(mut buf, list.slice(corpus[i], at, at + length))
+                load_ns += host.mono_ns(clock) - t
                 Ok(())
             },
             aggregate,
-            scoped fn(
-                _file: u64,
-                _group: u64,
-                take part: Totals,
-            ) -> Result[(), parquet.Fault] waits {
+            scoped fn(file: u64, group: u64, take part: Totals) -> Result[(), parquet.Fault] waits {
+                let t = host.mono_ns(clock)
+                if let Some((i, j)) = previous {
+                    if file < i || (file == i && group <= j) {
+                        return Error(Shape("out of order result"))
+                    }
+                }
+                previous = Some((file, group))
                 got.rows += part.rows
                 got.ints += part.ints
                 got.scores += part.scores
                 got.text_bytes += part.text_bytes
                 got.ticks += part.ticks
+                merge_ns += host.mono_ns(clock) - t
                 Ok(())
             },
         )
@@ -255,11 +322,11 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), S
         let elapsed = host.mono_ns(clock) - start
         if stats.workers != workers
             || stats.files != files
-            || stats.groups + stats.skipped != 10 * files {
+            || stats.groups + stats.skipped != ((100000 + group_rows - 1) / group_rows) * files {
             return Error("worker, file or group count mismatch")
         }
         if which == Point && stats.groups != files {
-            return Error("point lookup did not prune nine groups per file")
+            return Error("point lookup must read one group per file")
         }
         if got.rows != oracle.rows
             || got.ints != oracle.ints
@@ -270,7 +337,7 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), S
         }
         if k != 0 {
             stdout.write_line(
-                out, "{\"case\":\"\(name)\",\"projection\":\"\(projection)\",\"sample\":\(k),\"files\":\(files),\"workers\":\(stats.workers),\"groups\":\(stats.groups),\"skipped\":\(stats.skipped),\"bytes_read\":\(stats.bytes_read),\"elapsed_ns\":\(elapsed),\"rows\":\(got.rows),\"int_sum\":\(got.ints),\"score_sum\":\(got.scores),\"text_bytes\":\(got.text_bytes),\"tick_sum\":\(got.ticks)}",
+                out, "{\"case\":\"\(name)\",\"projection\":\"\(projection)\",\"delivery\":\"\(delivery)\",\"group_rows\":\(group_rows),\"load_ns\":\(load_ns),\"merge_ns\":\(merge_ns),\"sample\":\(k),\"files\":\(files),\"workers\":\(stats.workers),\"groups\":\(stats.groups),\"skipped\":\(stats.skipped),\"bytes_read\":\(stats.bytes_read),\"elapsed_ns\":\(elapsed),\"rows\":\(got.rows),\"int_sum\":\(got.ints),\"score_sum\":\(got.scores),\"text_bytes\":\(got.text_bytes),\"tick_sum\":\(got.ticks)}",
             )
                 ?=> |_| "stdout"
         }

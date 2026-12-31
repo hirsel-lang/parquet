@@ -2585,13 +2585,8 @@ fn mask_any_in_range(mask: Bytes, start: u64, count: u64) -> bool {
 }
 
 fn zero_mask_range(mut mask: Bytes, mut kept: u64, start: u64, count: u64) {
-    let end = start + count
-    for r in start .. end {
-        if mask[r] != 0u8 {
-            mask[r] = 0u8
-            kept -= 1
-        }
-    }
+    kept -= count - list.count_byte(mask, start, start + count, 0u8)
+    list.fill_slice(mut mask, start, count, 0u8)
 }
 
 fn eval_terms_u32(w: u32, kind: Kind, terms: List[ColTerm]) -> bool {

@@ -24,12 +24,43 @@ hirsel build . --frozen --release -o scan
 ./scan 4 4 5 composite project
 ```
 
-Arguments are `WORKERS FILES SAMPLES CASE all|project`. The executable
+Arguments are `WORKERS FILES SAMPLES CASE all|project|strings [agg|views|compact [GROUP_ROWS]]`. The executable
 defaults to four available workers. It checks both the runtime capacity
 and the actual decode width. Each successful sample writes a JSON line
 with elapsed nanoseconds, selected rows, column totals, range bytes and
 group counts. A difference from the independent row totals fails the run.
 Floating-point scores are multiples of 1/1024 to keep these sums exact.
+The merge callback also verifies increasing file and group ordinals.
+`load_ns` and `merge_ns` sum the time inside the range and merge callbacks.
+These intervals overlap worker execution. They exclude coordinator work
+outside the callbacks and do not measure worker idle time.
+
+## Measure projected string delivery
+
+`strings` projects just the text column. Each mode computes the same total
+number of surviving text bytes. The default `agg` uses `col_agg_var`.
+`views` visits every physical row with `col_var_at`. `compact` calls
+`col_var_append` and resolves the output offsets through the row mask and
+dictionary IDs. The mode only affects projections that contain text.
+
+Use the same file count and group size within a comparison. The first
+loop exercises one large group per file. The point case reads just one
+of each file's ten groups and the composite case keeps sparse rows across
+the groups.
+
+```sh
+for mode in agg views compact
+do
+  for workers in 1 4
+  do
+    ./scan "$workers" 4 5 none strings "$mode" 100000
+    ./scan "$workers" 4 5 point strings "$mode" 10000
+    ./scan "$workers" 4 5 composite strings "$mode" 10000
+  done
+done
+```
+
+## Run the filter matrix
 
 ```sh
 for q in none point rare cluster moderate dense wide_cluster composite nonempty
@@ -88,8 +119,10 @@ are empty 85% of the time. Ticks repeat every 10,000 rows.
 `all` returns the four columns. `project` hides the predicate columns,
 or selects integer and tick for `none`. Every projected column contributes
 to a checked sum or byte total. The generator uses Hirsel's seeded
-`std.rand`, integer ticks, Zstd level 3 and ten row groups per file.
-A point query must prune nine groups per file. These choices exercise
+`std.rand`, integer ticks and Zstd level 3. Group size defaults to
+10,000 rows. Choose a size up to 100,000 that fits the reader's default
+group count and footer limits. A point query
+must read exactly one group per file. These choices exercise
 Hirsel's writer, pruning and merges across files. The Rust benchmark
 uses Snappy, other random inputs and Arrow batches. Its
 [`UnselectiveUnclustered` branch](https://github.com/apache/arrow-rs/blob/779e9bd2ee43d7d882782e6bf6a11ee0944af229/parquet/benches/arrow_reader_row_filter.rs#L374)

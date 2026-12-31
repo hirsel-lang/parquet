@@ -351,6 +351,23 @@ fn k5_ref_parse_var(
     Ok((take data, take offs))
 }
 
+fn k5_row_views_match_cells(g: ColumnGroup, _ctx: u64) -> bool {
+    for c in 0u64 .. group_column_count(g) {
+        for r in 0u64 .. group_rows(g) {
+            let payload = col_var_at(g, c, r)
+            let same = match col_cell(g, c, r) {
+                Chars(s) => payload == string.as_bytes(s),
+                Octets(b) => payload == b,
+                Missing | Flag(..) | Signed(..) | Unsigned(..) | Real(..) => list.is_empty(payload),
+            }
+            if !same {
+                return false
+            }
+        }
+    }
+    true
+}
+
 @test
 fn knockout5_bulk_var_and_masked_decode_oracle_with_utf8_rejection() -> Result[(), String] {
     let mut rng = 0x77c1a9f03e25b84du64
@@ -685,6 +702,21 @@ fn knockout5_bulk_var_and_masked_decode_oracle_with_utf8_rejection() -> Result[(
     for (thresh, pred) in preds {
         let p = plan(f, Query(columns: None, groups: None, filter: Some(clone(pred))))
             ?=> |_| "plan pred failed"
+        let matches = fold_column_groups(
+            f,
+            p,
+            file_bytes,
+            [],
+            limits(),
+            0u64,
+            k5_row_views_match_cells,
+        )
+            ?=> |_| "fold masked row views"
+        for same in matches {
+            if !same {
+                return Error("masked byte view differs from cell at thresh=\(thresh)")
+            }
+        }
         let mut got_rows: List[List[Cell]] = list.new()
         for n in 0u64 .. list.len(p.groups) {
             let b = read_group(f, p, n, file_bytes, [], limits()) ?=> |_| "read_group pred failed"
@@ -775,6 +807,9 @@ fn knockout5_bulk_var_and_masked_decode_oracle_with_utf8_rejection() -> Result[(
         limits(),
         0u64,
         fn(g: ColumnGroup, _: u64) -> bool {
+            if !k5_row_views_match_cells(g, 0) {
+                return false
+            }
             for col in [1u64, 2u64, 3u64] {
                 let mut got_off: List[u64] = [0u64]
                 let mut got_buf: Bytes = list.new()
@@ -831,6 +866,9 @@ fn knockout5_bulk_var_and_masked_decode_oracle_with_utf8_rejection() -> Result[(
         limits(),
         0u64,
         fn(g: ColumnGroup, _: u64) -> bool {
+            if col_layout(g, 0) != DictVarLayout || !k5_row_views_match_cells(g, 0) {
+                return false
+            }
             let mut got_off: List[u64] = [0u64]
             let mut got_buf: Bytes = list.new()
             col_var_append(g, 0, mut got_off, mut got_buf)
