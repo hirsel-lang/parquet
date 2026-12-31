@@ -282,7 +282,7 @@ fn stage_group_shard_ref(
         buf_offs: take buf_offs,
         raw_lens: take raw_lens,
         idx_spans: take idx_spans,
-        group_bytes: list.new(),
+        group_bytes: None,
     ))
 }
 
@@ -989,10 +989,9 @@ fn answer_pool_req(
             ensure_page_comp(mut cached_comp, mut page_comp, dst_schema_sh.compression)
             let width = list.len(umeta.fields)
             let slices = build_group_slices(grp_sh, width)
-            let src_view: View[Bytes] = if list.len(grp_sh.group_bytes) > 0 {
-                list.slice(grp_sh.group_bytes, 0, list.len(grp_sh.group_bytes))
-            } else {
-                list.slice(data_sh, 0, list.len(data_sh))
+            let src_view = match grp_sh.group_bytes {
+                Some(parts) => SpansInput(view parts),
+                None => FlatInput(list.slice(data_sh, 0, list.len(data_sh))),
             }
             list.clear(mut out)
             if prev_out_len > list.capacity(out) {
@@ -1007,7 +1006,7 @@ fn answer_pool_req(
             let mut err: Option[Fault] = None
             for c in col_lo .. col_hi {
                 let s = slices[c]
-                let raw_view = list.slice(src_view, s.buf_off, s.buf_off + s.raw_len)
+                let raw_view = group_slice(src_view, s.buf_off, s.raw_len)
                 match decode_chunk_buf(
                     raw_view,
                     umeta.fields[c],

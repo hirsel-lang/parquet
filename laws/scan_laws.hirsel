@@ -508,3 +508,96 @@ pub fn folds_transfer_large_shared_results_and_retain_them_after_close(
     }
     Ok(())
 }
+
+// The projected columns are in reverse file order. Each has three
+// unrequested neighbours, so no two selected chunks can share a read.
+fn scan_wide_projection(g: ColumnGroup, count: u64) -> bool {
+    if group_column_count(g) != count || group_rows(g) != 17 {
+        return false
+    }
+    for j in 0u64 .. count {
+        let c = (count - 1 - j) * 4
+        for r in 0u64 .. group_rows(g) {
+            let Signed(v) = col_cell(g, j, r) else {
+                return false
+            }
+            let row = group_index(g) * 17 + r
+            if v != (int.narrow(row * (c + 1)) : i64) - 500 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+@test
+pub fn scan_files_keeps_disjoint_reads_and_reports_a_short_middle_range(
+    tasks: Tasks,
+) -> Result[(), String] {
+    let count = 65u64
+    let (take schema, take columns) = k5_make_wide_table(count * 4, 51)
+    let data = write_columns(schema, Uncompressed, 17, [], columns) ?=> |_| "write"
+    let f = open(data, limits()) ?=> |_| "open"
+    let mut names: List[String] = []
+    let mut expected = scan_metadata_size(data)
+    for i in 0u64 .. count {
+        list.push(mut names, "i_\((count - 1 - i) * 4)")
+        for g in f.groups {
+            expected += g.chunks[i * 4].length
+        }
+    }
+    let q = Query(columns: Some(take names), groups: None, filter: None)
+    let bad = f.groups[1].chunks[128]
+    for width in [1u64, 3u64] {
+        for short in [false, true] {
+            let mut merged = 0u64
+            let mut fetched = 0u64
+            let result = scan_files_parallel(
+                tasks,
+                width,
+                1,
+                q,
+                limits(),
+                count,
+                scoped fn(i: u64) -> Result[(u64, u64), Fault] {
+                    Ok((i, list.len(data)))
+                },
+                scoped fn(mut _i: u64, at: u64, len: u64, mut out: Bytes) -> Result[(), Fault] {
+                    fetched += len
+                    if short && at == bad.offset {
+                        return k5_load_short(data, at, len, mut out)
+                    }
+                    k5_load_range(data, at, len, mut out)
+                },
+                scan_wide_projection,
+                scoped fn(file: u64, group: u64, take ok: bool) -> Result[(), Fault] {
+                    if !ok || file != 0 || group != merged {
+                        return Error(Shape("wrong projection or merge order"))
+                    }
+                    merged += 1
+                    Ok(())
+                },
+            )
+            if short {
+                let Error(MissingRange(at, len)) = result else {
+                    return Error("short range accepted or misreported")
+                }
+                if at != bad.offset || len != bad.length || merged != 1 {
+                    return Error("wrong range or committed prefix")
+                }
+            } else {
+                let Ok(stats) = result else {
+                    return Error("failed wide projection")
+                }
+                if merged != 3
+                    || stats.workers != width
+                    || stats.groups != 3
+                    || stats.bytes_read != expected
+                    || fetched != expected {
+                    return Error("wrong admitted width, group count or read volume")
+                }
+            }
+        }
+    }
+    Ok(())
+}

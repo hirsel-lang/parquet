@@ -2330,9 +2330,8 @@ type GroupSpanRef: shareable + cross {
     raw_lens: List[u64],
     // 4 u64s per decoded column: off_idx_off, off_idx_len, col_idx_off, col_idx_len
     idx_spans: List[u64],
-    // Optional per-group owned buffer (used by parallel I/O loaders); empty when
-    // slicing out of the shared source buffer.
-    group_bytes: Bytes,
+    // Absent when a group borrows the caller's contiguous source.
+    group_bytes: Option[GroupBytes],
 }
 
 fn pack_limits(l: Limits) -> List[u64] {
@@ -2520,11 +2519,11 @@ fn stage_loaded_group(
     p: Plan,
     n: u64,
     ranges: Ranges,
-    take raw: Bytes,
+    take raw: GroupBytes,
 ) -> Result[GroupSpanRef, Fault] {
-    let sidx = build_span_index(f.size, list.len(raw), ranges.spans)?
+    let sidx = build_span_index(f.size, span_bytes(raw), ranges.spans)?
     let mut grp = stage_checked_group(f, p, n, sidx, ranges.work)?
-    grp.group_bytes = take raw
+    grp.group_bytes = Some(take raw)
     Ok(take grp)
 }
 
@@ -2594,7 +2593,7 @@ fn stage_checked_group(
         buf_offs: take buf_offs,
         raw_lens: take raw_lens,
         idx_spans: take idx_spans,
-        group_bytes: list.new(),
+        group_bytes: None,
     ))
 }
 
@@ -2708,7 +2707,7 @@ fn stage_group_inline(
         buf_offs: take buf_offs,
         raw_lens: take raw_lens,
         idx_spans: take idx_spans,
-        group_bytes: take raw,
+        group_bytes: Some(SpanLeaf(take raw)),
     ))
 }
 
@@ -2749,10 +2748,9 @@ fn decode_group_colbufs(
     mut zr: DecodeReuse,
 ) -> Result[Decoded, Fault] {
     let width = list.len(meta.fields)
-    let src: View[Bytes] = if list.len(grp.group_bytes) > 0 {
-        list.slice(grp.group_bytes, 0, list.len(grp.group_bytes))
-    } else {
-        list.slice(data, 0, list.len(data))
+    let src = match grp.group_bytes {
+        Some(parts) => SpansInput(view parts),
+        None => FlatInput(view data),
     }
     let slices = build_group_slices(grp, width)
     let pred = if grp.all_pass {
@@ -4530,7 +4528,7 @@ pub fn fold_column_groups_io_parallel[C: shareable + cross, A: cross](
         scoped fn(n: u64) -> Result[GroupSpanRef, Fault] {
             let ranges = checked_ranges(f, p, n, l)?
             let raw = load(ranges.spans)?
-            stage_loaded_group(f, p, n, ranges, take raw)
+            stage_loaded_group(f, p, n, ranges, SpanLeaf(take raw))
         },
         fold,
     )

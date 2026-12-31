@@ -79,6 +79,26 @@ type ScanGroup {
     grp: GroupSpanRef,
 }
 
+// Keep each coalesced read in its own allocation. A chunk or page index
+// sits inside one range. Splitting by count bounds lookup and drop depth.
+fn read_group_spans[H](
+    mut h: H,
+    ranges: Spans,
+    load: scoped fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault],
+) -> Result[GroupBytes, Fault] {
+    let n = list.len(ranges)
+    if n <= 1 {
+        let mut data: Bytes = list.new()
+        read_scan_spans(mut h, ranges, load, mut data)?
+        return Ok(SpanLeaf(take data))
+    }
+    let mid = n / 2
+    let a = read_group_spans(mut h, list.slice(ranges, 0, mid), load)?
+    let b = read_group_spans(mut h, list.slice(ranges, mid, n), load)?
+    let length = span_bytes(a) + span_bytes(b)
+    Ok(SpanBranch(length, shared.new(take a), shared.new(take b)))
+}
+
 fn next_scan_group[H](
     mut current: Option[ScanFile[H]],
     mut schema: List[(String, Kind)],
@@ -95,9 +115,8 @@ fn next_scan_group[H](
             if n < list.len(file.p.groups) {
                 let mut ranges = checked_ranges(file.f, file.p, n, l)?
                 ranges.spans = coalesce_sorted_spans(ranges.spans, 0)
-                let mut raw: Bytes = list.new()
-                read_scan_spans(mut file.handle, ranges.spans, load, mut raw)?
-                stats.bytes_read += list.len(raw)
+                let raw = read_group_spans(mut file.handle, ranges.spans, load)?
+                stats.bytes_read += span_bytes(raw)
                 let grp = stage_loaded_group(file.f, file.p, n, ranges, take raw)?
                 file.next_group += 1
                 stats.groups += 1

@@ -4,7 +4,7 @@ This executable measures `parquet.scan_files_parallel` against generated,
 in-memory Parquet files. Use the same input count when comparing worker
 counts. Range reads, footer parsing, projection, worker startup and shutdown,
 decompression, filtering, grouped aggregates and ordered merging are timed.
-Generating the compressed input and comparing answers happen outside each
+Generating the input and comparing answers happen outside each
 sample. A warm-up scan runs first. This workload excludes disk and network
 latency.
 
@@ -24,7 +24,7 @@ hirsel build . --frozen --release -o scan
 ./scan 4 4 5 composite project
 ```
 
-Arguments are `WORKERS FILES SAMPLES CASE all|project|strings [agg|views|compact [GROUP_ROWS]]`. The executable
+Arguments are `WORKERS FILES SAMPLES CASE all|project|strings|adjacent|separated [agg|views|compact [GROUP_ROWS]]`. The executable
 defaults to four available workers. It checks both the runtime capacity
 and the actual decode width. Each successful sample writes a JSON line
 with elapsed nanoseconds, selected rows, column totals, range bytes and
@@ -34,6 +34,25 @@ The merge callback also verifies increasing file and group ordinals.
 `load_ns` and `merge_ns` sum the time inside the range and merge callbacks.
 These intervals overlap worker execution. They exclude coordinator work
 outside the callbacks and do not measure worker idle time.
+
+## Compare contiguous and separated reads
+
+The `adjacent` and `separated` projections select the same four columns
+from uncompressed files with one distinct URL per row. Both layouts check
+the same generated totals. The second fixture puts an unselected integer
+column between each pair. The scanner can coalesce the four adjacent
+chunks in `adjacent` and must fetch the four ranges individually in `separated`.
+The `reads` count includes metadata and data callbacks. Compare the times
+for each layout at a fixed group size and worker count.
+
+```sh
+for layout in adjacent separated
+do
+  ./scan 1 4 9 none "$layout" agg 100000
+  ./scan 4 4 9 none "$layout" agg 100000
+  ./scan 4 4 9 point "$layout" agg 10000
+done
+```
 
 ## Measure projected string delivery
 
@@ -101,8 +120,10 @@ The workloads adapt Apache Arrow Rust 57.1.0's
 [`benchmark_filters_and_projections`](https://github.com/apache/arrow-rs/blob/779e9bd2ee43d7d882782e6bf6a11ee0944af229/parquet/benches/arrow_reader_row_filter.rs#L418)
 and its four actual source columns, licensed under Apache-2.0. Each file
 has 100,000 rows. Integer fields contain one 9999 point and otherwise
-values in [0,100). Scores are in [0,100). Runs of 1–3 identical strings
-are empty 85% of the time. Ticks repeat every 10,000 rows.
+values in [0,100). Scores are in [0,100). Ticks repeat every 10,000 rows.
+The `all`, `project` and `strings` fixtures use Zstd level 3 and runs of 1–3
+identical strings that are empty 85% of the time. The `adjacent` and
+`separated` fixtures use the uncompressed URLs described above.
 
 | Case | Kept rows |
 |---|---|
@@ -119,7 +140,7 @@ are empty 85% of the time. Ticks repeat every 10,000 rows.
 `all` returns the four columns. `project` hides the predicate columns,
 or selects integer and tick for `none`. Every projected column contributes
 to a checked sum or byte total. The generator uses Hirsel's seeded
-`std.rand`, integer ticks and Zstd level 3. Group size defaults to
+`std.rand` and integer ticks. Group size defaults to
 10,000 rows. Choose a size up to 100,000 that fits the reader's default
 group count and footer limits. A point query
 must read exactly one group per file. These choices exercise
