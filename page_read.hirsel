@@ -3534,13 +3534,25 @@ fn decode_chunk_raw(
                     && data_plain % width == 0
                     && data_plain / width == h.values {
                     check_page_nulls(field, h, h.values, h.values)?
-                    if !raw_reserved {
+                    let first = need_decomp
+                        && !raw_reserved
+                        && run_room(part, rows, h.values) == h.values
+                    if !raw_reserved && !first {
                         raw = spare_bytes(mut zr, run_room(part, rows, h.values) * width)
                         list.reserve(mut raw, run_room(part, init_rows, h.values) * width)
-                        raw_reserved = true
                     }
+                    raw_reserved = true
                     let before = list.len(raw)
-                    if need_decomp {
+                    if first {
+                        load_page(
+                            info.codec,
+                            list.slice(stored, lead, h.stored),
+                            data_plain,
+                            mut raw,
+                            mut zr,
+                        )?
+                        list.truncate(mut raw, data_plain)
+                    } else if need_decomp {
                         decompress_into(
                             info.codec,
                             list.slice(stored, lead, h.stored),

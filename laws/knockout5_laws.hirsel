@@ -3136,6 +3136,7 @@ fn checked_runs_sparse_sums_and_compressed_mixed_pages() -> Result[(), String] {
                 [0u64],
                 [],
                 [BufDict64(clone(list.slice(words, 0, dlen)), clone(want_ids), Uint(64))],
+                [0],
                 row_selection(
                     take mask,
                     if dense {

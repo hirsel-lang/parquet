@@ -2656,6 +2656,7 @@ fn fold_columns[C: shareable + cross, A](
             [c],
             [clone(meta.fields[c])],
             take cols,
+            [0],
             shared.share(selection),
         )
         emit(fold(g, ctx))?
@@ -2716,6 +2717,7 @@ fn fold_filter_columns[C: shareable + cross, A](
         },
         kept,
     )
+    let starts: List[u64] = list.filled(list.len(cols), 0)
     let g = make_column_morsel(
         grp.group_idx,
         grp.rows,
@@ -2724,6 +2726,7 @@ fn fold_filter_columns[C: shareable + cross, A](
         take slots,
         take fields,
         take cols,
+        take starts,
         shared.share(selection),
     )
     emit(fold(g, ctx))?

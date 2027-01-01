@@ -1027,6 +1027,58 @@ pub fn plan_columns(f: File, p: Plan) -> Result[List[Column], Fault] {
     Ok(take cols)
 }
 
+// How many rows a column's buffer holds.
+fn buffer_rows(col: ColBuf) -> u64 {
+    match col {
+        BufBool(vals, _) => list.len(vals),
+        BufRaw32(raw, _, _) => list.len(raw) / 4,
+        BufRaw64(raw, _, _) => list.len(raw) / 8,
+        BufVar(_, offsets, _, _) => int.saturating_sub(list.len(offsets), 1),
+        BufDict32(_, ids, _) | BufDict64(_, ids, _) | BufDictVar(_, _, ids, _) => list.len(ids),
+    }
+}
+
+// Rows `from .. from + rows` of a column in a buffer of their own.
+fn copied_rows(col: ColBuf, from: u64, rows: u64) -> ColBuf {
+    let to = from + rows
+    match col {
+        BufBool(
+            vals,
+            valid,
+        ) => BufBool(clone(rows_of(vals, from, to)), clone(rows_of(valid, from, to))),
+        BufRaw32(
+            raw,
+            valid,
+            kind,
+        ) => BufRaw32(clone(rows_of(raw, from * 4, to * 4)), clone(rows_of(valid, from, to)), kind),
+        BufRaw64(
+            raw,
+            valid,
+            kind,
+        ) => BufRaw64(clone(rows_of(raw, from * 8, to * 8)), clone(rows_of(valid, from, to)), kind),
+        BufVar(data, offsets, valid, is_text) => {
+            let mut ends: List[u64] = list.with_capacity(rows + 1)
+            for i in from .. to + 1 {
+                list.push(mut ends, offsets[i] - offsets[from])
+            }
+            BufVar(
+                clone(list.slice(data, offsets[from], offsets[to])),
+                take ends,
+                clone(rows_of(valid, from, to)),
+                is_text,
+            )
+        },
+        BufDict32(dict, ids, kind) => BufDict32(clone(dict), clone(rows_of(ids, from, to)), kind),
+        BufDict64(dict, ids, kind) => BufDict64(clone(dict), clone(rows_of(ids, from, to)), kind),
+        BufDictVar(
+            data,
+            offsets,
+            ids,
+            is_text,
+        ) => BufDictVar(clone(data), clone(offsets), clone(rows_of(ids, from, to)), is_text),
+    }
+}
+
 /// Appends a decoded `ColumnGroup` directly into `w` without transposing into
 /// `List[Cell]` or `ColumnInput`. Respects `g`'s row filter mask (dropping
 /// filtered-out rows) and preserves dictionary-encoded columns without
@@ -1061,11 +1113,25 @@ pub fn push_decoded_group(mut w: Writer, g: ColumnGroup) -> Result[(), Fault] {
     if out_rows == 0 {
         return Ok(())
     }
+    // The writer takes buffers that hold the rows of the group and no others.
+    let mut own: List[ColBuf] = list.new()
+    let mut whole = true
+    for col in g.cols {
+        whole = whole && buffer_rows(col) == g.rows
+    }
+    if !whole {
+        for i in 0u64 .. n {
+            list.push(mut own, copied_rows(g.cols[i], g.starts[i], g.rows))
+        }
+    }
+    let cols = if list.is_empty(own) {
+        list.slice(g.cols, 0, n)
+    } else {
+        list.slice(own, 0, n)
+    }
     if g.all_pass || out_rows == g.rows {
         for i in 0u64 .. n {
-            if g.fields[i].nullable
-                && !w.columns[i].nullable
-                && colbuf_has_nulls(g.cols[i], g.rows) {
+            if g.fields[i].nullable && !w.columns[i].nullable && colbuf_has_nulls(cols[i], g.rows) {
                 return Error(UnexpectedNull(clone(w.columns[i].name)))
             }
         }
@@ -1075,7 +1141,7 @@ pub fn push_decoded_group(mut w: Writer, g: ColumnGroup) -> Result[(), Fault] {
                 mut w.out,
                 w.flushed,
                 w.columns[i],
-                g.cols[i],
+                cols[i],
                 g.rows,
                 mut w.compression,
                 mut w.page_buf,
@@ -1091,7 +1157,7 @@ pub fn push_decoded_group(mut w: Writer, g: ColumnGroup) -> Result[(), Fault] {
     let at = kept_rows(mask, g.rows, out_rows)
     let mut compacted: List[ColBuf] = list.with_capacity(n)
     for i in 0u64 .. n {
-        let cb = compact_colbuf(g.cols[i], mask, at, g.rows)
+        let cb = compact_colbuf(cols[i], mask, at, g.rows)
         if g.fields[i].nullable && !w.columns[i].nullable && colbuf_has_nulls(cb, out_rows) {
             return Error(UnexpectedNull(clone(w.columns[i].name)))
         }

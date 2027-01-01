@@ -851,6 +851,146 @@ fn piece_selects(trial: u64, r: u64) -> bool {
     }
 }
 
+fn piece_number(name: String, r: u64) -> Option[i64] {
+    match name {
+        "id" => Some(int.narrow(r)),
+        "flag" => Some(
+            if piece_flag(r) {
+                1i64
+            } else {
+                0i64
+            },
+        ),
+        "tier" => Some(int.narrow(piece_tier(r))),
+        _ => piece_code(r),
+    }
+}
+
+// What the column readers make of a group of `rows`, against the rows themselves. Returns the
+// first column that differs.
+fn misread_piece(g: ColumnGroup, rows: List[u64]) -> Option[String] {
+    let fields = group_fields(g)
+    for c in 0u64 .. list.len(fields) {
+        let name = clone(fields[c].name)
+        if name == "note" {
+            let mut want: Bytes = []
+            let mut present = 0u64
+            for r in rows {
+                if let Some(s) = piece_note(r) {
+                    list.append(mut want, string.as_bytes(s))
+                    present += 1
+                }
+            }
+            let mut got: Bytes = []
+            let read = col_fold_var(
+                g,
+                c,
+                0u64,
+                scoped fn(n: u64, s: Bytes) -> u64 {
+                    list.append(mut got, s)
+                    n + 1
+                },
+            )
+            let agg = col_agg_var(g, c)
+            if got != want
+                || read != present
+                || agg.count != present
+                || agg.total_bytes != list.len(want) {
+                return Some(take name)
+            }
+            continue
+        }
+        let mut want: List[u64] = []
+        let mut valid: Bytes = []
+        let mut sum = 0i64
+        let mut most = 0i64
+        let mut present = 0u64
+        for r in rows {
+            let v = piece_number(name, r)
+            list.push(mut want, int.truncate(option.unwrap_or(v, 0)))
+            list.push(
+                mut valid,
+                if v == None {
+                    0u8
+                } else {
+                    1u8
+                },
+            )
+            if let Some(x) = v {
+                sum += x
+                most = order.max(most, x)
+                present += 1
+            }
+        }
+        let agg = col_agg_i64(g, c)
+        if agg.count != present || agg.sum != sum || (present > 0 && agg.max != most) {
+            return Some(take name)
+        }
+        let mut counts: List[u64] = []
+        if col_dict_counts(g, c, mut counts) {
+            let mut total = 0i64
+            for id in 0u64 .. list.len(counts) {
+                let entry: i64 = if col_layout(g, c) == Dict32Layout {
+                    int.widen(col_dict_u32(g, c)[id])
+                } else {
+                    int.truncate(col_dict_u64(g, c)[id])
+                }
+                total += entry * int.narrow(counts[id])
+            }
+            if total != sum {
+                return Some(take name)
+            }
+        }
+        let mut words: List[u64] = []
+        let mut flags: Bytes = []
+        match col_layout(g, c) {
+            Fixed32Layout | Dict32Layout => {
+                let mut halves: List[u32] = []
+                col_gather_u32(g, c, mut halves, mut flags)
+                for w in halves {
+                    list.push(mut words, int.widen(w))
+                }
+            },
+            Fixed64Layout | Dict64Layout => col_gather_u64(g, c, mut words, mut flags),
+            BoolLayout | VarLayout | DictVarLayout => continue,
+        }
+        if words != want || flags != valid {
+            return Some(take name)
+        }
+    }
+    None
+}
+
+// Writes a group of `rows` to a file of its own and reads that.
+fn misread_copy(g: ColumnGroup, rows: List[u64]) -> Result[Option[String], Fault] {
+    let mut columns: List[Column] = []
+    let mut names: List[String] = []
+    for f in group_fields(g) {
+        list.push(mut names, clone(f.name))
+        list.push(
+            mut columns,
+            Column(name: clone(f.name), kind: option.unwrap(f.kind), nullable: f.nullable),
+        )
+    }
+    let mut w = writer(take columns, Uncompressed, PIECE_ROWS) ?=> |e| Rejected(e)
+    push_decoded_group(mut w, g)?
+    let data = finish(take w)
+    let f = open(data, limits())?
+    let p = plan(f, Query(columns: Some(take names), groups: None, filter: None))?
+    let read = fold_column_groups(
+        f,
+        p,
+        data,
+        [],
+        limits(),
+        shared.new(clone(rows)),
+        fn(g: ColumnGroup, rows: Shared[List[u64]]) -> Option[String] {
+            misread_piece(g, rows)
+        },
+    )?
+    Ok(clone(read[0]))
+}
+
 // Reads a group of the piece file and returns the rows after the last one it checked.
 fn scan_pieces(mut rows: GroupReader[ScanHandle], source: ScanSource) -> Result[u64, Fault] {
     let trial = source.arg
@@ -859,6 +999,7 @@ fn scan_pieces(mut rows: GroupReader[ScanHandle], source: ScanSource) -> Result[
         mut rows,
         scoped fn(g: ColumnGroup) -> Result[(), Fault] {
             let mask = group_row_mask(g)
+            let mut picked: List[u64] = []
             for i in 0u64 .. group_rows(g) {
                 if !list.is_empty(mask) && mask[i] == 0 {
                     continue
@@ -885,7 +1026,14 @@ fn scan_pieces(mut rows: GroupReader[ScanHandle], source: ScanSource) -> Result[
                         return Error(Shape("row \(next) of \(fields[c].name) in query \(trial)"))
                     }
                 }
+                list.push(mut picked, next)
                 next += 1
+            }
+            if let Some(name) = misread_piece(g, picked) {
+                return Error(Shape("\(name) before row \(next) in query \(trial)"))
+            }
+            if let Some(name) = misread_copy(g, picked)? {
+                return Error(Shape("written \(name) before row \(next) in query \(trial)"))
             }
             Ok(())
         },

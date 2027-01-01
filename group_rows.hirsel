@@ -185,7 +185,7 @@ fn decode_runs[H](
         load_page_index(mut column, mut handle, load, mut loaded, rows, l)?
     }
     while column.part.decoded <= from {
-        start_run(mut column.part)
+        start_run(mut column.part, mut zr)
         while column.part.decoded == column.part.run {
             let left = column.at.raw_len - column.done
             let length = order.min(column.window, left)
@@ -235,7 +235,7 @@ fn decode_runs[H](
             let mut live = clone(list.slice(mask, run, end))
             let mut left = list.count_byte(live, 0, end - run, 1u8)
             let before = left
-            eval_col_terms_and_into(column.terms, col, end - run, mut live, mut left)
+            eval_col_terms_and_into(column.terms, col, 0, end - run, mut live, mut left)
             list.copy_from_slice(mut mask, run, live)
             kept -= before - left
             restore_run(mut column.part, take col)
@@ -245,10 +245,12 @@ fn decode_runs[H](
 }
 
 // Empties the buffers of the run before and starts the next one.
-fn start_run(mut part: ColumnPart) {
+fn start_run(mut part: ColumnPart, mut zr: DecodeReuse) {
     part.run = part.decoded
     part.any_unapplied_page = false
-    list.clear(mut part.raw)
+    // Its bytes stay, for a page to decode over (`load_page`).
+    keep_bytes(mut zr, replace(mut part.raw, list.new()))
+    part.raw_reserved = false
     list.clear(mut part.valid)
     list.clear(mut part.ids)
     if !list.is_empty(part.offsets) {
@@ -285,132 +287,6 @@ fn restore_run(mut part: ColumnPart, take col: ColBuf) {
     }
 }
 
-fn copied_bytes(mut zr: DecodeReuse, xs: Bytes, from: u64, to: u64) -> Bytes {
-    let mut out = spare_bytes(mut zr, to - from)
-    list.append(mut out, list.slice(xs, from, to))
-    take out
-}
-
-fn copied_valid(mut zr: DecodeReuse, xs: Bytes, from: u64, to: u64) -> Bytes {
-    if list.is_empty(xs) {
-        list.new()
-    } else {
-        copied_bytes(mut zr, xs, from, to)
-    }
-}
-
-// Lends the decoded rows `from .. to` of a column: its whole run, or a copy of some of its
-// rows with the dictionary itself.
-fn lend_rows(mut part: ColumnPart, kind: Kind, from: u64, to: u64, mut zr: DecodeReuse) -> ColBuf {
-    let run = take_run(mut part, kind, mut zr)
-    if from == part.run && to == part.decoded {
-        return take run
-    }
-    let a = from - part.run
-    let b = to - part.run
-    match take run {
-        BufRaw32(take raw, take valid, _) => {
-            let out = BufRaw32(
-                copied_bytes(mut zr, raw, a * 4, b * 4),
-                copied_valid(mut zr, valid, a, b),
-                kind,
-            )
-            part.raw = take raw
-            part.valid = take valid
-            take out
-        },
-        BufRaw64(take raw, take valid, _) => {
-            let out = BufRaw64(
-                copied_bytes(mut zr, raw, a * 8, b * 8),
-                copied_valid(mut zr, valid, a, b),
-                kind,
-            )
-            part.raw = take raw
-            part.valid = take valid
-            take out
-        },
-        BufBool(take raw, take valid) => {
-            let out = BufBool(copied_bytes(mut zr, raw, a, b), copied_valid(mut zr, valid, a, b))
-            part.raw = take raw
-            part.valid = take valid
-            take out
-        },
-        BufDict32(take dict, take ids, _) => {
-            let some = copied_ids(mut zr, ids, a, b)
-            part.ids = take ids
-            BufDict32(take dict, take some, kind)
-        },
-        BufDict64(take dict, take ids, _) => {
-            let some = copied_ids(mut zr, ids, a, b)
-            part.ids = take ids
-            BufDict64(take dict, take some, kind)
-        },
-        BufVar(take data, take offsets, take valid, is_text) => {
-            let base = offsets[a]
-            let mut some = spare_u64(mut zr, b - a + 1)
-            list.reserve(mut some, b - a + 1)
-            for i in a .. b + 1 {
-                list.push(mut some, offsets[i] - base)
-            }
-            let out = BufVar(
-                copied_bytes(mut zr, data, base, offsets[b]),
-                take some,
-                copied_valid(mut zr, valid, a, b),
-                is_text,
-            )
-            part.raw = take data
-            part.offsets = take offsets
-            part.valid = take valid
-            take out
-        },
-        BufDictVar(take data, take offsets, take ids, is_text) => {
-            let some = copied_ids(mut zr, ids, a, b)
-            part.ids = take ids
-            BufDictVar(take data, take offsets, take some, is_text)
-        },
-    }
-}
-
-fn copied_ids(mut zr: DecodeReuse, ids: List[u32], from: u64, to: u64) -> List[u32] {
-    let mut out = spare_u32(mut zr, to - from)
-    list.append(mut out, list.slice(ids, from, to))
-    take out
-}
-
-// Takes back what `lend_rows` lent for the same rows.
-fn return_rows(mut part: ColumnPart, from: u64, to: u64, take col: ColBuf, mut zr: DecodeReuse) {
-    if from == part.run && to == part.decoded {
-        restore_run(mut part, take col)
-        return
-    }
-    match take col {
-        BufRaw32(take raw, take valid, _)
-            | BufRaw64(take raw, take valid, _)
-            | BufBool(take raw, take valid) => {
-            keep_bytes(mut zr, take raw)
-            keep_bytes(mut zr, take valid)
-        },
-        BufDict32(take dict, take ids, _) => {
-            part.dict32 = take dict
-            keep_u32(mut zr, take ids)
-        },
-        BufDict64(take dict, take ids, _) => {
-            part.dict = take dict
-            keep_u32(mut zr, take ids)
-        },
-        BufVar(take data, take offsets, take valid, _) => {
-            keep_bytes(mut zr, take data)
-            keep_u64(mut zr, take offsets)
-            keep_bytes(mut zr, take valid)
-        },
-        BufDictVar(take data, take offsets, take ids, _) => {
-            part.dict_data = take data
-            part.dict_offsets = take offsets
-            keep_u32(mut zr, take ids)
-        },
-    }
-}
-
 // Makes row `from` of column `c` decoded and returns where its run ends, or `to` if sooner.
 fn reach_row[H](mut g: GroupReader[H], c: u64, from: u64, to: u64) -> Result[u64, Fault] {
     decode_runs(
@@ -438,12 +314,14 @@ fn any_selected[H](g: GroupReader[H], from: u64, to: u64) -> bool {
 fn test_residuals[H](mut g: GroupReader[H], from: u64, to: u64) {
     let width = list.len(g.columns)
     let mut cols: List[ColBuf] = list.with_capacity(width)
+    let mut starts: List[u64] = list.with_capacity(width)
     for c in 0u64 .. width {
         let kind = g.columns[c].kind
+        list.push(mut starts, from - order.min(from, g.columns[c].part.run))
         list.push(
             mut cols,
             if g.in_residual[c] {
-                lend_rows(mut g.columns[c].part, kind, from, to, mut g.zr)
+                take_run(mut g.columns[c].part, kind, mut g.zr)
             } else {
                 empty_col_buf(kind)
             },
@@ -453,7 +331,7 @@ fn test_residuals[H](mut g: GroupReader[H], from: u64, to: u64) {
     let mut left = list.count_byte(live, 0, to - from, 1u8)
     let before = left
     for p in g.residuals {
-        eval_pred_and_into(p, cols, to - from, mut live, mut left)
+        eval_pred_and_into(p, cols, starts, to - from, mut live, mut left)
     }
     if left == 0 {
         list.fill_slice(mut live, 0, to - from, 0u8)
@@ -463,7 +341,7 @@ fn test_residuals[H](mut g: GroupReader[H], from: u64, to: u64) {
     let mut c = 0u64
     for take col in cols {
         if g.in_residual[c] {
-            return_rows(mut g.columns[c].part, from, to, take col, mut g.zr)
+            restore_run(mut g.columns[c].part, take col)
         }
         c += 1
     }
@@ -511,12 +389,15 @@ fn next_rows[H](mut g: GroupReader[H]) -> Result[Option[ColumnGroup], Fault] {
     Ok(None)
 }
 
+// Lends every column's decoded run, of which the group covers rows `from .. to`.
 fn lend_group[H](mut g: GroupReader[H], from: u64, to: u64) -> ColumnGroup {
     let rows = to - from
     let mut cols: List[ColBuf] = list.with_capacity(list.len(g.col_indices))
+    let mut starts: List[u64] = list.with_capacity(list.len(g.col_indices))
     for c in 0u64 .. list.len(g.col_indices) {
         let kind = g.columns[c].kind
-        list.push(mut cols, lend_rows(mut g.columns[c].part, kind, from, to, mut g.zr))
+        list.push(mut starts, from - g.columns[c].part.run)
+        list.push(mut cols, take_run(mut g.columns[c].part, kind, mut g.zr))
     }
     let kept = if list.is_empty(g.mask) {
         rows
@@ -536,6 +417,7 @@ fn lend_group[H](mut g: GroupReader[H], from: u64, to: u64) -> ColumnGroup {
         replace(mut g.col_indices, list.new()),
         replace(mut g.fields, list.new()),
         take cols,
+        take starts,
         row_selection(take mask, kept),
     )
 }
@@ -552,9 +434,7 @@ pub fn each_rows[H](
             return Ok(())
         }
         let done = step(piece)
-        let to = g.next
         let ColumnGroup(
-            rows,
             cols: take cols,
             fields: take fields,
             col_indices: take col_indices,
@@ -564,7 +444,7 @@ pub fn each_rows[H](
         g.col_indices = take col_indices
         let mut c = 0u64
         for take col in cols {
-            return_rows(mut g.columns[c].part, to - rows, to, take col, mut g.zr)
+            restore_run(mut g.columns[c].part, take col)
             c += 1
         }
         done?
