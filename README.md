@@ -201,6 +201,15 @@ context and your own accumulator.
 and range bytes including metadata. `workers <= 1` runs serially. A scan
 opens its pool once even when individual files have only one group.
 
+To find the first rows by one column, such as the ten earliest matches, call
+`scan_files_top` instead. It takes the column after the query, as
+`Lowest(name)` or `Highest(name)`, and its `merge` returns the key of the last
+row you would still keep, or `None` while you have room. The scan starts with
+the row groups whose statistics allow the best keys. Each later group is
+skipped when its statistics cannot reach that key, and otherwise decodes only
+rows that can, ties included. Rows with a null or NaN key must rank last. All
+footers are read first and stay in memory.
+
 See the [real file and range tests](laws/scan_laws.hirsel) and the
 [scan benchmark](tools/scan/README.md). To choose a projection,
 [inspect the footers](tools/inspect/README.md) for per-file schemas,

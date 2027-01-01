@@ -88,6 +88,56 @@ type ScanJob[H, C: cross, A: cross]: cross {
     fold: fn(mut GroupReader[H], C) -> Result[A, Fault],
 }
 
+// Opens the next file, plans the query on it and checks that it projects the same columns
+// as the files before it.
+fn open_scan_file[H, C: cross](
+    mut schema: List[(String, Kind)],
+    mut stats: ScanStats,
+    q: Query,
+    l: Limits,
+    ctx: C,
+    open_file: fn(C, u64) -> Result[(H, u64), Fault],
+    load: LoadRange[H],
+) -> Result[(File, Plan), Fault] {
+    let (handle, size) = open_file(ctx, stats.files)?
+    let mut h = take handle
+    let (f, metadata_bytes) = open_io(mut h, size, l, load)?
+    stats.bytes_read += metadata_bytes
+    let p = plan(f, q)?
+    if stats.files > 0 && list.len(p.columns) != list.len(schema) {
+        return Error(Shape("different projected width"))
+    }
+    for j in 0u64 .. list.len(p.columns) {
+        let i = p.columns[j]
+        let name = f.fields[i].name
+        let k = readable(f, i)?
+        if stats.files == 0 {
+            list.push(mut schema, (clone(name), k))
+        } else {
+            let (prior, kind) = schema[j]
+            if name != prior || k != kind {
+                return Error(Incompatible(clone(name)))
+            }
+        }
+    }
+    stats.files += 1
+    stats.skipped += list.len(p.skipped)
+    Ok((take f, take p))
+}
+
+fn stage_scan_group(
+    f: File,
+    p: Plan,
+    n: u64,
+    file: u64,
+    meta: Shared[ReadMeta],
+    l: Limits,
+) -> Result[ScanGroup, Fault] {
+    let offsets = SpanIndex(direct: true, data_len: f.size, entries: list.new())
+    let grp = stage_group_ref(f, p, n, offsets, l)?
+    Ok(ScanGroup(file, meta: shared.share(meta), grp: take grp))
+}
+
 fn next_scan_group[H, C: cross](
     mut current: Option[ScanFile],
     mut schema: List[(String, Kind)],
@@ -103,44 +153,17 @@ fn next_scan_group[H, C: cross](
         if let Some(mut file) = current {
             let n = file.next_group
             if n < list.len(file.p.groups) {
-                let offsets = SpanIndex(direct: true, data_len: file.f.size, entries: list.new())
-                let grp = stage_group_ref(file.f, file.p, n, offsets, l)?
+                let group = stage_scan_group(file.f, file.p, n, stats.files - 1, file.meta, l)?
                 file.next_group += 1
                 stats.groups += 1
-                return Ok(Some(ScanGroup(
-                    file: stats.files - 1,
-                    meta: shared.share(file.meta),
-                    grp: take grp,
-                )))
+                return Ok(Some(take group))
             }
         }
         current = None
         if stats.files == files {
             return Ok(None)
         }
-        let (handle, size) = open_file(ctx, stats.files)?
-        let mut h = take handle
-        let (f, metadata_bytes) = open_io(mut h, size, l, load)?
-        stats.bytes_read += metadata_bytes
-        let p = plan(f, q)?
-        if stats.files > 0 && list.len(p.columns) != list.len(schema) {
-            return Error(Shape("different projected width"))
-        }
-        for j in 0u64 .. list.len(p.columns) {
-            let i = p.columns[j]
-            let name = f.fields[i].name
-            let k = readable(f, i)?
-            if stats.files == 0 {
-                list.push(mut schema, (clone(name), k))
-            } else {
-                let (prior, kind) = schema[j]
-                if name != prior || k != kind {
-                    return Error(Incompatible(clone(name)))
-                }
-            }
-        }
-        stats.files += 1
-        stats.skipped += list.len(p.skipped)
+        let (take f, take p) = open_scan_file(mut schema, mut stats, q, l, ctx, open_file, load)?
         if !list.is_empty(p.groups) {
             let meta = shared.new(build_read_meta_untyped(f, p, l)?)
             current = Some(ScanFile(f: take f, p: take p, meta: take meta, next_group: 0))
@@ -205,7 +228,7 @@ pub fn scan_files_parallel[H, C: cross, A: cross](
     let admitted = fold_ordered::[ScanJob[H, C, A], (u64, A)](
         tasks,
         workers,
-        scoped fn() -> Result[Option[OrderedJob[ScanJob[H, C, A]]], Fault] {
+        scoped fn(_bound: Option[Cell]) -> Result[Option[OrderedJob[ScanJob[H, C, A]]], Fault] {
             let group = next_scan_group(
                 mut current,
                 mut schema,
@@ -235,10 +258,195 @@ pub fn scan_files_parallel[H, C: cross, A: cross](
             )))
         },
         fold_scanned_group,
-        scoped fn(file: u64, group: u64, take part: (u64, A)) -> Result[(), Fault] {
+        scoped fn(file: u64, group: u64, take part: (u64, A)) -> Result[Option[Cell], Fault] {
             let (read, take a) = take part
             loaded += read
-            merge(file, group, take a)
+            merge(file, group, take a)?
+            Ok(None)
+        },
+    )?
+    stats.bytes_read += loaded
+    stats.workers = admitted
+    Ok(stats)
+}
+
+/// The column that ranks the rows of `scan_files_top`, lowest or highest value first.
+pub type ScanOrder = Lowest(String) | Highest(String)
+
+// A row group that may hold rows, with the best key its statistics allow.
+type RankedGroup {
+    file: u64,
+    group: u64,
+    best: Option[Cell],
+}
+
+fn best_key(f: File, group: u64, by: ScanOrder) -> Option[Cell] {
+    let (name, low) = match by {
+        Lowest(name) => (name, true),
+        Highest(name) => (name, false),
+    }
+    let i = field_index(f, name)?
+    let s = f.groups[group].chunks[i].stats
+    let best = if low {
+        clone(s.min)
+    } else {
+        clone(s.max)
+    }
+    ranking_key(take best)
+}
+
+// A null or NaN ranks behind every value, so it bounds nothing.
+fn ranking_key(take key: Option[Cell]) -> Option[Cell] {
+    if let Some(k) = key {
+        if compare(k, k) == None {
+            return None
+        }
+    }
+    take key
+}
+
+// Groups without statistics come first, since they may hold any key.
+fn rank_groups(mut groups: List[RankedGroup], by: ScanOrder) {
+    let low = match by {
+        Lowest(_) => true,
+        Highest(_) => false,
+    }
+    list.sort(
+        mut groups,
+        scoped fn(a: RankedGroup, b: RankedGroup) -> Order {
+            let keys = match (a.best, b.best) {
+                (Some(x), Some(y)) => option.unwrap_or(compare(x, y), 0i8),
+                (None, Some(_)) => return Less,
+                (Some(_), None) => return Greater,
+                (None, None) => 0i8,
+            }
+            let ranked = if low {
+                order.compare(keys, 0i8)
+            } else {
+                order.compare(0i8, keys)
+            }
+            if ranked != Equal {
+                return ranked
+            }
+            order.compare((a.file, a.group), (b.file, b.group))
+        },
+    )
+}
+
+fn within_bound(by: ScanOrder, bound: Cell) -> Pred {
+    match by {
+        Lowest(name) => Le(clone(name), clone(bound)),
+        Highest(name) => Ge(clone(name), clone(bound)),
+    }
+}
+
+/// Scan for the first rows by one column, such as the ten earliest. This is
+/// `scan_files_parallel` with row groups visited by their statistics, those that may hold the
+/// best keys first, and with rows left out that cannot win any more. `merge` returns the key
+/// of the last row it would keep now, or `None` while it has room. Every group that starts
+/// later reads only rows whose key is at least as good, ties included, and a group whose
+/// statistics rule that out is skipped. Rows with a null or NaN key must rank last,
+/// because no bound lets them through. `by` has to be one of the query's columns.
+///
+/// The calling unit reads every footer before the first group and keeps them for the whole
+/// scan. Merges come in the order the groups are visited.
+pub fn scan_files_top[H, C: cross, A: cross](
+    tasks: Tasks,
+    workers: u64,
+    files: u64,
+    query: Query,
+    by: ScanOrder,
+    l: Limits,
+    context: scoped fn() -> C,
+    open_file: fn(C, u64) -> Result[(H, u64), Fault],
+    load: fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault],
+    fold: fn(mut GroupReader[H], C) -> Result[A, Fault],
+    merge: scoped fn(u64, u64, take A) -> Result[Option[Cell], Fault],
+) -> Result[ScanStats, Fault] {
+    let mut stats = ScanStats(files: 0, groups: 0, skipped: 0, bytes_read: 0, workers: 0)
+    if files == 0 {
+        return Ok(stats)
+    }
+    let ctx = context()
+    let mut schema: List[(String, Kind)] = list.new()
+    let mut opened: List[File] = list.with_capacity(files)
+    let mut ranked: List[RankedGroup] = list.new()
+    for file in 0u64 .. files {
+        let (take f, p) = open_scan_file(mut schema, mut stats, query, l, ctx, open_file, load)?
+        for group in p.groups {
+            list.push(mut ranked, RankedGroup(file, group, best: best_key(f, group, by)))
+        }
+        list.push(mut opened, take f)
+    }
+    let key = match by {
+        Lowest(name) | Highest(name) => name,
+    }
+    if !std.list.any(
+        schema,
+        scoped fn(c: (String, Kind)) -> bool {
+            c.0 == key
+        },
+    ) {
+        return Error(NoColumn(clone(key)))
+    }
+    rank_groups(mut ranked, by)
+    let mut next = 0u64
+    let mut loaded = 0u64
+    let admitted = fold_ordered::[ScanJob[H, C, A], (u64, A)](
+        tasks,
+        workers,
+        scoped fn(bound: Option[Cell]) -> Result[Option[OrderedJob[ScanJob[H, C, A]]], Fault] {
+            while next < list.len(ranked) {
+                let file = ranked[next].file
+                let group = ranked[next].group
+                next += 1
+                let f = opened[file]
+                let mut filters: List[Pred] = list.new()
+                if let Some(given) = query.filter {
+                    list.push(mut filters, clone(given))
+                }
+                if let Some(key) = bound {
+                    list.push(mut filters, within_bound(by, key))
+                }
+                let filter = if list.is_empty(filters) {
+                    None
+                } else {
+                    Some(And(take filters))
+                }
+                let q = Query(
+                    columns: clone(query.columns),
+                    groups: Some([group]),
+                    filter: take filter,
+                )
+                let p = plan(f, q)?
+                if list.is_empty(p.groups) {
+                    stats.skipped += 1
+                    continue
+                }
+                let meta = shared.new(build_read_meta_untyped(f, p, l)?)
+                let ScanGroup(take meta, take grp, ..) = stage_scan_group(f, p, 0, file, meta, l)?
+                stats.groups += 1
+                return Ok(Some(OrderedJob(
+                    file,
+                    group,
+                    job: ScanJob(
+                        ctx: context(),
+                        file,
+                        meta: take meta,
+                        grp: shared.new(take grp),
+                        open_file,
+                        load,
+                        fold,
+                    ),
+                )))
+            }
+            Ok(None)
+        },
+        fold_scanned_group,
+        scoped fn(file: u64, group: u64, take part: (u64, A)) -> Result[Option[Cell], Fault] {
+            let (read, take a) = take part
+            loaded += read
+            Ok(ranking_key(merge(file, group, take a)?))
         },
     )?
     stats.bytes_read += loaded
@@ -268,12 +476,13 @@ fn run_ordered[J: cross, A: cross](
     }
 }
 
+// `emit` may return a key that bounds the rows still wanted. `next` gets the latest one.
 fn fold_ordered[J: cross, A: cross](
     tasks: Tasks,
     workers: u64,
-    next: scoped fn() -> Result[Option[OrderedJob[J]], Fault],
+    next: scoped fn(Option[Cell]) -> Result[Option[OrderedJob[J]], Fault],
     run: fn(take J, mut DecodeReuse) -> Result[A, Fault],
-    emit: scoped fn(u64, u64, take A) -> Result[(), Fault],
+    emit: scoped fn(u64, u64, take A) -> Result[Option[Cell], Fault],
 ) -> Result[u64, Fault] {
     if workers > 1 {
         let pool = open_fold_pool_parallel::[(), Ordered[J, A]](tasks, workers)?
@@ -287,11 +496,12 @@ fn fold_ordered[J: cross, A: cross](
         close_fold_pool_parallel(take pool)
     }
     let mut zr = new_decode_reuse()
+    let mut bound: Option[Cell] = None
     loop {
-        let Some(OrderedJob(file, group, take job)) = next()? else {
+        let Some(OrderedJob(file, group, take job)) = next(bound)? else {
             return Ok(1)
         }
-        emit(file, group, run(take job, mut zr)?)?
+        bound = emit(file, group, run(take job, mut zr)?)?
     }
 }
 
@@ -305,9 +515,9 @@ const WINDOW_PER_WORKER: u64 = 3
 
 fn parallel_ordered[J: cross, A: cross](
     pool: FoldPool[(), Ordered[J, A]],
-    next: scoped fn() -> Result[Option[OrderedJob[J]], Fault],
+    next: scoped fn(Option[Cell]) -> Result[Option[OrderedJob[J]], Fault],
     run: fn(take J, mut DecodeReuse) -> Result[A, Fault],
-    emit: scoped fn(u64, u64, take A) -> Result[(), Fault],
+    emit: scoped fn(u64, u64, take A) -> Result[Option[Cell], Fault],
 ) -> Result[(), Fault] {
     let Some(rx) = pool.rx else {
         return Error(Decode)
@@ -323,6 +533,7 @@ fn parallel_ordered[J: cross, A: cross](
     let mut head = 0u64
     let mut queued = 0u64
     let mut ended = false
+    let mut bound: Option[Cell] = None
     let mut stage_fault: Option[Fault] = None
     loop {
         while queued < width && !ended {
@@ -335,7 +546,7 @@ fn parallel_ordered[J: cross, A: cross](
             if waiting[w] == GROUPS_PER_WORKER {
                 break
             }
-            match next() {
+            match next(bound) {
                 Ok(None) => {
                     ended = true
                 },
@@ -401,7 +612,7 @@ fn parallel_ordered[J: cross, A: cross](
                     return Error(Decode)
                 }
                 let (file, group) = labels[head]
-                emit(file, group, result?)?
+                bound = emit(file, group, result?)?
                 queued -= 1
                 head = (head + 1) % width
             },

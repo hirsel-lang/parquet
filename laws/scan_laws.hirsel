@@ -952,3 +952,268 @@ pub fn group_pieces_hold_the_selected_rows_in_order(tasks: Tasks) -> Result[(), 
     }
     Ok(())
 }
+
+const TOP_GROUPS: u64 = 8
+
+const TOP_ROWS: u64 = 20
+
+// The keys of a group overlap those of others and repeat. Two groups have no statistics.
+fn top_key(shift: u64, row: u64) -> Option[f64] {
+    let g = row / TOP_ROWS
+    if g == 3 || row % 9 == 0 {
+        return None
+    }
+    if g == 5 || row % 11 == 0 {
+        return Some(std.float.NAN)
+    }
+    let n: i64 = int.narrow((g * 5 + shift) % TOP_GROUPS * 3 + row * 7 % 10)
+    Some(float.from_int(n) - 12.0)
+}
+
+fn top_file(shift: u64) -> Result[Bytes, String] {
+    let mut w = writer(
+        [
+            Column(name: "side", kind: Int(64), nullable: false),
+            Column(name: "row", kind: Int(64), nullable: false),
+            Column(name: "key", kind: Double, nullable: true),
+        ],
+        Uncompressed,
+        TOP_ROWS,
+    )
+        ?=> |_| "writer"
+    for row in 0u64 .. TOP_GROUPS * TOP_ROWS {
+        push_i64(mut w, int.narrow(row % 4))
+        push_i64(mut w, int.narrow(row))
+        match top_key(shift, row) {
+            None => push_null(mut w),
+            Some(x) => push_f64(mut w, x),
+        }
+    }
+    Ok(finish(take w))
+}
+
+type TopRow: plain + cross {
+    key: Option[f64],
+    row: i64,
+}
+
+fn top_before(a: TopRow, b: TopRow, low: bool) -> Order {
+    let value = fn(r: TopRow) -> Option[f64] {
+        let x = r.key?
+        if std.float.is_nan(x) {
+            None
+        } else {
+            Some(x)
+        }
+    }
+    match (value(a), value(b)) {
+        (Some(_), None) => return Less,
+        (None, Some(_)) => return Greater,
+        (Some(x), Some(y)) => if x < y || x > y {
+            return if (x < y) == low {
+                Less
+            } else {
+                Greater
+            }
+        },
+        (None, None) => {},
+    }
+    order.compare(a.row, b.row)
+}
+
+fn keep_top(mut rows: List[TopRow], k: u64, low: bool) {
+    list.sort(
+        mut rows,
+        scoped fn(a: TopRow, b: TopRow) -> Order {
+            top_before(a, b, low)
+        },
+    )
+    if list.len(rows) > k {
+        list.truncate(mut rows, k)
+    }
+}
+
+fn scan_top_rows(
+    mut rows: GroupReader[ScanHandle],
+    _source: ScanSource,
+) -> Result[List[TopRow], Fault] {
+    let mut out: List[TopRow] = []
+    each_rows(
+        mut rows,
+        scoped fn(g: ColumnGroup) -> Result[(), Fault] {
+            for r in 0u64 .. group_rows(g) {
+                let Signed(row) = col_cell(g, 1, r) else {
+                    continue
+                }
+                let key = if let Real(x) = col_cell(g, 0, r) {
+                    Some(x)
+                } else {
+                    None
+                }
+                list.push(mut out, TopRow(key, row))
+            }
+            Ok(())
+        },
+    )?
+    Ok(take out)
+}
+
+fn scan_top(
+    tasks: Tasks,
+    workers: u64,
+    files: u64,
+    source: ScanSource,
+    low: bool,
+    filter: Option[Pred],
+    k: u64,
+) -> Result[(List[TopRow], ScanStats), String] {
+    let mut kept: List[TopRow] = []
+    let stats = scan_files_top(
+        tasks,
+        workers,
+        files,
+        Query(columns: Some(["key", "row"]), groups: None, filter: clone(filter)),
+        if low {
+            Lowest("key")
+        } else {
+            Highest("key")
+        },
+        limits(),
+        scoped fn() -> ScanSource {
+            clone(source)
+        },
+        open_scan_source,
+        load_scan_source,
+        scan_top_rows,
+        scoped fn(file: u64, _group: u64, take part: List[TopRow]) -> Result[Option[Cell], Fault] {
+            let base: i64 = int.narrow(file * 1000)
+            for r in part {
+                list.push(mut kept, TopRow(key: r.key, row: base + r.row))
+            }
+            keep_top(mut kept, k, low)
+            if list.len(kept) < k {
+                return Ok(None)
+            }
+            Ok(Some(
+                match kept[k - 1].key {
+                    Some(x) => Real(x),
+                    None => Missing,
+                },
+            ))
+        },
+    )
+        ?=> |f| "top scan failed: \(reason(f))"
+    Ok((take kept, stats))
+}
+
+@test
+pub fn top_scans_keep_the_first_rows_of_a_full_sort(tasks: Tasks) -> Result[(), String] {
+    let mut source = scan_source(shared.new(top_file(0)?), 0)
+    source.other = shared.new(top_file(3)?)
+    source.odd = 1
+    for filtered in [false, true] {
+        let mut all: List[TopRow] = []
+        for file in 0u64 .. 3 {
+            for row in 0u64 .. TOP_GROUPS * TOP_ROWS {
+                if !filtered || row % 4 > 1 {
+                    let key = top_key(
+                        if file == 1 {
+                            3u64
+                        } else {
+                            0u64
+                        },
+                        row,
+                    )
+                    list.push(mut all, TopRow(key, row: int.narrow(file * 1000 + row)))
+                }
+            }
+        }
+        for low in [true, false] {
+            for k in [1u64, 7u64, 60u64, 400u64] {
+                let mut want = clone(all)
+                keep_top(mut want, k, low)
+                let filter = if filtered {
+                    Some(Gt("side", Signed(1)))
+                } else {
+                    None
+                }
+                for w in [1u64, 3u64] {
+                    let (got, _) = scan_top(tasks, w, 3, source, low, filter, k)?
+                    let mut same = list.len(got) == list.len(want)
+                    for i in 0u64 .. order.min(list.len(got), list.len(want)) {
+                        same = same && got[i].row == want[i].row
+                    }
+                    if !same {
+                        return Error(
+                            "wrong first \(k) rows, low=\(low) filtered=\(filtered) w=\(w)",
+                        )
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// The best keys are in the last file's third group. Every other group is out of bounds, so
+// the scan has to start there and stop there.
+@test
+pub fn top_scans_load_only_groups_that_can_still_win(tasks: Tasks) -> Result[(), String] {
+    for low in [true, false] {
+        let file = fn(best: Option[u64], low: bool) -> Result[Bytes, String] {
+            let mut w = writer(
+                [
+                    Column(name: "key", kind: Double, nullable: true),
+                    Column(name: "row", kind: Int(64), nullable: false),
+                ],
+                Uncompressed,
+                10,
+            )
+                ?=> |_| "writer"
+            for row in 0u64 .. 40 {
+                let n: i64 = int.narrow(row % 10)
+                let x: f64 = float.from_int(n)
+                    + if best == Some(row / 10) {
+                        0.0
+                    } else {
+                        9.5
+                    }
+                push_f64(
+                    mut w,
+                    if low {
+                        x
+                    } else {
+                        -x
+                    },
+                )
+                push_i64(mut w, int.narrow(row))
+            }
+            Ok(finish(take w))
+        }
+        let plain_file = file(None, low)?
+        let best_file = file(Some(2), low)?
+        let f = open(best_file, limits()) ?=> |_| "read fixture"
+        let mut barred: List[(u64, u64)] = []
+        for g in [0u64, 1u64, 3u64] {
+            for c in f.groups[g].chunks {
+                list.push(mut barred, (c.offset, c.length))
+            }
+        }
+        let payload = list.len(plain_file) - scan_metadata_size(plain_file)
+        let mut source = scan_source(shared.new(take plain_file), 0)
+        source.odd = 1
+        source.other = shared.new(take best_file)
+        source.barred = shared.new([(4, payload)])
+        source.other_barred = shared.new(take barred)
+        let (got, stats) = scan_top(tasks, 1, 2, source, low, None, 10)?
+        for i in 0u64 .. 10 {
+            if got[i].row != int.narrow(1020 + i) {
+                return Error("row \(got[i].row) at \(i), low=\(low)")
+            }
+        }
+        if stats.groups != 1 || stats.skipped != 7 {
+            return Error("read \(stats.groups) groups and skipped \(stats.skipped)")
+        }
+    }
+    Ok(())
+}

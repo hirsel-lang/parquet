@@ -4379,7 +4379,7 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
     let _ = fold_ordered::[HeldJob[C, A], A](
         tasks,
         order.min(workers, count),
-        scoped fn() -> Result[Option[OrderedJob[HeldJob[C, A]]], Fault] {
+        scoped fn(_bound: Option[Cell]) -> Result[Option[OrderedJob[HeldJob[C, A]]], Fault] {
             if n == count {
                 return Ok(None)
             }
@@ -4396,9 +4396,9 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
             )))
         },
         fold_held_group,
-        scoped fn(_i: u64, _j: u64, take a: A) -> Result[(), Fault] {
+        scoped fn(_i: u64, _j: u64, take a: A) -> Result[Option[Cell], Fault] {
             list.push(mut out, take a)
-            Ok(())
+            Ok(None)
         },
     )?
     Ok(take out)
