@@ -4,7 +4,13 @@ pkg_v1.Package(
     min_hirsel: "0.6.0",
     charge: ChargeV1,
     sources: [("main.hirsel", "main")],
-    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    dependencies: [
+        (
+            "parquet",
+            Path(package: "hirsel.ai/parquet", major: 3, path: "../..", authority: [Tasks]),
+        ),
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
     program: Some(Program(module: Some("main"), grants: Some([Args, Clock, Stdout, Tasks]))),
     build: Some(Build(root_limit: Some(536870912), workers: Some(4))),
 )

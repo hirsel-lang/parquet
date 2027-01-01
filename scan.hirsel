@@ -65,8 +65,7 @@ pub fn open_io[H](
     }
 }
 
-type ScanFile[H] {
-    handle: H,
+type ScanFile {
     f: File,
     p: Plan,
     meta: Shared[ReadMeta],
@@ -77,55 +76,38 @@ type ScanGroup {
     file: u64,
     meta: Shared[ReadMeta],
     grp: GroupSpanRef,
-    parts: Option[GroupBytes],
 }
 
-// Keep each coalesced read in its own allocation. A chunk or page index
-// sits inside one range. Splitting by count bounds lookup and drop depth.
-fn read_group_spans[H](
-    mut h: H,
-    ranges: Spans,
-    load: scoped fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault],
-) -> Result[GroupBytes, Fault] {
-    let n = list.len(ranges)
-    if n <= 1 {
-        let mut data: Bytes = list.new()
-        read_scan_spans(mut h, ranges, load, mut data)?
-        return Ok(SpanLeaf(shared.new(take data)))
-    }
-    let mid = n / 2
-    let a = read_group_spans(mut h, list.slice(ranges, 0, mid), load)?
-    let b = read_group_spans(mut h, list.slice(ranges, mid, n), load)?
-    let length = span_bytes(a) + span_bytes(b)
-    Ok(SpanBranch(shared.new(ReadPair(total: length, left: take a, right: take b))))
+type ScanContext[H, C: shareable + cross, A: cross]: shareable + cross {
+    ctx: C,
+    open_file: fn(C, u64) -> Result[(H, u64), Fault],
+    load: LoadRange[H],
+    fold: fn(ColumnGroup, C) -> A,
 }
 
-fn next_scan_group[H](
-    mut current: Option[ScanFile[H]],
+fn next_scan_group[H, C: shareable + cross](
+    mut current: Option[ScanFile],
     mut schema: List[(String, Kind)],
     mut stats: ScanStats,
     files: u64,
     q: Query,
     l: Limits,
-    open_file: scoped fn(u64) -> Result[(H, u64), Fault],
-    load: scoped fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault],
+    ctx: C,
+    open_file: fn(C, u64) -> Result[(H, u64), Fault],
+    load: LoadRange[H],
 ) -> Result[Option[ScanGroup], Fault] {
     loop {
         if let Some(mut file) = current {
             let n = file.next_group
             if n < list.len(file.p.groups) {
-                let mut ranges = checked_ranges(file.f, file.p, n, l)?
-                ranges.spans = coalesce_sorted_spans(ranges.spans, 0)
-                let raw = read_group_spans(mut file.handle, ranges.spans, load)?
-                stats.bytes_read += span_bytes(raw)
-                let grp = stage_loaded_group(file.f, file.p, n, ranges, span_bytes(raw))?
+                let offsets = SpanIndex(direct: true, data_len: file.f.size, entries: list.new())
+                let grp = stage_group_ref(file.f, file.p, n, offsets, l)?
                 file.next_group += 1
                 stats.groups += 1
                 return Ok(Some(ScanGroup(
                     file: stats.files - 1,
                     meta: shared.share(file.meta),
                     grp: take grp,
-                    parts: Some(take raw),
                 )))
             }
         }
@@ -133,7 +115,7 @@ fn next_scan_group[H](
         if stats.files == files {
             return Ok(None)
         }
-        let (handle, size) = open_file(stats.files)?
+        let (handle, size) = open_file(ctx, stats.files)?
         let mut h = take handle
         let (f, metadata_bytes) = open_io(mut h, size, l, load)?
         stats.bytes_read += metadata_bytes
@@ -158,24 +140,42 @@ fn next_scan_group[H](
         stats.skipped += list.len(p.skipped)
         if !list.is_empty(p.groups) {
             let meta = shared.new(build_read_meta_untyped(f, p, l)?)
-            current = Some(ScanFile(
-                handle: take h,
-                f: take f,
-                p: take p,
-                meta: take meta,
-                next_group: 0,
-            ))
+            current = Some(ScanFile(f: take f, p: take p, meta: take meta, next_group: 0))
         }
     }
 }
 
-/// Scan caller-owned, immutable files in ordinal order with one query. Each
-/// open returns a handle and its byte length. Each load appends exactly the
-/// requested bytes into a buffer with exactly that much spare capacity.
-/// The coordinator keeps at most one handle open and may
-/// read ahead by a worker window. Only fold runs on workers. Merge consumes
-/// one result per whole projected group in (file, row group) order. An error
-/// leaves the already merged prefix visible and stops further merges.
+// Reads and folds one group through a handle of its own, so groups share no file position.
+fn fold_scanned_group[H, C: shareable + cross, A: cross](
+    scan: ScanContext[H, C, A],
+    file: u64,
+    meta: UnpackedReadMeta,
+    grp: GroupSpanRef,
+    mut zr: DecodeReuse,
+) -> Result[(u64, A), Fault] {
+    let (take handle, _) = (scan.open_file)(scan.ctx, file)?
+    let mut src = InRanges(RangeReader(
+        handle: take handle,
+        load: scan.load,
+        buf: replace(mut zr.chunk, list.new()),
+        loaded: 0,
+    ))
+    let group = decode_group_source(mut src, meta, grp, mut zr)
+    let loaded = loaded_bytes(src)
+    close_source(take src, mut zr)
+    let a = fold_decoded_group::[C, A](meta, grp, group?, scan.ctx, scan.fold, mut zr)?
+    Ok((loaded, take a))
+}
+
+/// Scan immutable files in ordinal order with one query. `open_file(ctx, i)`
+/// returns a handle on file `i` and its byte length, and `load` appends exactly
+/// the requested bytes into a buffer with exactly that much spare capacity.
+/// The calling unit opens each file once to read its footer. Workers then open
+/// it again for each row group and load that group's chunks a few pages at a
+/// time, so both callbacks run on every worker at once. Merge runs on the
+/// calling unit and gets one result per whole projected group in (file, row
+/// group) order. An error leaves the already merged prefix visible and stops
+/// further merges.
 pub fn scan_files_parallel[H, C: shareable + cross, A: cross](
     tasks: Tasks,
     workers: u64,
@@ -183,8 +183,8 @@ pub fn scan_files_parallel[H, C: shareable + cross, A: cross](
     query: Query,
     l: Limits,
     take ctx: C,
-    open_file: scoped fn(u64) -> Result[(H, u64), Fault],
-    load: scoped fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault],
+    open_file: fn(C, u64) -> Result[(H, u64), Fault],
+    load: fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault],
     fold: fn(ColumnGroup, C) -> A,
     merge: scoped fn(u64, u64, take A) -> Result[(), Fault],
 ) -> Result[ScanStats, Fault] {
@@ -192,20 +192,35 @@ pub fn scan_files_parallel[H, C: shareable + cross, A: cross](
     if files == 0 {
         return Ok(stats)
     }
-    let mut current: Option[ScanFile[H]] = None
+    let mut current: Option[ScanFile] = None
     let mut schema: List[(String, Kind)] = list.new()
-    let empty: Bytes = list.new()
-    let admitted = fold_ordered::[C, A](
+    let mut loaded = 0u64
+    let scan = shared.new(ScanContext(ctx: take ctx, open_file, load, fold))
+    let admitted = fold_ordered::[ScanContext[H, C, A], (u64, A)](
         tasks,
         workers,
-        shared.new(take empty),
-        take ctx,
+        shared.share(scan),
         scoped fn() -> Result[Option[ScanGroup], Fault] {
-            next_scan_group(mut current, mut schema, mut stats, files, query, l, open_file, load)
+            next_scan_group(
+                mut current,
+                mut schema,
+                mut stats,
+                files,
+                query,
+                l,
+                scan.ctx,
+                open_file,
+                load,
+            )
         },
-        fold,
-        merge,
+        fold_scanned_group,
+        scoped fn(file: u64, group: u64, take part: (u64, A)) -> Result[(), Fault] {
+            let (read, take a) = take part
+            loaded += read
+            merge(file, group, take a)
+        },
     )?
+    stats.bytes_read += loaded
     stats.workers = admitted
     Ok(stats)
 }
@@ -213,24 +228,16 @@ pub fn scan_files_parallel[H, C: shareable + cross, A: cross](
 fn fold_ordered[C: shareable + cross, A: cross](
     tasks: Tasks,
     workers: u64,
-    data: Shared[Bytes],
-    take ctx: C,
+    take ctx: Shared[C],
     next: scoped fn() -> Result[Option[ScanGroup], Fault],
-    fold: fn(ColumnGroup, C) -> A,
+    run: FoldGroup[C, A],
     emit: scoped fn(u64, u64, take A) -> Result[(), Fault],
 ) -> Result[u64, Fault] {
     if workers > 1 {
         let pool = open_fold_pool_parallel::[C, A](tasks, workers)?
         if pool.workers > 1 {
             let admitted = pool.workers
-            let result = parallel_ordered::[C, A](
-                pool,
-                data,
-                shared.new(take ctx),
-                next,
-                fold,
-                emit,
-            )
+            let result = parallel_ordered::[C, A](pool, take ctx, next, run, emit)
             close_fold_pool_parallel(take pool)
             result?
             return Ok(admitted)
@@ -242,36 +249,53 @@ fn fold_ordered[C: shareable + cross, A: cross](
         let Some(take item) = next()? else {
             return Ok(1)
         }
-        let ScanGroup(file, meta, grp, parts) = take item
+        let ScanGroup(file, meta, grp) = take item
         let m = unpack_read_meta(meta)
-        let a = col_fold_group_local::[C, A](m, grp, data, take parts, ctx, fold, mut zr)?
+        let a = run(ctx, file, m, grp, mut zr)?
         emit(file, grp.group_idx, take a)?
     }
 }
 
+// A worker folds one group and has the next one waiting, so it never idles until the
+// calling unit answers.
+const GROUPS_PER_WORKER: u64 = 2
+
+// Groups started or waiting for an earlier one, for each worker. Results still come out in
+// order, and the extra ones keep the other workers busy behind a slow group.
+const WINDOW_PER_WORKER: u64 = 3
+
 fn parallel_ordered[C: shareable + cross, A: cross](
     pool: FoldPool[C, A],
-    data: Shared[Bytes],
-    ctx: Shared[C],
+    take ctx: Shared[C],
     next: scoped fn() -> Result[Option[ScanGroup], Fault],
-    fold: fn(ColumnGroup, C) -> A,
+    run: FoldGroup[C, A],
     emit: scoped fn(u64, u64, take A) -> Result[(), Fault],
 ) -> Result[(), Fault] {
     let Some(rx) = pool.rx else {
         return Error(Decode)
     }
-    let width = pool.workers
+    let width = pool.workers * WINDOW_PER_WORKER
     let mut slots: List[Option[Result[A, Fault]]] = list.with_capacity(width)
     for _ in 0u64 .. width {
         list.push(mut slots, None)
     }
     let mut labels: List[(u64, u64)] = list.filled(width, (0u64, 0u64))
+    let mut waiting: List[u64] = list.filled(list.len(pool.txs), 0u64)
     let mut head = 0u64
     let mut queued = 0u64
     let mut ended = false
     let mut stage_fault: Option[Fault] = None
     loop {
         while queued < width && !ended {
+            let mut w = pool.idle[0]
+            for other in pool.idle {
+                if waiting[other] < waiting[w] {
+                    w = other
+                }
+            }
+            if waiting[w] == GROUPS_PER_WORKER {
+                break
+            }
             match next() {
                 Ok(None) => {
                     ended = true
@@ -282,17 +306,15 @@ fn parallel_ordered[C: shareable + cross, A: cross](
                 },
                 Ok(Some(take item)) => {
                     let slot = (head + queued) % width
-                    let w = pool.idle[slot]
-                    let ScanGroup(file, meta, grp, parts) = take item
+                    let ScanGroup(file, meta, grp) = take item
                     labels[slot] = (file, grp.group_idx)
                     let req = FoldWhole(
                         slot,
+                        file,
                         take meta,
                         shared.new(take grp),
-                        shared.share(data),
-                        take parts,
                         shared.share(ctx),
-                        fold,
+                        run,
                     )
                     let st = send_fold_pool_req::[C, A](pool.txs, w, take req)
                     if st == 1 {
@@ -301,6 +323,7 @@ fn parallel_ordered[C: shareable + cross, A: cross](
                     if st != 0 {
                         return Error(Shape("worker channel missing"))
                     }
+                    waiting[w] += 1
                     queued += 1
                 },
             }
@@ -308,36 +331,48 @@ fn parallel_ordered[C: shareable + cross, A: cross](
         if queued == 0 {
             break
         }
-        while option.is_none(slots[head]) {
+        // Hear from every finished worker before a merge, so none waits for it.
+        let ready = option.is_some(slots[head])
+        let heard = if ready {
+            match conn.try_receive(rx) {
+                Ok(take m) => Some(take m),
+                Error(Capacity(k)) => return Error(inbox_err_fault(Capacity(k))),
+                Error(Empty | Closed) => None,
+            }
+        } else {
             match conn.receive(rx) {
-                Ok(FoldWholeOk(_, slot, take a)) => {
-                    slots[slot] = Some(Ok(take a))
-                },
-                Ok(FoldPoolErr(_, slot, take fm)) => {
-                    slots[slot] = Some(Error(unpack_fault(fm)))
-                    ended = true
-                },
-                Ok(FoldPoolDown(_, take opt)) => return Error(worker_down_fault(take opt)),
-                Ok(
-                    parquet.FoldPoolReady(..)
-                        | parquet.FoldInflated(..)
-                        | parquet.FoldPoolPart(..)
-                        | parquet.FoldPoolMorselOk(..)
-                        | parquet.FoldPoolStage1Ok(..),
-                ) => return Error(Decode),
+                Ok(take m) => Some(take m),
                 Error(e) => return Error(inbox_err_fault(e)),
             }
         }
-        let Some(take result) = replace(mut slots[head], None) else {
-            return Error(Decode)
+        match take heard {
+            Some(FoldWholeOk(w, slot, take a)) => {
+                waiting[w] -= 1
+                slots[slot] = Some(Ok(take a))
+            },
+            Some(FoldPoolErr(w, slot, take fm)) => {
+                waiting[w] -= 1
+                slots[slot] = Some(Error(unpack_fault(fm)))
+                ended = true
+            },
+            Some(FoldPoolDown(_, take opt)) => return Error(worker_down_fault(take opt)),
+            Some(
+                parquet.FoldPoolReady(..)
+                    | parquet.FoldInflated(..)
+                    | parquet.FoldPoolPart(..)
+                    | parquet.FoldPoolMorselOk(..)
+                    | parquet.FoldPoolStage1Ok(..),
+            ) => return Error(Decode),
+            None => {
+                let Some(take result) = replace(mut slots[head], None) else {
+                    return Error(Decode)
+                }
+                let (file, group) = labels[head]
+                emit(file, group, result?)?
+                queued -= 1
+                head = (head + 1) % width
+            },
         }
-        let (file, group) = labels[head]
-        match take result {
-            Ok(take value) => emit(file, group, take value)?,
-            Error(take e) => return Error(take e),
-        }
-        queued -= 1
-        head = (head + 1) % width
     }
     if let Some(take e) = take stage_fault {
         return Error(take e)

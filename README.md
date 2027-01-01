@@ -155,15 +155,18 @@ footer through `open_staged` and returns the file metadata and bytes read.
 To execute one query across immutable files, call
 `scan_files_parallel(tasks, workers, files, query, limits, take ctx, open_file, load, fold, merge)`.
 
-- `open_file(i)` returns a handle and its byte length for zero-based file
-  ordinal `i`. The caller chooses the file order and holds any directory
-  authority. Only the coordinator opens files, one at a time.
+- `open_file(ctx, i)` returns a handle on file `i`, counted from zero, and its
+  byte length. `ctx` holds whatever the callbacks need, such as a directory and
+  the file names in the order you chose. The calling unit opens each file to
+  read its footer, and a worker opens it again for each row group it reads.
 - `load(mut handle, offset, length, mut out)` appends exactly `length` bytes.
   The buffer has that much spare capacity. Short reads fail with
-  `MissingRange` unless the callback reports its own error first.
+  `MissingRange` unless the callback reports its own error first. Every worker
+  runs `open_file` and `load`, several at once.
 - The scanner checks projected names and logical kinds across files. It
-  skips groups using their statistics and fetches only projected and
-  predicate chunks from surviving groups. Contiguous chunks share a read.
+  skips groups using their statistics. For the rest, a worker loads projected
+  and predicate chunks a few pages at a time, loads the predicate columns
+  first, and skips the other columns when no row passes.
 - `fold(group, ctx)` gets all projected columns together, in projection
   order. `col_cell(group, col, row)` reads one owned cell at a physical row.
   `col_var_at(group, col, row)` borrows text or binary bytes, resolving any
@@ -173,16 +176,17 @@ To execute one query across immutable files, call
   and original row-group order. A failure leaves earlier merges visible.
   Returning an error from `merge` stops further merges and closes the pool.
 
-The window holds at most one group per admitted worker, including completed
-results waiting for an earlier group. The coordinator retains one file's
-plan plus metadata needed by in-flight groups. Set the root memory limit
-for this window, worker decode scratch, context and your own accumulator.
+Each worker folds one group and has the next one waiting, and at most three
+groups per worker are started or waiting to merge. A waiting group costs only
+its plan and a finished one only its partial result. Set the root memory limit
+for one decoded group per worker, those partials, your context and your own
+accumulator.
 `ScanStats` gives the admitted width, file count, groups decoded and skipped,
 and range bytes including metadata. `workers <= 1` runs serially. A scan
 opens its pool once even when individual files have only one group.
 
 See the [real file and range tests](laws/scan_laws.hirsel) and the
-[packed scan benchmark](tools/scan/README.md). To choose a projection,
+[scan benchmark](tools/scan/README.md). To choose a projection,
 [inspect the footers](tools/inspect/README.md) for per-file schemas,
 row-group bounds and stored column sizes.
 

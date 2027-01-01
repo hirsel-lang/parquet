@@ -8,51 +8,28 @@ Generating the input and comparing answers happen outside each
 sample. A warm-up scan runs first. This workload excludes disk and network
 latency.
 
-## Run the packed consumer
+## Run it
 
-From the repository root with a populated package store, use a temporary
-directory so the benchmark always binds to the package under test.
+This is a workspace member that depends on the package by path, so it always
+measures the checkout it sits in.
 
 ```sh
+cd tools/scan
 work=$(mktemp -d)
-cp -r tools/scan "$work/driver"
-hirsel pack . --frozen -o "$work/parquet.hpkg" > "$work/packed.txt"
-cd "$work/driver"
-hirsel add ../parquet.hpkg --allow Tasks
-hirsel build . --frozen --release -o scan
-./scan 1 4 5 composite project
-./scan 4 4 5 composite project
+hirsel build . --frozen --release -o "$work/scan"
+"$work/scan" 1 4 5 composite project
+"$work/scan" 4 4 5 composite project
 ```
 
-Arguments are `WORKERS FILES SAMPLES CASE all|project|strings|adjacent|separated [agg|views|compact [GROUP_ROWS]]`. The executable
+Arguments are `WORKERS FILES SAMPLES CASE all|project|strings [agg|views|compact [GROUP_ROWS]]`. The executable
 defaults to four available workers. It checks both the runtime capacity
 and the actual decode width. Each successful sample writes a JSON line
 with elapsed nanoseconds, selected rows, column totals, range bytes and
 group counts. A difference from the independent row totals fails the run.
 Floating-point scores are multiples of 1/1024 to keep these sums exact.
 The merge callback also verifies increasing file and group ordinals.
-`load_ns` and `merge_ns` sum the time inside the range and merge callbacks.
-These intervals overlap worker execution. They exclude coordinator work
-outside the callbacks and do not measure worker idle time.
-
-## Compare contiguous and separated reads
-
-The `adjacent` and `separated` projections select the same four columns
-from uncompressed files with one distinct URL per row. Both layouts check
-the same generated totals. The second fixture puts an unselected integer
-column between each pair. The scanner can coalesce the four adjacent
-chunks in `adjacent` and must fetch the four ranges individually in `separated`.
-The `reads` count includes metadata and data callbacks. Compare the times
-for each layout at a fixed group size and worker count.
-
-```sh
-for layout in adjacent separated
-do
-  ./scan 1 4 9 none "$layout" agg 100000
-  ./scan 4 4 9 none "$layout" agg 100000
-  ./scan 4 4 9 point "$layout" agg 10000
-done
-```
+`merge_ns` sums the time inside the merge callback, which overlaps the
+workers.
 
 ## Measure projected string delivery
 
@@ -72,9 +49,9 @@ for mode in agg views compact
 do
   for workers in 1 4
   do
-    ./scan "$workers" 4 5 none strings "$mode" 100000
-    ./scan "$workers" 4 5 point strings "$mode" 10000
-    ./scan "$workers" 4 5 composite strings "$mode" 10000
+    "$work/scan" "$workers" 4 5 none strings "$mode" 100000
+    "$work/scan" "$workers" 4 5 point strings "$mode" 10000
+    "$work/scan" "$workers" 4 5 composite strings "$mode" 10000
   done
 done
 ```
@@ -90,7 +67,7 @@ do
     do
       for workers in 1 4
       do
-        ./scan "$workers" "$files" 5 "$q" "$p" || exit 1
+        "$work/scan" "$workers" "$files" 5 "$q" "$p" || exit 1
       done
     done
   done

@@ -1064,7 +1064,7 @@ fn answer_pool_req(
             let umeta = unpack_read_meta(src_meta_sh)
             let dst_cols = unpack_col_schema(dst_schema_sh)
             ensure_page_comp(mut cached_comp, mut page_comp, dst_schema_sh.compression)
-            match decode_group_colbufs(umeta, grp_sh, data_sh, None, mut zr) {
+            match decode_group_colbufs(umeta, grp_sh, data_sh, mut zr) {
                 Ok(Decoded(cols: dcols, all_pass, row_mask, kept)) => {
                     list.clear(mut out)
                     if prev_out_len > list.capacity(out) {
@@ -2435,7 +2435,23 @@ pub fn transcode_shared_parallel(
 
 // ------------------------------------------------------------------ FoldPool
 
-type FoldSource[C: shareable + cross]: cross = Held(Shared[Bytes]) | Ranged(LoadRange[C])
+type LoadShared[C] = fn(C, u64, u64, mut Bytes) -> Result[(), Fault]
+
+type FoldSource[C: shareable + cross]: cross = Held(Shared[Bytes]) | Ranged(LoadShared[C])
+
+type SharedReader[C: shareable + cross] {
+    ctx: Shared[C],
+    load: LoadShared[C],
+}
+
+fn load_shared[C: shareable + cross](
+    mut r: SharedReader[C],
+    at: u64,
+    length: u64,
+    mut out: Bytes,
+) -> Result[(), Fault] {
+    (r.load)(r.ctx, at, length, mut out)
+}
 
 fn share_source[C: shareable + cross](source: FoldSource[C]) -> FoldSource[C] {
     match source {
@@ -2448,19 +2464,34 @@ fn open_source[C: shareable + cross](
     take source: FoldSource[C],
     ctx: Shared[C],
     mut zr: DecodeReuse,
-) -> ChunkSource[C] {
+) -> ChunkSource[SharedReader[C]] {
     match take source {
         Held(take data) => InBuffer(take data),
-        Ranged(load) => InRanges(shared.share(ctx), load, replace(mut zr.chunk, list.new())),
+        Ranged(load) => InRanges(RangeReader(
+            handle: SharedReader(ctx: shared.share(ctx), load),
+            load: load_shared,
+            buf: replace(mut zr.chunk, list.new()),
+            loaded: 0,
+        )),
     }
 }
 
 // Keeps the buffer the source's ranges were loaded into for the worker's next source.
-fn close_source[C: shareable + cross](take src: ChunkSource[C], mut zr: DecodeReuse) {
-    if let InRanges(_, _, take buf) = take src {
+fn close_source[H](take src: ChunkSource[H], mut zr: DecodeReuse) {
+    if let InRanges(take r) = take src {
+        let RangeReader(buf: take buf, ..) = take r
         zr.chunk = take buf
     }
 }
+
+// Reads and folds one whole group of the file with the given ordinal.
+type FoldGroup[C, A] = fn(
+    C,
+    u64,
+    UnpackedReadMeta,
+    GroupSpanRef,
+    mut DecodeReuse,
+) -> Result[A, Fault]
 
 type FoldPoolReq[
     C: shareable + cross,
@@ -2476,12 +2507,11 @@ type FoldPoolReq[
     )
     | FoldWhole(
         u64,
+        u64,
         Shared[ReadMeta],
         Shared[GroupSpanRef],
-        Shared[Bytes],
-        Option[GroupBytes],
         Shared[C],
-        fn(ColumnGroup, C) -> A,
+        FoldGroup[C, A],
     )
     | FoldInflate(u64, Shared[Bytes], Shared[List[FrameSpan]], u64, u64)
     | FoldPoolColMorsel(
@@ -2585,7 +2615,7 @@ fn drain_fold_pool_down[C: shareable + cross, A: cross](
 // Decodes and folds `slots` one column at a time, so a single decoded column is live and
 // its buffers serve the next one. `mask` selects `kept` of the group's rows.
 fn fold_columns[C: shareable + cross, A](
-    mut src: ChunkSource[C],
+    mut src: ChunkSource[SharedReader[C]],
     meta: UnpackedReadMeta,
     grp: GroupSpanRef,
     slots: List[u64],
@@ -2651,7 +2681,7 @@ fn fold_columns[C: shareable + cross, A](
 // Folds the filter's columns of a group together, then hands back which projected
 // columns are still to decode under the mask they left.
 fn fold_filter_columns[C: shareable + cross, A](
-    mut src: ChunkSource[C],
+    mut src: ChunkSource[SharedReader[C]],
     meta: UnpackedReadMeta,
     grp: GroupSpanRef,
     ctx: C,
@@ -2718,7 +2748,7 @@ fn fold_filter_columns[C: shareable + cross, A](
 fn fold_group_morsels[C: shareable + cross, A](
     meta: UnpackedReadMeta,
     grp: GroupSpanRef,
-    mut src: ChunkSource[C],
+    mut src: ChunkSource[SharedReader[C]],
     ctx: C,
     fold: fn(ColumnGroup, C) -> A,
     mut zr: DecodeReuse,
@@ -2782,9 +2812,9 @@ fn answer_fold_req[C: shareable + cross, A: cross](
     mut zr: DecodeReuse,
 ) -> FoldPoolRes[C, A] {
     match take req {
-        FoldWhole(slot, take meta, take grp, take data, take parts, take ctx, fold) => {
+        FoldWhole(slot, file, take meta, take grp, take ctx, run) => {
             let m = unpack_read_meta(meta)
-            match col_fold_group_local::[C, A](m, grp, data, take parts, ctx, fold, mut zr) {
+            match run(ctx, file, m, grp, mut zr) {
                 Ok(take a) => FoldWholeOk(worker_id, slot, take a),
                 Error(take e) => FoldPoolErr(worker_id, slot, pack_fault(e)),
             }
@@ -3383,11 +3413,14 @@ fn fold_single_job[C: shareable + cross, A: cross](
         && grp.raw_lens[0] >= PAR_MIN_SHARD_BYTES * 2
         && list.len(pool.idle) > 1 {
         // Every worker inflates pages of the one chunk, so a loaded one moves to a shared buffer.
-        let lo = fetch(mut src, grp.buf_offs[0], grp.raw_lens[0])?
+        let lo = fetch(mut src, grp.buf_offs[0], grp.raw_lens[0], 0)?
         grp.buf_offs[0] = lo
         let data = match take src {
             InBuffer(take data) => take data,
-            InRanges(_, _, take buf) => shared.new(take buf),
+            InRanges(take r) => {
+                let RangeReader(buf: take buf, ..) = take r
+                shared.new(take buf)
+            },
         }
         if let Some(
             take plan,

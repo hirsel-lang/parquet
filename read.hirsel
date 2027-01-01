@@ -828,9 +828,6 @@ type Decoded {
 }
 
 type ChunkSlice {
-    raw: Option[Shared[Bytes]],
-    offset_index: Option[Shared[Bytes]],
-    column_index: Option[Shared[Bytes]],
     buf_off: u64,
     raw_len: u64,
     info: ChunkInfo,
@@ -920,77 +917,9 @@ fn col_filter_priority(terms: List[ColTerm], kind: Kind) -> u64 {
     }
 }
 
-type GroupBytes: shareable + cross = SpanLeaf(Shared[Bytes]) | SpanBranch(Shared[ReadPair])
-
-type ReadPair: shareable + cross {
-    total: u64,
-    left: GroupBytes,
-    right: GroupBytes,
-}
-
-scoped type GroupInput {
-    flat: View[Bytes],
-    leaf: View[Option[Shared[Bytes]]],
-}
-
-fn span_bytes(parts: GroupBytes) -> u64 noalloc {
-    match parts {
-        SpanLeaf(data) => list.len(data),
-        SpanBranch(pair) => pair.total,
-    }
-}
-
-// Staging checked that each slice belongs to a single read. Give each
-// consumer a reference to that read and translate the offset once.
-fn pin_range(parts: GroupBytes, mut at: u64) -> Shared[Bytes] noalloc {
-    match parts {
-        SpanLeaf(data) => shared.share(data),
-        SpanBranch(pair) => {
-            let left = span_bytes(pair.left)
-            if at < left {
-                pin_range(pair.left, mut at)
-            } else {
-                at -= left
-                pin_range(pair.right, mut at)
-            }
-        },
-    }
-}
-
-fn pin_chunk(root: GroupBytes, mut s: ChunkSlice) {
-    if s.raw_len > 0 {
-        s.raw = Some(pin_range(root, mut s.buf_off))
-    }
-    if s.off_idx_len > 0 && s.col_idx_len > 0 {
-        s.offset_index = Some(pin_range(root, mut s.off_idx_off))
-        s.column_index = Some(pin_range(root, mut s.col_idx_off))
-    }
-}
-
-fn pin_group(take input: Option[GroupBytes], mut slices: List[ChunkSlice]) {
-    if let Some(root) = input {
-        for i in 0u64 .. list.len(slices) {
-            pin_chunk(root, mut slices[i])
-        }
-    }
-}
-
-fn release_chunk(mut s: ChunkSlice) {
-    s.raw = None
-    s.offset_index = None
-    s.column_index = None
-}
-
-fn group_slice(src: GroupInput, at: u64, len: u64) -> View[Bytes] in src noalloc {
-    match src.leaf {
-        Some(data) => list.slice(data, at, at + len),
-        None => list.slice(src.flat, at, at + len),
-    }
-}
-
 fn decode_group_two_stage(
     data: Bytes,
-    mut slices: List[ChunkSlice],
+    slices: List[ChunkSlice],
     fields: List[Field],
     kinds: List[Kind],
     proj_count: u64,
@@ -1008,11 +937,7 @@ fn decode_group_two_stage(
         let mut cols: List[ColBuf] = list.with_capacity(proj_count)
         for i in 0u64 .. proj_count {
             let s = slices[i]
-            let raw_view = group_slice(
-                GroupInput(flat: view data, leaf: view s.raw),
-                s.buf_off,
-                s.raw_len,
-            )
+            let raw_view = list.slice(data, s.buf_off, s.buf_off + s.raw_len)
             list.push(
                 mut cols,
                 decode_chunk_buf(
@@ -1026,7 +951,6 @@ fn decode_group_two_stage(
                     mut zr,
                 )?,
             )
-            release_chunk(mut slices[i])
         }
         return Ok(Decoded(cols: take cols, all_pass: true, row_mask: list.new(), kept: rows))
     }
@@ -1088,23 +1012,11 @@ fn decode_group_two_stage(
             break
         }
         let s = slices[c]
-        let raw_view = group_slice(
-            GroupInput(flat: view data, leaf: view s.raw),
-            s.buf_off,
-            s.raw_len,
-        )
+        let raw_view = list.slice(data, s.buf_off, s.buf_off + s.raw_len)
         let page_stats = if s.off_idx_len > 0 && s.col_idx_len > 0 {
             parse_page_index(
-                group_slice(
-                    GroupInput(flat: view data, leaf: view s.offset_index),
-                    s.off_idx_off,
-                    s.off_idx_len,
-                ),
-                group_slice(
-                    GroupInput(flat: view data, leaf: view s.column_index),
-                    s.col_idx_off,
-                    s.col_idx_len,
-                ),
+                list.slice(data, s.off_idx_off, s.off_idx_off + s.off_idx_len),
+                list.slice(data, s.col_idx_off, s.col_idx_off + s.col_idx_len),
                 kinds[c],
                 s.info.ordered,
                 rows,
@@ -1132,7 +1044,6 @@ fn decode_group_two_stage(
             page_stats,
             need_mat,
         )?
-        release_chunk(mut slices[c])
         if !applied && kept > 0 {
             eval_col_terms_and_into(single[c], cb, rows, mut mask, mut kept)
         }
@@ -1144,11 +1055,7 @@ fn decode_group_two_stage(
         for c in 0u64 .. width {
             if in_residual[c] && !decoded_flag[c] {
                 let s = slices[c]
-                let raw_view = group_slice(
-                    GroupInput(flat: view data, leaf: view s.raw),
-                    s.buf_off,
-                    s.raw_len,
-                )
+                let raw_view = list.slice(data, s.buf_off, s.buf_off + s.raw_len)
                 let (
                     take cb,
                     _,
@@ -1168,7 +1075,6 @@ fn decode_group_two_stage(
                     None,
                     true,
                 )?
-                release_chunk(mut slices[c])
                 cols[c] = take cb
                 decoded_flag[c] = true
             }
@@ -1185,11 +1091,7 @@ fn decode_group_two_stage(
         for c in 0u64 .. proj_count {
             if !decoded_flag[c] {
                 let s = slices[c]
-                let raw_view = group_slice(
-                    GroupInput(flat: view data, leaf: view s.raw),
-                    s.buf_off,
-                    s.raw_len,
-                )
+                let raw_view = list.slice(data, s.buf_off, s.buf_off + s.raw_len)
                 let (
                     take cb,
                     _,
@@ -1209,7 +1111,6 @@ fn decode_group_two_stage(
                     None,
                     true,
                 )?
-                release_chunk(mut slices[c])
                 cols[c] = take cb
                 decoded_flag[c] = true
             }
@@ -1233,46 +1134,62 @@ type Stage1Decoded {
 
 // Appends the `length` bytes stored at an offset of the file to a buffer with exactly that
 // much room.
-type LoadRange[C] = fn(C, u64, u64, mut Bytes) -> Result[(), Fault]
+type LoadRange[H] = fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault]
+
+type RangeReader[H] {
+    handle: H,
+    load: LoadRange[H],
+    buf: Bytes,
+    loaded: u64,
+}
 
 // The stored bytes a fold decodes: a buffer laid out as the group's offsets say, or ranges
 // loaded one at a time into a buffer that serves the next one.
-type ChunkSource[
-    C: shareable + cross,
-] = InBuffer(Shared[Bytes]) | InRanges(Shared[C], LoadRange[C], Bytes)
+type ChunkSource[H] = InBuffer(Shared[Bytes]) | InRanges(RangeReader[H])
 
 // Makes the `length` checked bytes at `at` readable and returns where `fetched` holds them.
-fn fetch[C: shareable + cross](
-    mut src: ChunkSource[C],
-    at: u64,
-    length: u64,
-) -> Result[u64, Fault] {
+// The first `held` of them are the last bytes of the range before, and are not loaded again.
+fn fetch[H](mut src: ChunkSource[H], at: u64, length: u64, held: u64) -> Result[u64, Fault] {
     match src {
         InBuffer(_) => Ok(at),
-        InRanges(ctx, load, mut buf) => {
-            if list.capacity(buf) < length {
-                buf = list.new()
-                buf = list.with_capacity(length)
+        InRanges(mut r) => {
+            let end = list.len(r.buf)
+            if list.capacity(r.buf) < length {
+                let old = replace(mut r.buf, list.new())
+                r.buf = list.with_capacity(length)
+                list.fill(mut r.buf, list.capacity(r.buf) - length, 0u8)
+                list.append(mut r.buf, list.slice(old, end - held, end))
+            } else {
+                // What an earlier range left fills the buffer up to the room `load` may use.
+                let over = list.capacity(r.buf) - length
+                if end < over + held {
+                    list.fill(mut r.buf, over + held - end, 0u8)
+                }
+                list.copy_within(mut r.buf, end - held, over, held)
+                list.truncate(mut r.buf, over + held)
             }
-            // What an earlier range left fills the buffer up to the room `load` may use.
-            let over = list.capacity(buf) - length
-            if list.len(buf) < over {
-                list.fill(mut buf, over - list.len(buf), 0u8)
+            let full = list.capacity(r.buf)
+            (r.load)(mut r.handle, at + held, length - held, mut r.buf)?
+            if list.len(r.buf) != full {
+                return Error(MissingRange(at + held, length - held))
             }
-            list.truncate(mut buf, over)
-            load(ctx, at, length, mut buf)?
-            if list.len(buf) != over + length {
-                return Error(Shape("short read"))
-            }
-            Ok(over)
+            r.loaded += length - held
+            Ok(full - length)
         },
     }
 }
 
-fn fetched[C: shareable + cross](src: ChunkSource[C]) -> View[Bytes] in src {
+fn fetched[H](src: ChunkSource[H]) -> View[Bytes] in src {
     match src {
         InBuffer(data) => list.slice(data, 0, list.len(data)),
-        InRanges(_, _, buf) => list.slice(buf, 0, list.len(buf)),
+        InRanges(r) => list.slice(r.buf, 0, list.len(r.buf)),
+    }
+}
+
+fn loaded_bytes[H](src: ChunkSource[H]) -> u64 {
+    match src {
+        InBuffer(_) => 0,
+        InRanges(r) => r.loaded,
     }
 }
 
@@ -1280,8 +1197,8 @@ fn fetched[C: shareable + cross](src: ChunkSource[C]) -> View[Bytes] in src {
 const LOAD_BYTES: u64 = 131072
 
 // Decodes the chunk at `s`, loading it a few pages at a time when it is not in a buffer.
-fn decode_source_chunk[C: shareable + cross](
-    mut src: ChunkSource[C],
+fn decode_source_chunk[H](
+    mut src: ChunkSource[H],
     s: ChunkSlice,
     field: Field,
     kind: Kind,
@@ -1300,12 +1217,13 @@ fn decode_source_chunk[C: shareable + cross](
     let mut done = 0u64
     let mut window = match src {
         InBuffer(_) => s.raw_len,
-        InRanges(_, _, _) => LOAD_BYTES,
+        InRanges(_) => LOAD_BYTES,
     }
+    let mut held = 0u64
     loop {
         let left = s.raw_len - done
         let length = order.min(window, left)
-        let at = fetch(mut src, s.buf_off + done, length)?
+        let at = fetch(mut src, s.buf_off + done, length, held)?
         match decode_chunk_part(
             list.slice(fetched(src), at, at + length),
             left - length,
@@ -1328,14 +1246,15 @@ fn decode_source_chunk[C: shareable + cross](
             // The next pages are likely about as large as this one.
             Stopped(next, need) => {
                 done += next
+                held = length - next
                 window = order.max(window, need)
             },
         }
     }
 }
 
-fn decode_group_stage1[C: shareable + cross](
-    mut src: ChunkSource[C],
+fn decode_group_stage1[H](
+    mut src: ChunkSource[H],
     slices: List[ChunkSlice],
     fields: List[Field],
     kinds: List[Kind],
@@ -1405,9 +1324,9 @@ fn decode_group_stage1[C: shareable + cross](
         let page_stats = if s.off_idx_len > 0
             && s.col_idx_len > 0
             && order.max(s.off_idx_len, s.col_idx_len) <= l.chunk_bytes {
-            let off = fetch(mut src, s.off_idx_off, s.off_idx_len)?
+            let off = fetch(mut src, s.off_idx_off, s.off_idx_len, 0)?
             let offsets = clone(list.slice(fetched(src), off, off + s.off_idx_len))
-            let col = fetch(mut src, s.col_idx_off, s.col_idx_len)?
+            let col = fetch(mut src, s.col_idx_off, s.col_idx_len, 0)?
             parse_page_index(
                 offsets,
                 list.slice(fetched(src), col, col + s.col_idx_len),
@@ -1548,6 +1467,86 @@ fn decode_group_stage1[C: shareable + cross](
     ))
 }
 
+// Decodes a whole group from ranges, loading nothing that a filter has made unneeded.
+fn decode_group_source[H](
+    mut src: ChunkSource[H],
+    meta: UnpackedReadMeta,
+    grp: GroupSpanRef,
+    mut zr: DecodeReuse,
+) -> Result[Decoded, Fault] {
+    let slices = build_group_slices(grp, list.len(meta.fields))
+    let mut budget = meta.limits.group_bytes
+    let mut work = grp.work
+    let mut cols: List[ColBuf] = list.with_capacity(meta.proj_count)
+    let mut mask: Bytes = list.new()
+    let mut kept = grp.rows
+    let mut decoded: Bytes = list.filled(meta.proj_count, 0u8)
+    for c in 0u64 .. meta.proj_count {
+        list.push(mut cols, empty_col_buf(meta.kinds[c]))
+    }
+    if !grp.all_pass {
+        let Some(cp) = meta.pred else {
+            return Error(Decode)
+        }
+        let first = decode_group_stage1(
+            mut src,
+            slices,
+            meta.fields,
+            meta.kinds,
+            meta.proj_count,
+            grp.rows,
+            cp,
+            meta.limits,
+            work,
+            mut zr,
+        )?
+        let Stage1Decoded(
+            proj_slots: slots,
+            proj_cols: take ready,
+            decoded_flags: take flags,
+            row_mask: take rows,
+            kept: left,
+            rem_budget,
+            rem_work,
+        ) = take first
+        let mut i = 0u64
+        for take col in take ready {
+            cols[slots[i]] = take col
+            i += 1
+        }
+        decoded = take flags
+        mask = take rows
+        kept = left
+        budget = rem_budget
+        work = rem_work
+    }
+    for c in 0u64 .. meta.proj_count {
+        if decoded[c] == 0u8 {
+            let (
+                take col,
+                _,
+            ) = decode_source_chunk(
+                mut src,
+                slices[c],
+                meta.fields[c],
+                meta.kinds[c],
+                meta.limits,
+                mut budget,
+                mut work,
+                mut zr,
+                kept < grp.rows,
+                mut mask,
+                mut kept,
+                list.new(),
+                None,
+                true,
+            )?
+            cols[c] = take col
+        }
+    }
+    Ok(Decoded(cols: take cols, all_pass: grp.all_pass, row_mask: take mask, kept))
+}
+
 fn decode_staged_with_index(
     f: File,
     p: Plan,
@@ -1585,9 +1584,6 @@ fn decode_staged_with_index(
         list.push(
             mut slices,
             ChunkSlice(
-                raw: None,
-                offset_index: None,
-                column_index: None,
                 buf_off: pos,
                 raw_len: info.length,
                 info: clone(info),
@@ -1608,7 +1604,7 @@ fn decode_staged_with_index(
     let all_pass = !option.is_some(pred)
     decode_group_two_stage(
         data,
-        mut slices,
+        slices,
         fields,
         kinds,
         list.len(p.columns),

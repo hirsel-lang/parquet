@@ -65,20 +65,14 @@ fn query(which: Filter, projection: String) -> parquet.Query {
     parquet.Query(columns: Some(take columns), groups: None, filter: take pred)
 }
 
-fn fixture(
-    file: u64,
-    which: Filter,
-    group_rows: u64,
-    projection: String,
-    mut oracle: Totals,
-) -> Result[Bytes, String] {
+fn fixture(file: u64, which: Filter, group_rows: u64, mut oracle: Totals) -> Result[Bytes, String] {
     let mut ints = std.rand.new(42, file)
     let mut floats = std.rand.new(43, file)
     let mut words = std.rand.new(44, file)
     let point = std.rand.below(mut ints, 100000)
     let mut run = 0u64
     let mut text = string.new()
-    let mut columns: List[
+    let columns: List[
         parquet.Column,
     ] = [
         parquet.Column(name: "int64", kind: Int(64), nullable: false),
@@ -86,23 +80,7 @@ fn fixture(
         parquet.Column(name: "utf8View", kind: Text, nullable: true),
         parquet.Column(name: "ts", kind: Int(64), nullable: false),
     ]
-    let separated = projection == "separated"
-    let wide = separated || projection == "adjacent"
-    if separated {
-        for i in [1u64, 3u64, 5u64] {
-            std.list.insert(
-                mut columns,
-                i,
-                parquet.Column(name: "unused_\(i)", kind: Int(64), nullable: false),
-            )
-        }
-    }
-    let codec: parquet.Compression = if wide {
-        Uncompressed
-    } else {
-        Zstd(3)
-    }
-    let mut w = parquet.writer(take columns, codec, group_rows) ?=> |_| "cannot open writer"
+    let mut w = parquet.writer(take columns, Zstd(3), group_rows) ?=> |_| "cannot open writer"
     for r in 0u64 .. 100000 {
         let v: i64 = if r == point {
             9999
@@ -111,10 +89,7 @@ fn fixture(
         }
         let score: f64 = float.from_int(std.rand.below(mut floats, 102400)) / 1024.0
         let tick: i64 = int.truncate(r % 10000)
-        if wide {
-            run = 1
-            text = "https://example.test/department/catalogue/item/\(file)/\(r)?ref=search&token=\(std.rand.next(mut words))"
-        } else if run == 0 {
+        if run == 0 {
             run = 1 + std.rand.below(mut words, 3)
             text = if std.rand.below(mut words, 100) < 85 {
                 ""
@@ -124,17 +99,8 @@ fn fixture(
         }
         run -= 1
         parquet.push_i64(mut w, v)
-        if separated {
-            parquet.push_i64(mut w, tick)
-        }
         parquet.push_f64(mut w, score)
-        if separated {
-            parquet.push_i64(mut w, tick)
-        }
         parquet.push_text(mut w, text)
-        if separated {
-            parquet.push_i64(mut w, tick)
-        }
         parquet.push_i64(mut w, tick)
         let keep = match which {
             Unfiltered => true,
@@ -216,7 +182,34 @@ fn text_bytes(g: parquet.ColumnGroup, c: u64, mode: Delivery) -> u64 {
     total
 }
 
-fn aggregate(g: parquet.ColumnGroup, mode: Delivery) -> Totals {
+// Every generated file, one after another. File `i` ends at `ends[i]`.
+type Source: shareable + cross {
+    data: Shared[Bytes],
+    ends: Shared[List[u64]],
+    mode: Delivery,
+}
+
+type File {
+    data: Shared[Bytes],
+    base: u64,
+}
+
+fn open_source(s: Source, i: u64) -> Result[(File, u64), parquet.Fault] {
+    let base = if i == 0 {
+        0
+    } else {
+        s.ends[i - 1]
+    }
+    Ok((File(data: shared.share(s.data), base), s.ends[i] - base))
+}
+
+fn load_source(mut file: File, at: u64, length: u64, mut buf: Bytes) -> Result[(), parquet.Fault] {
+    let start = file.base + at
+    list.append(mut buf, list.slice(file.data, start, start + length))
+    Ok(())
+}
+
+fn aggregate(g: parquet.ColumnGroup, s: Source) -> Totals {
     let mut out = empty()
     out.rows = parquet.group_surviving_rows(g)
     let fields = parquet.group_fields(g)
@@ -229,7 +222,7 @@ fn aggregate(g: parquet.ColumnGroup, mode: Delivery) -> Totals {
                 out.scores = parquet.col_agg_f64(g, c).sum
             },
             "utf8View" => {
-                out.text_bytes = text_bytes(g, c, mode)
+                out.text_bytes = text_bytes(g, c, s.mode)
             },
             "ts" => {
                 out.ticks = parquet.col_agg_i64(g, c).sum
@@ -253,7 +246,7 @@ fn positive(argv: Args, idx: u64) -> Result[u64, String] {
 
 pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), String] {
     let usage =
-        "scan WORKERS FILES SAMPLES CASE all|project|strings|adjacent|separated [agg|views|compact [GROUP_ROWS]]"
+        "scan WORKERS FILES SAMPLES CASE all|project|strings [agg|views|compact [GROUP_ROWS]]"
     if args.len(argv) < 5 || args.len(argv) > 7 {
         return Error(usage)
     }
@@ -266,11 +259,7 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), S
     let Some(projection) = args.get(argv, 4) else {
         return Error(usage)
     }
-    if projection != "all"
-        && projection != "project"
-        && projection != "strings"
-        && projection != "adjacent"
-        && projection != "separated" {
+    if projection != "all" && projection != "project" && projection != "strings" {
         return Error(usage)
     }
     let delivery = match args.get(argv, 5) {
@@ -297,11 +286,15 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), S
     }
     let which = choose(name)?
     let q = query(which, projection)
-    let mut corpus: List[Bytes] = list.new()
+    let mut corpus: Bytes = list.new()
+    let mut marks: List[u64] = list.new()
     let mut oracle = empty()
     for i in 0u64 .. files {
-        list.push(mut corpus, fixture(i, which, group_rows, projection, mut oracle)?)
+        list.append(mut corpus, fixture(i, which, group_rows, mut oracle)?)
+        list.push(mut marks, list.len(corpus))
     }
+    let data = shared.new(take corpus)
+    let ends = shared.new(take marks)
     if projection == "project" {
         project(which, mut oracle)
     } else if projection == "strings" {
@@ -311,8 +304,6 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), S
     }
     for k in 0u64 .. samples + 1 {
         let mut got = empty()
-        let mut reads = 0u64
-        let mut load_ns = 0u64
         let mut merge_ns = 0u64
         let mut previous: Option[(u64, u64)] = None
         let start = host.mono_ns(clock)
@@ -322,22 +313,9 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), S
             files,
             q,
             parquet.limits(),
-            mode,
-            scoped fn(i: u64) -> Result[(u64, u64), parquet.Fault] {
-                Ok((i, list.len(corpus[i])))
-            },
-            scoped fn(
-                mut i: u64,
-                at: u64,
-                length: u64,
-                mut buf: Bytes,
-            ) -> Result[(), parquet.Fault] {
-                let t = host.mono_ns(clock)
-                reads += 1
-                list.append(mut buf, list.slice(corpus[i], at, at + length))
-                load_ns += host.mono_ns(clock) - t
-                Ok(())
-            },
+            Source(data: shared.share(data), ends: shared.share(ends), mode),
+            open_source,
+            load_source,
             aggregate,
             scoped fn(file: u64, group: u64, take part: Totals) -> Result[(), parquet.Fault] {
                 let t = host.mono_ns(clock)
@@ -375,7 +353,7 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), S
         }
         if k != 0 {
             stdout.write_line(
-                out, "{\"case\":\"\(name)\",\"projection\":\"\(projection)\",\"delivery\":\"\(delivery)\",\"group_rows\":\(group_rows),\"reads\":\(reads),\"load_ns\":\(load_ns),\"merge_ns\":\(merge_ns),\"sample\":\(k),\"files\":\(files),\"workers\":\(stats.workers),\"groups\":\(stats.groups),\"skipped\":\(stats.skipped),\"bytes_read\":\(stats.bytes_read),\"elapsed_ns\":\(elapsed),\"rows\":\(got.rows),\"int_sum\":\(got.ints),\"score_sum\":\(got.scores),\"text_bytes\":\(got.text_bytes),\"tick_sum\":\(got.ticks)}",
+                out, "{\"case\":\"\(name)\",\"projection\":\"\(projection)\",\"delivery\":\"\(delivery)\",\"group_rows\":\(group_rows),\"merge_ns\":\(merge_ns),\"sample\":\(k),\"files\":\(files),\"workers\":\(stats.workers),\"groups\":\(stats.groups),\"skipped\":\(stats.skipped),\"bytes_read\":\(stats.bytes_read),\"elapsed_ns\":\(elapsed),\"rows\":\(got.rows),\"int_sum\":\(got.ints),\"score_sum\":\(got.scores),\"text_bytes\":\(got.text_bytes),\"tick_sum\":\(got.ticks)}",
             )
                 ?=> |_| "stdout"
         }

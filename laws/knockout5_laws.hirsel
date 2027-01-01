@@ -2891,7 +2891,7 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
             k5_load_short,
             k5_fold_morsel_step,
         ) {
-            Error(Shape(_)) => (),
+            Error(MissingRange(..)) => (),
             Ok(..)
                 | Error(
                     parquet.NotParquet
@@ -2899,7 +2899,6 @@ fn knockout5_morsel_pool_concurrency_determinism_oracle(tasks: Tasks) -> Result[
                         | parquet.Corrupt(..)
                         | parquet.Unsupported(..)
                         | parquet.Over(..)
-                        | parquet.MissingRange(..)
                         | parquet.NoColumn(..)
                         | parquet.MissingColumn(..)
                         | parquet.Incompatible(..)
