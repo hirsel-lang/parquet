@@ -93,6 +93,7 @@ fn physical(k: Kind) -> u64 {
             2
         },
         Micros => 2,
+        Float16 => 7,
         Float => 4,
         Double => 5,
         Text => 6,
@@ -163,11 +164,14 @@ fn logical(mut out: Bytes, mut parent: u8, k: Kind) {
         Uint(b) => (int_converted(b, false), 10, b, false),
         Text => (0, 1, 0, false),
         Micros => (10, 8, 0, false),
+        Float16 => (0, 15, 0, false),
         parquet.Bool | parquet.Float | parquet.Double | parquet.Blob => {
             return
         },
     }
-    i32_field(mut out, mut parent, 6, converted)
+    if k != Float16 {
+        i32_field(mut out, mut parent, 6, converted)
+    }
     field(mut out, mut parent, 10, T_STRUCT)
     let mut union_id = 0u8
     field(mut out, mut union_id, tag, T_STRUCT)
@@ -207,6 +211,9 @@ fn schema(mut out: Bytes, columns: List[Column]) {
     for col in columns {
         let mut leaf = 0u8
         i32_field(mut out, mut leaf, 1, physical(col.kind))
+        if col.kind == Float16 {
+            i32_field(mut out, mut leaf, 2, 2)
+        }
         i32_field(
             mut out,
             mut leaf,
@@ -269,7 +276,7 @@ fn chunk_metadata_codec(mut out: Bytes, col: Column, ck: Chunk, codec_id: u64) {
     if let Some(min) = ck.min {
         binary_field(mut out, mut stats, 6, min)
     }
-    if col.kind == Float || col.kind == Double {
+    if floating_kind(col.kind) {
         i64_field(mut out, mut stats, 9, ck.nans)
     }
     end_struct(mut out)

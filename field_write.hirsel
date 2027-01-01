@@ -119,6 +119,11 @@ fn write_field[T: readable](
         advance_field(mut cur, 8)
         return Ok(())
     }
+    for s in structure.scalar::[T, f16]() {
+        col_push_32(mut cols[cur.column], nullable, float16_word(s.get(x)))
+        advance_field(mut cur, 4)
+        return Ok(())
+    }
     for s in structure.scalar::[T, f32]() {
         col_push_32(mut cols[cur.column], nullable, float.to_bits32(s.get(x)))
         advance_field(mut cur, 4)

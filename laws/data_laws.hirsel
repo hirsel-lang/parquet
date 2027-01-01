@@ -105,16 +105,6 @@ fn data_refusals() -> List[Refusal] {
         ),
         Refusal(
             file: "byte_stream_split_extended.gzip.parquet",
-            column: "float16_plain",
-            why: "unsupported float16_plain: FIXED_LEN_BYTE_ARRAY",
-        ),
-        Refusal(
-            file: "byte_stream_split_extended.gzip.parquet",
-            column: "float16_byte_stream_split",
-            why: "unsupported float16_byte_stream_split: FIXED_LEN_BYTE_ARRAY",
-        ),
-        Refusal(
-            file: "byte_stream_split_extended.gzip.parquet",
             column: "float_byte_stream_split",
             why: "unsupported value encoding",
         ),
@@ -194,26 +184,6 @@ fn data_refusals() -> List[Refusal] {
             file: "fixed_length_decimal_legacy.parquet",
             column: "value",
             why: "unsupported value: FIXED_LEN_BYTE_ARRAY",
-        ),
-        Refusal(
-            file: "float16_nonzeros_and_nans.parquet",
-            column: "x",
-            why: "unsupported x: FIXED_LEN_BYTE_ARRAY",
-        ),
-        Refusal(
-            file: "float16_zeros_and_nans.parquet",
-            column: "x",
-            why: "unsupported x: FIXED_LEN_BYTE_ARRAY",
-        ),
-        Refusal(
-            file: "floating_orders_nan_count.parquet",
-            column: "float16_ieee754",
-            why: "unsupported float16_ieee754: FIXED_LEN_BYTE_ARRAY",
-        ),
-        Refusal(
-            file: "floating_orders_nan_count.parquet",
-            column: "float16_typedef",
-            why: "unsupported float16_typedef: FIXED_LEN_BYTE_ARRAY",
         ),
         Refusal(
             file: "hadoop_lz4_compressed.parquet",
@@ -413,7 +383,7 @@ fn group_texts(g: ColumnGroup, _ctx: u64) -> List[String] {
             Fixed32Layout => {
                 let w: u32 = list.word_le(raw, r * 4)
                 match kind {
-                    Float => Real(float.widen(float.from_bits32(w))),
+                    Float16 | Float => Real(float.widen(float.from_bits32(w))),
                     Uint(_) => Unsigned(int.widen(w)),
                     parquet.Bool
                         | parquet.Int(..)
@@ -431,7 +401,7 @@ fn group_texts(g: ColumnGroup, _ctx: u64) -> List[String] {
             } else {
                 let w = col_dict_u32(g, 0)[int.widen(ids[r])]
                 match kind {
-                    Float => Real(float.widen(float.from_bits32(w))),
+                    Float16 | Float => Real(float.widen(float.from_bits32(w))),
                     Uint(_) => Unsigned(int.widen(w)),
                     parquet.Bool
                         | parquet.Int(..)
@@ -451,6 +421,7 @@ fn group_texts(g: ColumnGroup, _ctx: u64) -> List[String] {
                     Uint(_) => Unsigned(w),
                     parquet.Bool
                         | parquet.Int(..)
+                        | parquet.Float16
                         | parquet.Float
                         | parquet.Text
                         | parquet.Blob
@@ -466,6 +437,7 @@ fn group_texts(g: ColumnGroup, _ctx: u64) -> List[String] {
                     Uint(_) => Unsigned(w),
                     parquet.Bool
                         | parquet.Int(..)
+                        | parquet.Float16
                         | parquet.Float
                         | parquet.Text
                         | parquet.Blob
@@ -642,6 +614,64 @@ pub fn parquet_testing_data(suite: Dir) -> Result[(), String] {
         let mut report = string.new()
         std.string.join(mut report, wrong, "\n")
         return Error(take report)
+    }
+    Ok(())
+}
+
+@test
+pub fn float16_orders_keep_both_zero_signs(tasks: Tasks, suite: Dir) -> Result[(), String] {
+    let mut data: Bytes = []
+    std.file.read(suite, mut data, "\(DATA_ROOT)floating_orders_nan_count.parquet")
+        ?=> |_| "cannot load floating point orders"
+    let f = open(data, limits()) ?=> |e| reason(e)
+    let mixed = f.groups[1].chunks[4].stats
+    if mixed.nans != Some(4)
+        || !opt_cell_bits_eq(mixed.min, Some(Real(-2.0)))
+        || !opt_cell_bits_eq(mixed.max, Some(Real(3.0))) {
+        return Error("IEEE total order bounds")
+    }
+    let all_nan = f.groups[2].chunks[4].stats
+    if all_nan.nans != Some(10) || option.is_some(all_nan.min) || option.is_some(all_nan.max) {
+        return Error("NaN statistics used as numeric bounds")
+    }
+    for name in ["float16_ieee754", "float16_typedef"] {
+        let q = Query(
+            columns: Some([clone(name)]),
+            groups: None,
+            filter: Some(Eq(clone(name), Real(0.0))),
+        )
+        let p = plan(f, q) ?=> |e| reason(e)
+        let mut pool = open_fold_pool_parallel::[u64, Option[FloatAgg]](tasks, 2)
+            ?=> |_| "open fold pool"
+        let results = pool_fold_morsels_shared_parallel(
+            mut pool,
+            f,
+            p,
+            shared.new(clone(data)),
+            [],
+            limits(),
+            0u64,
+            fn(g: ColumnGroup, _ctx: u64) -> Option[FloatAgg] {
+                if list.is_empty(group_col_indices(g)) {
+                    return None
+                }
+                Some(col_agg_f64(g, 0))
+            },
+        )
+        close_fold_pool_parallel(take pool)
+        let mut count = 0u64
+        for item in results ?=> |e| reason(e) {
+            let Some(part) = item else {
+                continue
+            }
+            if part.nans != 0 || !float.eq(part.min, 0.0) || !float.eq(part.max, 0.0) {
+                return Error("nonzero row selected for \(name)")
+            }
+            count += part.count
+        }
+        if count != 10 {
+            return Error("expected both zero signs in \(name), got \(count) matches")
+        }
     }
     Ok(())
 }

@@ -263,6 +263,101 @@ pub fn schema_cycles_are_path_local_across_id_ranges() -> Result[(), String] {
     Ok(())
 }
 
+type HalfRow: codec + readable + buildable {
+    x: f16,
+    y: Option[f16],
+    samples: List[f16],
+}
+
+@test
+pub fn float16_fields_and_evolution(tasks: Tasks) -> Result[(), String] {
+    let v = float.from_bits16(0xbe00)
+    let tiny = float.from_bits16(1)
+    let zero = float.from_bits16(0x8000)
+    let values: List[
+        HalfRow,
+    ] = [
+        HalfRow(x: v, y: None, samples: []),
+        HalfRow(x: zero, y: Some(tiny), samples: [v, tiny, zero, float.from_bits16(0x7e00)]),
+    ]
+    compare_field_reads(values)?
+    let data = typed_file(clone(values), Zstd(1), 1)
+    let back: List[HalfRow] = read_typed(data, Exact) ?=> |_| "typed FLOAT16"
+    if !same_values(values, back) {
+        return Error("FLOAT16 structural fields changed")
+    }
+    let file = typed_file::[f16]([v, zero], Uncompressed, 2)
+    let singles: List[f32] = read_typed(file, Widen) ?=> |_| "widen to Float"
+    let doubles: List[f64] = read_typed(file, Widen) ?=> |_| "widen to Double"
+    if !same_values(singles, [-1.5f32, float.from_bits32(0x80000000)])
+        || !same_values(doubles, [-1.5f64, float.from_bits64(0x8000000000000000)]) {
+        return Error("FLOAT16 widening changed the value")
+    }
+    let exact = typed_file::[f32]([1.5f32], Uncompressed, 1)
+    let narrow: List[f16] = read_typed(exact, Checked) ?=> |_| "checked FLOAT16"
+    if !same_values(narrow, [float.from_bits16(0x3e00)]) {
+        return Error("exact narrowing changed the value")
+    }
+    for source in [
+        typed_file::[f32]([float.from_bits32(0x3f800001)], Uncompressed, 1),
+        typed_file::[f64]([float.from_bits64(0x3ff0000000000001)], Uncompressed, 1),
+    ] {
+        let Error(Narrowing(_)) = read_typed::[f16](source, Widen) else {
+            return Error("implicit narrowing to f16")
+        }
+        let Error(OutOfRange(_)) = read_typed::[f16](source, Checked) else {
+            return Error("inexact checked narrowing to f16")
+        }
+    }
+    let sample: (f16, Option[f16]) = (v, Some(tiny))
+    let schema = described(sample)
+    let l = layout([(0u16, clone(schema))], "") ?=> |_| "layout"
+    let Some(ops) = compile_fast_shred(schema, l) else {
+        return Error("no FLOAT16 shred plan")
+    }
+    let mut serial = result.unwrap(writer(columns(l), Uncompressed, 1))
+    let mut parallel = result.unwrap(writer_parallel(tasks, columns(l), Uncompressed, 1, 2))
+    let pairs: List[(f16, Option[f16])] = [sample, (zero, None)]
+    for pair in pairs {
+        let raw = encoded(pair)
+        fast_shred_push(mut serial, ops, raw) ?=> |_| "shred op 22"
+        fast_shred_push_parallel(mut parallel, ops, raw) ?=> |_| "parallel shred op 22"
+    }
+    let expected = typed_file(take pairs, Uncompressed, 1)
+    if finish(take serial) != expected || finish_parallel(take parallel) != expected {
+        return Error("opcode 22 changed the column or value")
+    }
+    for (other, kind) in [(described(1.0f32), parquet.Float), (described(1.0f64), parquet.Double)] {
+        for versions in [
+            [(0u16, described(v)), (1u16, clone(other))],
+            [(1u16, clone(other)), (0u16, described(v))],
+        ] {
+            let joined = layout([clone(versions[0]), clone(versions[1])], "")
+                ?=> |_| "joined float layout"
+            let cols = columns(joined)
+            if list.len(cols) != 1 || cols[0].kind != kind {
+                return Error("FLOAT16 did not join the wider floating kind")
+            }
+            let mut out = result.unwrap(writer(clone(cols), Uncompressed, 1))
+            push_cells(mut out, shred(joined, 0, encoded(v)) ?=> |_| "shred joined")
+            let data = finish(take out)
+            let mut fast = result.unwrap(writer(take cols, Uncompressed, 1))
+            let Some(plan) = compile_fast_shred(described(v), joined) else {
+                return Error("FLOAT16 widening plan")
+            }
+            fast_shred_push(mut fast, plan, encoded(v)) ?=> |_| "fast widening"
+            if finish(take fast) != data {
+                return Error("fast FLOAT16 widening changed the file")
+            }
+            let got: List[f64] = read_typed(data, Widen) ?=> |_| "read joined"
+            if !same_values(got, [-1.5f64]) {
+                return Error("joined FLOAT16 value changed")
+            }
+        }
+    }
+    Ok(())
+}
+
 @test
 pub fn typed_values_read_back_as_written() -> Result[(), String] {
     for (

@@ -8,8 +8,13 @@
 
 /// A column's logical type. `Int(bits)` and `Uint(bits)` take 8, 16, 32 or 64
 /// bits; widths up to 32 are stored as INT32 and 64 as INT64. `Micros` is a UTC
-/// microsecond timestamp stored as INT64. `Text` is UTF-8 and `Blob` raw bytes.
-pub type Kind: key = Bool | Int(u8) | Uint(u8) | Float | Double | Text | Blob | Micros
+/// microsecond timestamp stored as INT64. `Float16` is IEEE binary16 stored as
+/// two little-endian bytes. `Text` is UTF-8 and `Blob` raw bytes.
+pub type Kind: key = Bool | Int(u8) | Uint(u8) | Float | Double | Float16 | Text | Blob | Micros
+
+fn floating_kind(k: Kind) -> bool {
+    k == Float16 || k == Float || k == Double
+}
 
 pub type Column: send {
     name: String,
@@ -81,6 +86,7 @@ pub type ColumnInput: shareable + send + cross =
     | Uint16Col(List[u16], Bytes)
     | Uint32Col(List[u32], Bytes)
     | Uint64Col(List[u64], Bytes)
+    | Float16Col(List[f16], Bytes)
     | Float32Col(List[f32], Bytes)
     | Float64Col(List[f64], Bytes)
     | TextCol(String, List[u64], Bytes)
@@ -109,7 +115,7 @@ fn new_col_data(kind: Kind) -> ColData {
         Bool => ColBool(list.new(), list.new(), 0, 0),
         Int(bits) if bits <= 32 => ColFixed32(list.new(), list.new(), 0, 0),
         Uint(bits) if bits <= 32 => ColFixed32(list.new(), list.new(), 0, 0),
-        Float => ColFixed32(list.new(), list.new(), 0, 0),
+        Float16 | Float => ColFixed32(list.new(), list.new(), 0, 0),
         Text | Blob => {
             let mut offsets: List[u64] = list.with_capacity(64)
             list.push(mut offsets, 0u64)
@@ -248,7 +254,7 @@ pub fn writer(
         match col.kind {
             Int(bits) if !valid_width(bits) => return Error(Width(clone(col.name))),
             Uint(bits) if !valid_width(bits) => return Error(Width(clone(col.name))),
-            Bool | Int(..) | Uint(..) | Float | Double | Text | Blob | Micros => (),
+            Bool | Int(..) | Uint(..) | Float16 | Float | Double | Text | Blob | Micros => (),
         }
         let _ = map.insert(mut names, clone(col.name), true)
         list.push(mut cols, new_col_data(col.kind))
@@ -461,6 +467,7 @@ pub fn push_i64(mut w: Writer, v: i64) {
         },
         Bool
             | Uint(..)
+            | Float16
             | Float
             | Double
             | Text
@@ -490,6 +497,7 @@ pub fn push_u64(mut w: Writer, v: u64) {
         },
         Bool
             | Int(..)
+            | Float16
             | Float
             | Double
             | Text
@@ -497,6 +505,21 @@ pub fn push_u64(mut w: Writer, v: u64) {
             | Micros => fail("push_u64 requires an unsigned integer column"),
     }
     advance_cursor(mut w, size)
+}
+
+fn float16_word(v: f16) -> u32 {
+    float.to_bits32(float.widen16(v))
+}
+
+pub fn push_f16(mut w: Writer, v: f16) {
+    let idx = w.cursor
+    let kind = w.columns[idx].kind
+    let nullable = w.columns[idx].nullable
+    if kind != Float16 {
+        fail("push_f16 requires FLOAT16")
+    }
+    col_push_32(mut w.cols[idx], nullable, float16_word(v))
+    advance_cursor(mut w, 4)
 }
 
 pub fn push_f32(mut w: Writer, v: f32) {
@@ -667,6 +690,7 @@ fn validate_column_input_shape(column: Column, input: ColumnInput) -> Result[u64
                 Bool
                     | Int(..)
                     | Uint(..)
+                    | Float16
                     | Float
                     | Double
                     | Text
@@ -705,6 +729,14 @@ fn validate_column_input_shape(column: Column, input: ColumnInput) -> Result[u64
         Uint64Col(vals, valid) => {
             if column.kind != Uint(64) {
                 return Error(Shape("\(column.name): Uint64Col requires Uint(64) column"))
+            }
+            let rows = list.len(vals)
+            check_valid_shape(column, rows, valid)?
+            Ok(rows)
+        },
+        Float16Col(vals, valid) => {
+            if column.kind != Float16 {
+                return Error(Shape("\(column.name): Float16Col requires Float16 column"))
             }
             let rows = list.len(vals)
             check_valid_shape(column, rows, valid)?
@@ -828,6 +860,7 @@ fn validate_column_input_range(
             | Uint16Col(_, valid)
             | Uint32Col(_, valid)
             | Uint64Col(_, valid)
+            | Float16Col(_, valid)
             | Float32Col(_, valid)
             | Float64Col(_, valid) => if list.len(valid) == 0 {
             Ok(0u64)
@@ -1299,11 +1332,15 @@ fn cell_charge(col: Column, c: Cell) -> Result[u64, Fault] {
             8u64
         },
         (Micros, Signed(_)) | (Double, Real(_)) => 8u64,
+        (Float16, Real(x)) => {
+            let _ = field_float16(x, col.name)?
+            4u64
+        },
         (Float, Real(_)) => 4u64,
         (Text, Chars(x)) => 12 + list.len(string.as_bytes(x)),
         (Blob, Octets(x)) => 12 + list.len(x),
         (
-            Bool | Int(..) | Uint(..) | Float | Double | Text | Blob | Micros,
+            Bool | Int(..) | Uint(..) | Float16 | Float | Double | Text | Blob | Micros,
             Missing | Flag(..) | Signed(..) | Unsigned(..) | Real(..) | Chars(..) | Octets(..)
         ) => return Error(Shape(clone(col.name))),
     }

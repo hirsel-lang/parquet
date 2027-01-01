@@ -970,12 +970,12 @@ fn top_key(shift: u64, row: u64) -> Option[f64] {
     Some(float.from_int(n) - 12.0)
 }
 
-fn top_file(shift: u64) -> Result[Bytes, String] {
+fn top_file(shift: u64, kind: Kind) -> Result[Bytes, String] {
     let mut w = writer(
         [
             Column(name: "side", kind: Int(64), nullable: false),
             Column(name: "row", kind: Int(64), nullable: false),
-            Column(name: "key", kind: Double, nullable: true),
+            Column(name: "key", kind, nullable: true),
         ],
         Uncompressed,
         TOP_ROWS,
@@ -986,6 +986,7 @@ fn top_file(shift: u64) -> Result[Bytes, String] {
         push_i64(mut w, int.narrow(row))
         match top_key(shift, row) {
             None => push_null(mut w),
+            Some(x) if kind == Float16 => push_f16(mut w, float.narrow64_to16(x)),
             Some(x) => push_f64(mut w, x),
         }
     }
@@ -1108,9 +1109,13 @@ fn scan_top(
 
 @test
 pub fn top_scans_keep_the_first_rows_of_a_full_sort(tasks: Tasks) -> Result[(), String] {
-    let mut source = scan_source(shared.new(top_file(0)?), 0)
-    source.other = shared.new(top_file(3)?)
-    source.odd = 1
+    let mut sources: List[ScanSource] = []
+    for kind in [parquet.Double, parquet.Float16] {
+        let mut source = scan_source(shared.new(top_file(0, kind)?), 0)
+        source.other = shared.new(top_file(3, kind)?)
+        source.odd = 1
+        list.push(mut sources, take source)
+    }
     for filtered in [false, true] {
         let mut all: List[TopRow] = []
         for file in 0u64 .. 3 {
@@ -1137,16 +1142,18 @@ pub fn top_scans_keep_the_first_rows_of_a_full_sort(tasks: Tasks) -> Result[(), 
                 } else {
                     None
                 }
-                for w in [1u64, 3u64] {
-                    let (got, _) = scan_top(tasks, w, 3, source, low, filter, k)?
-                    let mut same = list.len(got) == list.len(want)
-                    for i in 0u64 .. order.min(list.len(got), list.len(want)) {
-                        same = same && got[i].row == want[i].row
-                    }
-                    if !same {
-                        return Error(
-                            "wrong first \(k) rows, low=\(low) filtered=\(filtered) w=\(w)",
-                        )
+                for source in sources {
+                    for w in [1u64, 3u64] {
+                        let (got, _) = scan_top(tasks, w, 3, source, low, filter, k)?
+                        let mut same = list.len(got) == list.len(want)
+                        for i in 0u64 .. order.min(list.len(got), list.len(want)) {
+                            same = same && got[i].row == want[i].row
+                        }
+                        if !same {
+                            return Error(
+                                "wrong first \(k) rows, low=\(low) filtered=\(filtered) w=\(w)",
+                            )
+                        }
                     }
                 }
             }

@@ -240,6 +240,7 @@ fn kind_name(k: Option[parquet.Kind]) -> String {
         Some(Bool) => "bool",
         Some(Int(b)) => "int\(b)",
         Some(Uint(b)) => "uint\(b)",
+        Some(Float16) => "float16",
         Some(Float) => "float",
         Some(Double) => "double",
         Some(Text) => "text",
@@ -457,6 +458,28 @@ fn put(d: Dir, name: String, data: Bytes) -> Result[(), Exit] {
     }
 }
 
+fn half_columns() -> Bytes {
+    let mut w = result
+        .unwrap(parquet.writer(
+        [
+            parquet.Column(name: "plain", kind: Float16, nullable: false),
+            parquet.Column(name: "dict", kind: Float16, nullable: true),
+        ],
+        Uncompressed,
+        256,
+    ))
+    let palette: List[u16] = [0x8000, 0, 0x7e00, 0]
+    for i in 0u64 .. 256 {
+        parquet.push_f16(mut w, float.from_bits16(int.narrow(i)))
+        if i % 4 == 3 {
+            parquet.push_null(mut w)
+        } else {
+            parquet.push_f16(mut w, float.from_bits16(palette[i % 4]))
+        }
+    }
+    parquet.finish(take w)
+}
+
 fn floating() -> Bytes {
     let mut w = result
         .unwrap(parquet.writer(
@@ -491,6 +514,7 @@ fn floating() -> Bytes {
 
 pub fn main(d: Dir) -> Result[(), Exit] {
     put(d, "floating.parquet", floating())?
+    put(d, "half.parquet", half_columns())?
     put(d, "plain.parquet", flat(Uncompressed))?
     put(d, "zstd.parquet", flat(Zstd(3)))?
     put(d, "zstd-wide-input.parquet", flat(Zstd(19)))?

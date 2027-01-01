@@ -1594,6 +1594,7 @@ fn k5_write_batches_via_writer(
                     Signed(v) => push_i64(mut w, v),
                     Unsigned(v) => push_u64(mut w, v),
                     Real(v) => match k {
+                        Float16 => push_f16(mut w, float.narrow64_to16(v)),
                         Float => push_f32(mut w, float.narrow(v)),
                         parquet.Bool
                             | parquet.Int(..)
@@ -1628,6 +1629,7 @@ fn knockout5_direct_colbuf_transcode_oracle_and_exact_stats() -> Result[(), Stri
         Column(name: string.from("c_u16"), kind: Uint(16), nullable: true),
         Column(name: string.from("c_u32"), kind: Uint(32), nullable: false),
         Column(name: string.from("c_u64_plain"), kind: Uint(64), nullable: true),
+        Column(name: string.from("c_f16"), kind: Float16, nullable: true),
         Column(name: string.from("c_f32"), kind: Float, nullable: true),
         Column(name: string.from("c_f64"), kind: Double, nullable: true),
         Column(name: string.from("c_txt_dict"), kind: Text, nullable: true),
@@ -1688,6 +1690,15 @@ fn knockout5_direct_colbuf_transcode_oracle_and_exact_stats() -> Result[(), Stri
             push_null(mut w)
         } else {
             push_u64(mut w, r * 1000003 + 7)
+        }
+        if r % 7 == 0 {
+            push_null(mut w)
+        } else if r < 180 {
+            push_f16(mut w, float.from_bits16(int.narrow(r)))
+        } else if r % 11 == 0 {
+            push_f16(mut w, float.from_bits16(0x7e00))
+        } else {
+            push_f16(mut w, float.from_bits16(int.narrow(r % 4)))
         }
         // c_f32 (with NaN & -0.0)
         if (r % 10) == 0 {
@@ -2005,7 +2016,7 @@ fn k5_fold_morsel_step(g: ColumnGroup, _file: Bytes) -> K5MorselAcc {
                 let a = col_agg_u64(g, k)
                 u64_sum += a.sum
             },
-            Some(Float) | Some(Double) => {
+            Some(Float16) | Some(Float) | Some(Double) => {
                 let a = col_agg_f64(g, k)
                 f64_sum += a.sum
             },
@@ -2018,6 +2029,7 @@ fn k5_fold_morsel_step(g: ColumnGroup, _file: Bytes) -> K5MorselAcc {
                     parquet.Bool
                         | parquet.Int(..)
                         | parquet.Uint(..)
+                        | parquet.Float16
                         | parquet.Float
                         | parquet.Double
                         | parquet.Text

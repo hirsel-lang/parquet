@@ -4,7 +4,7 @@ const DICT_ENTRIES: u64 = 65536
 
 const SIGN: u64 = 0x8000000000000000
 
-// Bytes of one PLAIN fixed-width value: 1 for BOOLEAN, 4 for INT32 and FLOAT, else 8.
+// Bytes of one PLAIN fixed-width value.
 fn fixed_size(kind: Kind) -> u64 {
     match kind {
         Bool => 1,
@@ -18,6 +18,7 @@ fn fixed_size(kind: Kind) -> u64 {
         } else {
             8
         },
+        Float16 => 2,
         Float => 4,
         parquet.Double | parquet.Text | parquet.Blob | parquet.Micros => 8,
     }
@@ -31,10 +32,24 @@ fn value_size(kind: Kind, v: Value) -> u64 {
     }
 }
 
+fn put_float16(mut out: Bytes, word: u32) {
+    list.put_word_le(mut out, float.to_bits16(float.narrow16(float.from_bits32(word))))
+}
+
+fn float_bound32(kind: Kind, word: u32) -> Bytes {
+    if kind == Float16 {
+        let mut out: Bytes = list.with_capacity(2)
+        put_float16(mut out, word)
+        return take out
+    }
+    bound32(word)
+}
+
 fn scalar(mut out: Bytes, v: Value, kind: Kind, length: bool) {
     match v {
         Null => (),
         Bits(n) if kind == Bool => list.push(mut out, int.truncate(n)),
+        Bits(n) if kind == Float16 => put_float16(mut out, int.truncate(n)),
         Bits(n) if fixed_size(kind) == 4 => {
             let word: u32 = int.truncate(n)
             list.put_word_le(mut out, word)
@@ -772,7 +787,7 @@ fn ordered_bits(kind: Kind, n: u64) -> u64 {
         } else {
             n ^ SIGN
         },
-        Float => if n & 0x80000000 != 0 {
+        Float | Float16 => if n & 0x80000000 != 0 {
             n ^ 0xffffffff
         } else {
             n ^ 0x80000000
@@ -800,7 +815,7 @@ fn unordered(kind: Kind, v: Value) -> bool {
         if kind == Double {
             return n & 0x7fffffffffffffff > 0x7ff0000000000000
         }
-        if kind == Float {
+        if kind == Float16 || kind == Float {
             return n & 0x7fffffff > 0x7f800000
         }
     }
@@ -809,7 +824,7 @@ fn unordered(kind: Kind, v: Value) -> bool {
 
 fn bound_value(kind: Kind, v: Value, minimum: bool) -> Bytes {
     let mut out: Bytes = list.new()
-    if kind == Float {
+    if kind == Float16 || kind == Float {
         if let Bits(n) = v {
             if n & 0x7fffffff == 0 {
                 let word: u32 = if minimum {
@@ -817,8 +832,7 @@ fn bound_value(kind: Kind, v: Value, minimum: bool) -> Bytes {
                 } else {
                     0
                 }
-                list.put_word_le(mut out, word)
-                return take out
+                return float_bound32(kind, word)
             }
         }
     }
@@ -1122,12 +1136,12 @@ fn dict_width(count: u64) -> u32 {
     }
 }
 
-fn dict_fixed32(words: List[u32], rows: u64) -> Option[ColDict32] {
+fn dict_fixed32(words: List[u32], rows: u64, size: u64) -> Option[ColDict32] {
     let n = list.len(words)
     if n == 0 {
         return None
     }
-    let plain = n * 4
+    let plain = n * size
     let mut cap = 64u64
     let mut mask = cap - 1
     let mut slots: List[u32] = list.with_capacity(cap)
@@ -1188,7 +1202,7 @@ fn dict_fixed32(words: List[u32], rows: u64) -> Option[ColDict32] {
             let cur = slots[pos]
             if cur == EMPTY_SLOT {
                 let count = list.len(keys)
-                if count == DICT_ENTRIES || (count + 1) * 4 > PAGE_BYTES {
+                if count == DICT_ENTRIES || (count + 1) * size > PAGE_BYTES {
                     return None
                 }
                 let id: u32 = int.narrow(count)
@@ -1221,7 +1235,7 @@ fn dict_fixed32(words: List[u32], rows: u64) -> Option[ColDict32] {
     let count = list.len(keys)
     let width = dict_width(count)
     let packed = ((rows + 7) / 8) * int.widen(width)
-    if count * 4 + packed + 32 >= plain {
+    if count * size + packed + 32 >= plain {
         return None
     }
     Some(ColDict32(keys: take keys, ids: take ids, width, summary: None))
@@ -1661,7 +1675,7 @@ fn extrema_fixed32(kind: Kind, words: List[u32]) -> (Option[Bytes], Option[Bytes
             }
             (Some(bound32(int.truncate(lo))), Some(bound32(int.truncate(hi))))
         },
-        Float => {
+        Float | Float16 => {
             let mut found = false
             let mut lo_w = 0u32
             let mut hi_w = 0u32
@@ -1702,7 +1716,7 @@ fn extrema_fixed32(kind: Kind, words: List[u32]) -> (Option[Bytes], Option[Bytes
             } else {
                 hi_w
             }
-            (Some(bound32(min_w)), Some(bound32(max_w)))
+            (Some(float_bound32(kind, min_w)), Some(float_bound32(kind, max_w)))
         },
         parquet.Bool
             | parquet.Double
@@ -1789,7 +1803,11 @@ fn extrema_fixed64(kind: Kind, words: List[u64]) -> (Option[Bytes], Option[Bytes
             }
             (Some(bound64(min_w)), Some(bound64(max_w)))
         },
-        parquet.Bool | parquet.Float | parquet.Text | parquet.Blob => (None, None),
+        parquet.Bool
+            | parquet.Float16
+            | parquet.Float
+            | parquet.Text
+            | parquet.Blob => (None, None),
     }
 }
 
@@ -2077,9 +2095,21 @@ fn emit_dict32_chunk(
     let mut plain_size = 0u64
     list.clear(mut page_buf)
     let dlen = list.len(dict.keys)
-    list.reserve(mut page_buf, dlen * 4)
-    for k in 0u64 .. dlen {
-        list.put_word_le(mut page_buf, dict.keys[k])
+    list.reserve(mut page_buf, dlen * fixed_size(column.kind))
+    let mut nans = 0u64
+    if column.kind == Float16 {
+        for key in dict.keys {
+            put_float16(mut page_buf, key)
+        }
+        for id in dict.ids {
+            if dict.keys[int.widen(id)] & 0x7fffffffu32 > 0x7f800000u32 {
+                nans += 1
+            }
+        }
+    } else {
+        for k in 0u64 .. dlen {
+            list.put_word_le(mut page_buf, dict.keys[k])
+        }
     }
     let dict_at = Some(base + start)
     plain_size += write_page_buf(mut out, page_buf, dlen, true, 0, mut compression, mut zstd_buf)
@@ -2111,7 +2141,7 @@ fn emit_dict32_chunk(
         plain_size,
         stored_size: list.len(out) - start,
         nulls,
-        nans: 0,
+        nans,
         min: take min,
         max: take max,
     )
@@ -2200,10 +2230,11 @@ fn write_chunk_fixed32(
     let start = list.len(out)
     let budget = PAGE_BYTES - 32
     let mut plain_size = 0u64
+    let size = fixed_size(column.kind)
     let d = if column.kind == Float {
         None
     } else {
-        dict_fixed32(words, rows)
+        dict_fixed32(words, rows, size)
     }
     let data_at = base + list.len(out)
     if let Some(dict) = d {
@@ -2236,6 +2267,7 @@ fn write_chunk_fixed32(
         Uint(_) => true,
         parquet.Bool
             | parquet.Int(..)
+            | parquet.Float16
             | parquet.Float
             | parquet.Double
             | parquet.Text
@@ -2246,13 +2278,14 @@ fn write_chunk_fixed32(
         Int(_) => true,
         parquet.Bool
             | parquet.Uint(..)
+            | parquet.Float16
             | parquet.Float
             | parquet.Double
             | parquet.Text
             | parquet.Blob
             | parquet.Micros => false,
     }
-    let is_float = column.kind == Float
+    let is_float = column.kind == Float || column.kind == Float16
     while row_lo < rows {
         let rem_rows = rows - row_lo
         let rem_vals = non_nulls - val_lo
@@ -2261,7 +2294,7 @@ fn write_chunk_fixed32(
         } else {
             0
         }
-        let (row_hi, val_hi) = if max_levels + rem_vals * 4 <= budget {
+        let (row_hi, val_hi) = if max_levels + rem_vals * size <= budget {
             (rows, non_nulls)
         } else if !has_valid {
             let rhi = order.min(
@@ -2275,7 +2308,7 @@ fn write_chunk_fixed32(
                                 0
                             }
                     )
-                        / 4,
+                        / size,
             )
             (rhi, rhi)
         } else {
@@ -2284,7 +2317,7 @@ fn write_chunk_fixed32(
             while rhi < rows {
                 let next_r = rhi + 1
                 let next_v = vhi + int.widen(valid[rhi])
-                let est = 4 + 10 + (next_r - row_lo + 7) / 8 + (next_v - val_lo) * 4
+                let est = 4 + 10 + (next_r - row_lo + 7) / 8 + (next_v - val_lo) * size
                 if est > budget && rhi > row_lo {
                     break
                 }
@@ -2306,7 +2339,7 @@ fn write_chunk_fixed32(
                 page_vals == 0,
             )
         }
-        list.reserve(mut page_buf, page_vals * 4)
+        list.reserve(mut page_buf, page_vals * size)
         if is_uint {
             for i in val_lo .. val_hi {
                 let w = words[i]
@@ -2345,7 +2378,11 @@ fn write_chunk_fixed32(
         } else if is_float {
             for i in val_lo .. val_hi {
                 let w = words[i]
-                list.put_word_le(mut page_buf, w)
+                if column.kind == Float16 {
+                    put_float16(mut page_buf, w)
+                } else {
+                    list.put_word_le(mut page_buf, w)
+                }
                 if w & 0x7fffffffu32 > 0x7f800000u32 {
                     nans += 1
                 } else {
@@ -2402,7 +2439,7 @@ fn write_chunk_fixed32(
         } else {
             hi_u
         }
-        (Some(bound32(min_w)), Some(bound32(max_w)))
+        (Some(float_bound32(column.kind, min_w)), Some(float_bound32(column.kind, max_w)))
     } else {
         (None, None)
     }
@@ -2467,6 +2504,7 @@ fn write_chunk_fixed64(
         Uint(_) => true,
         parquet.Bool
             | parquet.Int(..)
+            | parquet.Float16
             | parquet.Float
             | parquet.Double
             | parquet.Text
@@ -2477,6 +2515,7 @@ fn write_chunk_fixed64(
         Int(_) | Micros => true,
         parquet.Bool
             | parquet.Uint(..)
+            | parquet.Float16
             | parquet.Float
             | parquet.Double
             | parquet.Text
@@ -6668,6 +6707,31 @@ fn write_chunk_input_range(
                 )
             }
         },
+        Float16Col(vals, valid) => {
+            let mut words: List[u32] = list.with_capacity(rows - nulls)
+            for i in row_lo .. row_hi {
+                if nulls == 0 || valid[i] != 0 {
+                    list.push(mut words, float16_word(vals[i]))
+                }
+            }
+            let mask = if nulls == 0 {
+                list.slice(empty_valid, 0, 0)
+            } else {
+                list.slice(valid, row_lo, row_hi)
+            }
+            write_chunk_fixed32(
+                mut out,
+                base,
+                column,
+                words,
+                mask,
+                nulls,
+                rows,
+                mut compression,
+                mut page_buf,
+                mut zstd_buf,
+            )
+        },
         Float32Col(vals, valid) => if nulls == 0 {
             write_chunk_f32_plain_direct(
                 mut out,
@@ -7510,6 +7574,7 @@ fn extrema_dict32_used(
             }
         },
         parquet.Bool
+            | parquet.Float16
             | parquet.Double
             | parquet.Text
             | parquet.Blob
@@ -7637,6 +7702,7 @@ fn extrema_dict64_used(
             }
         },
         parquet.Bool
+            | parquet.Float16
             | parquet.Float
             | parquet.Text
             | parquet.Blob => (used_count, false, None, None),
@@ -7770,6 +7836,7 @@ fn write_chunk_colbuf_raw32(
         Uint(_) => true,
         parquet.Bool
             | parquet.Int(..)
+            | parquet.Float16
             | parquet.Float
             | parquet.Double
             | parquet.Text
@@ -7780,6 +7847,7 @@ fn write_chunk_colbuf_raw32(
         Int(_) => true,
         parquet.Bool
             | parquet.Uint(..)
+            | parquet.Float16
             | parquet.Float
             | parquet.Double
             | parquet.Text
@@ -8103,6 +8171,7 @@ fn write_chunk_colbuf_raw64(
         Uint(_) => true,
         parquet.Bool
             | parquet.Int(..)
+            | parquet.Float16
             | parquet.Float
             | parquet.Double
             | parquet.Text
@@ -8113,6 +8182,7 @@ fn write_chunk_colbuf_raw64(
         Int(_) | Micros => true,
         parquet.Bool
             | parquet.Uint(..)
+            | parquet.Float16
             | parquet.Float
             | parquet.Double
             | parquet.Text
@@ -9591,6 +9661,41 @@ fn write_chunk_colbuf(
     mut page_buf: Bytes,
     mut zstd_buf: Bytes,
 ) -> Chunk {
+    if column.kind == Float16 {
+        let mut words: List[u32] = list.with_capacity(rows)
+        let mut valid: Bytes = list.new()
+        if column.nullable {
+            list.reserve(mut valid, rows)
+        }
+        for i in 0u64 .. rows {
+            let missing = buf_is_null(col, i)
+            if column.nullable {
+                list.push(
+                    mut valid,
+                    if missing {
+                        0u8
+                    } else {
+                        1u8
+                    },
+                )
+            }
+            if !missing {
+                list.push(mut words, column32(col, i))
+            }
+        }
+        return write_chunk_fixed32(
+            mut out,
+            base,
+            column,
+            words,
+            valid,
+            rows - list.len(words),
+            rows,
+            mut compression,
+            mut page_buf,
+            mut zstd_buf,
+        )
+    }
     let empty_valid: Bytes = list.new()
     match col {
         BufBool(vals, valid) => {

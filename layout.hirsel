@@ -137,7 +137,10 @@ fn display_for(
     display(s, expr, at, nominal)
 }
 
-/// The column kind of a scalar codec opcode (0 unit through 13 String).
+fn scalar_opcode(op: u8) -> bool {
+    op <= 13 || op == 22
+}
+
 fn scalar_kind(op: u8) -> (Kind, String) {
     match op {
         0 => (Text, "json"),
@@ -153,7 +156,9 @@ fn scalar_kind(op: u8) -> (Kind, String) {
         9 => (Int(32), "signed"),
         10 => (Int(64), "signed"),
         11 => (Float, "float"),
-        _ => (Double, "float"),
+        12 => (Double, "float"),
+        22 => (Float16, "float"),
+        _ => fail("expected a scalar codec opcode"),
     }
 }
 
@@ -176,7 +181,9 @@ fn atom(op: u8, raw: Bytes, mut pos: u64) -> Result[Cell, Fault] {
         10 => Signed(std.codec.take_i64(raw, mut pos) ?=> |_| bad()),
         11 => Real(float.widen(std.codec.take_f32(raw, mut pos) ?=> |_| bad())),
         12 => Real(std.codec.take_f64(raw, mut pos) ?=> |_| bad()),
-        _ => Chars(std.codec.take_string(raw, mut pos) ?=> |_| bad()),
+        13 => Chars(std.codec.take_string(raw, mut pos) ?=> |_| bad()),
+        22 => Real(float.widen16_to64(std.codec.take_f16(raw, mut pos) ?=> |_| bad())),
+        _ => return Error(bad()),
     }
     Ok(take cell)
 }
@@ -475,7 +482,7 @@ fn walk_expr(
 ) -> Result[(), Fault] {
     let op = expr[at]
     let next = at + 1
-    if op <= 13 {
+    if scalar_opcode(op) {
         let (kind, encoding) = scalar_kind(op)
         let value = match raw {
             None => Missing,
@@ -533,7 +540,7 @@ fn walk_expr(
             present = Flag(true)
         }
         // A composite Option can be Some with every payload column null.
-        if expr[next] >= 16 {
+        if expr[next] >= 16 && !scalar_opcode(expr[next]) {
             visit(
                 child(path, "$present"),
                 display_for(s, expr, at, nominal, raw),
@@ -758,12 +765,13 @@ fn join(a: Kind, b: Kind) -> Option[Kind] {
     match (a, b) {
         (Int(x), Int(y)) => Some(Int(order.max(x, y))),
         (Uint(x), Uint(y)) => Some(Uint(order.max(x, y))),
-        (Float, Double) => Some(Double),
-        (Double, Float) => Some(Double),
+        (Float16, Float) | (Float, Float16) => Some(Float),
+        (Float16, Double) | (Double, Float16) | (Float, Double) | (Double, Float) => Some(Double),
         (
             parquet.Bool
                 | parquet.Int(..)
                 | parquet.Uint(..)
+                | parquet.Float16
                 | parquet.Float
                 | parquet.Double
                 | parquet.Text
@@ -772,6 +780,7 @@ fn join(a: Kind, b: Kind) -> Option[Kind] {
             parquet.Bool
                 | parquet.Int(..)
                 | parquet.Uint(..)
+                | parquet.Float16
                 | parquet.Float
                 | parquet.Double
                 | parquet.Text
@@ -938,8 +947,7 @@ pub fn shred(l: Layout, version: u16, raw: Bytes) -> Result[List[Cell], Fault] {
 }
 
 /// Pushes one row of cells, in layout order, to a writer over the layout's
-/// columns. A Real cell goes to a Float column as f32 (exact for values the
-/// layout produced from an f32).
+/// columns. A Real cell must be representable by its column kind.
 pub fn push_cells(mut w: Writer, cells: List[Cell]) {
     for c in cells {
         match c {
@@ -947,7 +955,9 @@ pub fn push_cells(mut w: Writer, cells: List[Cell]) {
             Flag(x) => push_bool(mut w, x),
             Signed(x) => push_i64(mut w, x),
             Unsigned(x) => push_u64(mut w, x),
-            Real(x) => if next_kind(w) == Float {
+            Real(x) => if next_kind(w) == Float16 {
+                push_f16(mut w, result.unwrap(field_float16(x, "")))
+            } else if next_kind(w) == Float {
                 push_f32(mut w, float.narrow(x))
             } else {
                 push_f64(mut w, x)
@@ -961,6 +971,7 @@ pub fn push_cells(mut w: Writer, cells: List[Cell]) {
 type FastShredOp {
     op: u8,
     opt: bool,
+    to_double: bool,
     col: u64,
     nullable: bool,
 }
@@ -977,12 +988,26 @@ fn compile_shred_expr(
 ) -> bool {
     let op = expr[at]
     let next = at + 1
-    if op <= 13 {
+    if scalar_opcode(op) {
         let Some(idx) = map.get(l.by_path, leaf_name(path)) else {
             return false
         }
         let col: u64 = clone(idx)
-        list.push(mut ops, FastShredOp(op, opt: optional, col, nullable: l.leaves[col].nullable))
+        let (kind, _) = scalar_kind(op)
+        let target = l.leaves[col].kind
+        if target != kind && !(floating_kind(kind) && widens(kind, target)) {
+            return false
+        }
+        list.push(
+            mut ops,
+            FastShredOp(
+                op,
+                opt: optional,
+                to_double: target == Double,
+                col,
+                nullable: l.leaves[col].nullable,
+            ),
+        )
         return true
     }
     if op == 14 && expr[next] == 3 {
@@ -992,13 +1017,19 @@ fn compile_shred_expr(
         let col: u64 = clone(idx)
         list.push(
             mut ops,
-            FastShredOp(op: 14, opt: optional, col, nullable: l.leaves[col].nullable),
+            FastShredOp(
+                op: 14,
+                opt: optional,
+                to_double: false,
+                col,
+                nullable: l.leaves[col].nullable,
+            ),
         )
         return true
     }
     if op == 16 && !optional {
         let inner = expr[next]
-        if inner <= 13 || (inner == 14 && expr[next + 1] == 3) {
+        if scalar_opcode(inner) || (inner == 14 && expr[next + 1] == 3) {
             return compile_shred_expr(s, expr, next, l, path, true, mut active, mut ops)
         }
         return false
@@ -1087,10 +1118,11 @@ fn col_push_char(mut col: ColData, nullable: bool, ch: char) -> u64 {
     width + 4
 }
 
-fn fast_shred_push(mut w: Writer, ops: List[FastShredOp], raw: Bytes) -> Result[(), Fault] {
-    if w.cursor != 0 {
-        fail("fast_shred_push inside a row")
-    }
+fn fast_shred_columns(
+    mut cols: List[ColData],
+    ops: List[FastShredOp],
+    raw: Bytes,
+) -> Result[u64, Fault] {
     let end = list.len(raw)
     let mut pos = 0u64
     let mut added_bytes = 0u64
@@ -1102,7 +1134,7 @@ fn fast_shred_push(mut w: Writer, ops: List[FastShredOp], raw: Bytes) -> Result[
             let tag: u32 = list.word_le(raw, pos)
             pos += 4
             if tag == 0 {
-                col_push_null(mut w.cols[f.col])
+                col_push_null(mut cols[f.col])
                 added_bytes += 1
                 continue
             }
@@ -1112,7 +1144,7 @@ fn fast_shred_push(mut w: Writer, ops: List[FastShredOp], raw: Bytes) -> Result[
         }
         match f.op {
             0 => {
-                col_push_var(mut w.cols[f.col], f.nullable, b"null")
+                col_push_var(mut cols[f.col], f.nullable, b"null")
                 added_bytes += 8
             },
             1 => {
@@ -1124,12 +1156,12 @@ fn fast_shred_push(mut w: Writer, ops: List[FastShredOp], raw: Bytes) -> Result[
                     return Error(Decode)
                 }
                 pos += 1
-                col_push_bool(mut w.cols[f.col], f.nullable, b == 1)
+                col_push_bool(mut cols[f.col], f.nullable, b == 1)
                 added_bytes += 1
             },
             2 => {
                 let ch = std.codec.take_char(raw, mut pos) ?=> |_| Decode
-                added_bytes += col_push_char(mut w.cols[f.col], f.nullable, ch)
+                added_bytes += col_push_char(mut cols[f.col], f.nullable, ch)
             },
             3 => {
                 if pos >= end {
@@ -1137,7 +1169,7 @@ fn fast_shred_push(mut w: Writer, ops: List[FastShredOp], raw: Bytes) -> Result[
                 }
                 let v: u32 = int.widen(raw[pos])
                 pos += 1
-                col_push_32(mut w.cols[f.col], f.nullable, v)
+                col_push_32(mut cols[f.col], f.nullable, v)
                 added_bytes += 4
             },
             4 => {
@@ -1146,8 +1178,23 @@ fn fast_shred_push(mut w: Writer, ops: List[FastShredOp], raw: Bytes) -> Result[
                 }
                 let v: u16 = list.word_le(raw, pos)
                 pos += 2
-                col_push_32(mut w.cols[f.col], f.nullable, int.widen(v))
+                col_push_32(mut cols[f.col], f.nullable, int.widen(v))
                 added_bytes += 4
+            },
+            22 => {
+                let v = std.codec.take_f16(raw, mut pos) ?=> |_| Decode
+                if f.to_double {
+                    col_push_64(mut cols[f.col], f.nullable, float.to_bits64(float.widen16_to64(v)))
+                    added_bytes += 8
+                } else {
+                    col_push_32(mut cols[f.col], f.nullable, float16_word(v))
+                    added_bytes += 4
+                }
+            },
+            11 if f.to_double => {
+                let v = std.codec.take_f32(raw, mut pos) ?=> |_| Decode
+                col_push_64(mut cols[f.col], f.nullable, float.to_bits64(float.widen(v)))
+                added_bytes += 8
             },
             5 | 9 | 11 => {
                 if pos + 4 > end {
@@ -1155,7 +1202,7 @@ fn fast_shred_push(mut w: Writer, ops: List[FastShredOp], raw: Bytes) -> Result[
                 }
                 let v: u32 = list.word_le(raw, pos)
                 pos += 4
-                col_push_32(mut w.cols[f.col], f.nullable, v)
+                col_push_32(mut cols[f.col], f.nullable, v)
                 added_bytes += 4
             },
             6 | 10 | 12 => {
@@ -1164,7 +1211,7 @@ fn fast_shred_push(mut w: Writer, ops: List[FastShredOp], raw: Bytes) -> Result[
                 }
                 let v: u64 = list.word_le(raw, pos)
                 pos += 8
-                col_push_64(mut w.cols[f.col], f.nullable, v)
+                col_push_64(mut cols[f.col], f.nullable, v)
                 added_bytes += 8
             },
             7 => {
@@ -1174,7 +1221,7 @@ fn fast_shred_push(mut w: Writer, ops: List[FastShredOp], raw: Bytes) -> Result[
                 let v8: i8 = int.truncate(raw[pos])
                 pos += 1
                 let v32: i32 = int.widen(v8)
-                col_push_32(mut w.cols[f.col], f.nullable, int.truncate(v32))
+                col_push_32(mut cols[f.col], f.nullable, int.truncate(v32))
                 added_bytes += 4
             },
             8 => {
@@ -1185,10 +1232,10 @@ fn fast_shred_push(mut w: Writer, ops: List[FastShredOp], raw: Bytes) -> Result[
                 let v16: i16 = int.truncate(w16)
                 pos += 2
                 let v32: i32 = int.widen(v16)
-                col_push_32(mut w.cols[f.col], f.nullable, int.truncate(v32))
+                col_push_32(mut cols[f.col], f.nullable, int.truncate(v32))
                 added_bytes += 4
             },
-            _ => {
+            13 | 14 => {
                 if pos + 4 > end {
                     return Error(Decode)
                 }
@@ -1201,16 +1248,24 @@ fn fast_shred_push(mut w: Writer, ops: List[FastShredOp], raw: Bytes) -> Result[
                 if n > 0x7fffff00 {
                     fail("Parquet byte value exceeds V1 page size")
                 }
-                col_push_var(mut w.cols[f.col], f.nullable, list.slice(raw, pos, pos + n))
+                col_push_var(mut cols[f.col], f.nullable, list.slice(raw, pos, pos + n))
                 pos += n
                 added_bytes += n + 4
             },
+            _ => return Error(Decode),
         }
     }
     if pos != end {
         return Error(Decode)
     }
-    w.pending_bytes += added_bytes
+    Ok(added_bytes)
+}
+
+fn fast_shred_push(mut w: Writer, ops: List[FastShredOp], raw: Bytes) -> Result[(), Fault] {
+    if w.cursor != 0 {
+        fail("fast_shred_push inside a row")
+    }
+    w.pending_bytes += fast_shred_columns(mut w.cols, ops, raw)?
     w.pending_rows += 1
     w.total_rows += 1
     if w.pending_rows == w.group_rows {

@@ -814,6 +814,116 @@ pub fn direct_typed_integer_writers_match_row_oracle_and_stats() -> Result[(), S
     Ok(())
 }
 
+@test
+pub fn float16_wire_roundtrip_all_patterns(tasks: Tasks) -> Result[(), String] {
+    let n = 65536u64
+    let columns: List[
+        Column,
+    ] = [
+        Column(name: "plain", kind: Float16, nullable: false),
+        Column(name: "dict", kind: Float16, nullable: true),
+    ]
+    let mut plain: List[f16] = list.with_capacity(n)
+    let mut dict: List[f16] = list.with_capacity(n)
+    let mut valid: Bytes = list.with_capacity(n)
+    let mut w = writer(clone(columns), Uncompressed, n) ?=> |_| "writer"
+    let palette: List[u16] = [0, 0x8000, 0x7e00, 0x3c00]
+    for i in 0u64 .. n {
+        let v = float.from_bits16(int.narrow(i))
+        let d = float.from_bits16(palette[i % 4])
+        list.push(mut plain, v)
+        list.push(mut dict, d)
+        push_f16(mut w, v)
+        if i % 4 == 3 {
+            list.push(mut valid, 0)
+            push_null(mut w)
+        } else {
+            list.push(mut valid, 1)
+            push_f16(mut w, d)
+        }
+    }
+    let mut data = finish(take w)
+    let inputs: List[ColumnInput] = [Float16Col(take plain, []), Float16Col(take dict, take valid)]
+    let serial = write_columns(columns, Uncompressed, n, [], inputs) ?=> |_| "columns"
+    let mut parallel: Bytes = list.new()
+    let _ = write_columns_parallel(
+        tasks,
+        2,
+        columns,
+        Uncompressed,
+        n,
+        [],
+        take inputs,
+        scoped fn(b: Bytes) -> Result[(), Fault] {
+            list.append(mut parallel, b)
+            Ok(())
+        },
+    )
+        ?=> |_| "pool writer"
+    if data != serial || data != parallel {
+        return Error("FLOAT16 row, column and pool encodings differ")
+    }
+    let f = whole(data) ?=> |_| "open"
+    let a = f.groups[0].chunks[0]
+    let b = f.groups[0].chunks[1]
+    let (dp, rp, pp) = walk_chunk_pages(data, b)?
+    if dp != 1
+        || rp == 0
+        || pp != 0
+        || b.stats.nulls != Some(16384)
+        || b.stats.nans != Some(16384)
+        || !opt_cell_bits_eq(b.stats.min, Some(Real(float.from_bits64(0x8000000000000000))))
+        || !opt_cell_bits_eq(b.stats.max, Some(Real(0.0))) {
+        return Error("FLOAT16 dictionary or statistics")
+    }
+    let mut at = a.offset
+    let h = parse_page_header(data, mut at) ?=> |_| "plain header"
+    if h.kind != DataV1 || h.encoding != 0 || h.stored != 2 * n || a.stats.nans != Some(2046) {
+        return Error("FLOAT16 plain page or NaN count")
+    }
+    for i in 0u64 .. n {
+        let bits: u16 = int.narrow(i)
+        let expected = if bits & 0x7fff > 0x7c00 {
+            0x7e00u16
+        } else {
+            bits
+        }
+        if (list.word_le(data, at + i * 2) : u16) != expected {
+            return Error("wrong FLOAT16 wire value at \(i)")
+        }
+        list.set_word_le(mut data, at + i * 2, bits)
+    }
+    let p = plan(f, everything()) ?=> |_| "plan"
+    let rows = read_group(f, p, 0, data, [], limits()) ?=> |e| reason(e)
+    let expected_dict: List[
+        Cell,
+    ] = [
+        Real(0.0),
+        Real(float.from_bits64(0x8000000000000000)),
+        Real(float.from_bits64(0x7ff8000000000000)),
+        Missing,
+    ]
+    if rows.rows != n {
+        return Error("lost FLOAT16 rows")
+    }
+    for i in 0u64 .. n {
+        let Real(x) = rows.columns[0][i] else {
+            return Error("missing FLOAT16 value")
+        }
+        let bits: u16 = int.narrow(i)
+        let expected = if bits & 0x7fff > 0x7c00 {
+            0x7e00u16
+        } else {
+            bits
+        }
+        if float.to_bits16(float.narrow64_to16(x)) != expected
+            || !same_cell(rows.columns[1][i], expected_dict[i % 4]) {
+            return Error("FLOAT16 read at \(i)")
+        }
+    }
+    Ok(())
+}
+
 /// Bit-exact `Float64` dictionary + PLAIN oracle: verifies `-0.0` vs `+0.0`,
 /// `±Inf`, multiple distinct NaN bit payloads, all-NaN, all-zeros, all-null,
 /// low-cardinality `RLE_DICTIONARY` activation, high-cardinality PLAIN bailout,

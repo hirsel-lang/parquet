@@ -63,7 +63,12 @@ pub fn table_finish[T](take t: Table[T]) -> Bytes {
 fn integer(k: Kind) -> bool {
     match k {
         Int(_) | Uint(_) | Micros => true,
-        parquet.Bool | parquet.Float | parquet.Double | parquet.Text | parquet.Blob => false,
+        parquet.Bool
+            | parquet.Float16
+            | parquet.Float
+            | parquet.Double
+            | parquet.Text
+            | parquet.Blob => false,
     }
 }
 
@@ -72,13 +77,14 @@ fn widens(from: Kind, to: Kind) -> bool {
         (Int(a), Int(b)) => a <= b,
         (Uint(a), Uint(b)) => a <= b,
         (Uint(a), Int(b)) => a < b,
-        (Float, Double) => true,
+        (Float16, Float) | (Float16, Double) | (Float, Double) => true,
         (Micros, Int(64)) => true,
         (Text, Blob) => true,
         (
             parquet.Bool
                 | parquet.Int(..)
                 | parquet.Uint(..)
+                | parquet.Float16
                 | parquet.Float
                 | parquet.Double
                 | parquet.Text
@@ -87,6 +93,7 @@ fn widens(from: Kind, to: Kind) -> bool {
             parquet.Bool
                 | parquet.Int(..)
                 | parquet.Uint(..)
+                | parquet.Float16
                 | parquet.Float
                 | parquet.Double
                 | parquet.Text
@@ -98,12 +105,13 @@ fn widens(from: Kind, to: Kind) -> bool {
 
 fn narrows(from: Kind, to: Kind) -> bool {
     match (from, to) {
-        (Double, Float) => true,
+        (Float, Float16) | (Double, Float16) | (Double, Float) => true,
         (Blob, Text) => true,
         (
             parquet.Bool
                 | parquet.Int(..)
                 | parquet.Uint(..)
+                | parquet.Float16
                 | parquet.Float
                 | parquet.Double
                 | parquet.Text
@@ -112,6 +120,7 @@ fn narrows(from: Kind, to: Kind) -> bool {
             parquet.Bool
                 | parquet.Int(..)
                 | parquet.Uint(..)
+                | parquet.Float16
                 | parquet.Float
                 | parquet.Double
                 | parquet.Text
@@ -126,6 +135,7 @@ fn kind_text(k: Kind) -> String {
         Bool => "Bool",
         Int(b) => "Int(\(b))",
         Uint(b) => "Uint(\(b))",
+        Float16 => "Float16",
         Float => "Float",
         Double => "Double",
         Text => "Text",
