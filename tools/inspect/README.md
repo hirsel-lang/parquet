@@ -6,23 +6,18 @@ file. It reads the header, trailer and footer and never decodes data pages.
 For a programmatic caller, use the same `parquet.File` and `parquet.plan`
 directly.
 
-## Run the packed consumer
+## Build and run
 
-From the repository root with a populated package store, bind the consumer
-to the checkout's package in a temporary directory.
+From the repository root:
 
 ```sh
 repo=$PWD
 work=$(mktemp -d)
-cp -r tools/inspect "$work/driver"
-hirsel pack . --frozen -o "$work/parquet.hpkg" > "$work/packed.txt"
-cd "$work/driver"
-hirsel add ../parquet.hpkg --allow Tasks
-hirsel test . --frozen --grant Fs --fixture suite="$repo/suite"
-hirsel build . --frozen --release -o inspect
+cd tools/inspect
+hirsel build . --frozen --release -o "$work/inspect"
 cd "$repo/suite/parquet-testing/data"
-"$work/driver/inspect" alltypes_plain.parquet alltypes_dictionary.parquet
-"$work/driver/inspect" --groups --column string_col --column id alltypes_tiny_pages.parquet
+"$work/inspect" alltypes_plain.parquet alltypes_dictionary.parquet
+"$work/inspect" --groups --column string_col --column id alltypes_tiny_pages.parquet
 ```
 
 Run the executable from the root of your dataset. Supply immutable files
@@ -80,7 +75,7 @@ and output. The same fixture is opened 8,192 times and the summary should
 report 14,196,736 metadata bytes.
 
 ```bash
-cd "$work/driver"
+cd "$repo/tools/inspect"
 cp "$repo/suite/parquet-testing/data/alltypes_tiny_pages.parquet" sample.parquet
 samples=()
 for i in {1..8192}; do samples+=(sample.parquet); done

@@ -1,7 +1,7 @@
 // Values from DuckDB's parquet_file_metadata and parquet_metadata on the
 // checked-in Apache corpus, including the absence of statistics on old files.
 @test
-pub fn apache_projection_and_summary(suite: Dir) -> Result[(), String] {
+pub fn apache_projection_and_summary(suite: Dir, _tasks: Tasks) -> Result[(), String] {
     let mut totals = zero()
     let names: List[String] = ["alltypes_plain", "alltypes_dictionary"]
     for i in 0u64 .. list.len(names) {
@@ -45,7 +45,7 @@ pub fn apache_projection_and_summary(suite: Dir) -> Result[(), String] {
 }
 
 @test
-pub fn apache_indices_and_bounds(suite: Dir) -> Result[(), String] {
+pub fn apache_indices_and_bounds(suite: Dir, _tasks: Tasks) -> Result[(), String] {
     let path = "parquet-testing/data/alltypes_tiny_pages.parquet"
     let (f, n) = metadata(suite, path)?
     let ids = projection(f, ["string_col", "id"])?
@@ -79,7 +79,7 @@ pub fn apache_indices_and_bounds(suite: Dir) -> Result[(), String] {
 }
 
 @test
-pub fn discover_unmapped_refuse_bad_projections(suite: Dir) -> Result[(), String] {
+pub fn discover_unmapped_refuse_bad_projections(suite: Dir, _tasks: Tasks) -> Result[(), String] {
     let path = "parquet-testing/data/alltypes_plain.parquet"
     let (f, n) = metadata(suite, path)?
     let mut totals = zero()

@@ -4,13 +4,19 @@ pkg_v1.Package(
     min_hirsel: "0.6.0",
     charge: ChargeV1,
     sources: [("main.hirsel", "main")],
-    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
-    program: Some(Program(module: Some("main"), grants: Some([Args, ReadOnlyDir("."), Stdout]))),
+    dependencies: [
+        (
+            "parquet",
+            Path(package: "hirsel.ai/parquet", major: 3, path: "../..", authority: [Tasks]),
+        ),
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+    program: Some(Program(module: Some("main"), grants: Some([Args, ReadOnlyDir("."), Stdout, Tasks]))),
     build: Some(Build(root_limit: Some(536870912))),
     tests: Some(Tests(
         sources: [("laws.hirsel", "main")],
         root_limit: Some(268435456),
-        grants: [ReadOnlyDir("suite")],
+        grants: [ReadOnlyDir("../../suite"), Tasks],
         runs: [],
     )),
 )
