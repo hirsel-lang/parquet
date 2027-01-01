@@ -149,7 +149,7 @@ fn knockout5_bitunpack_and_hybrid_u8_oracle_all_widths_0_to_32() -> Result[(), S
     let mut rng = 0x51a7c9e3d2b4f601u64
     let lengths: List[u64] = [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129, 257]
 
-    // 1. Direct unpack_checked_literals across widths 1..=32 and SIMD/scalar tail boundaries.
+    // 1. Direct unpack_literals across widths 1..=32 and SIMD/scalar tail boundaries.
     for w in 1u64 .. 33u64 {
         let mask = k5_width_mask(w)
         for n in lengths {
@@ -180,11 +180,11 @@ fn knockout5_bitunpack_and_hybrid_u8_oracle_all_widths_0_to_32() -> Result[(), S
                 list.push(mut framed, 0x5au8)
             }
             let mut got: List[u32] = list.new()
-            unpack_checked_literals(framed, 5u64, w, mask, n, 1u64 << 32, mut got)
+            unpack_literals(framed, 5u64, w, n, 1u64 << 32, mut got)
                 ?=> |_| "valid literals rejected"
             let want = k5_ref_unpack_bits(framed, 5u64, w, n)
             if got != want {
-                return Error("unpack_checked_literals mismatch at width=\(w) len=\(n)")
+                return Error("unpack_literals mismatch at width=\(w) len=\(n)")
             }
         }
     }
@@ -2235,6 +2235,61 @@ fn mixed_pages_validate_only_live_ids_against_the_original_dictionary() -> Resul
                 }
                 l.page_bytes -= 1
                 fz_expect_over(read_group(f, p, 0, data, [], l), "mixed page limit")?
+            }
+        }
+    }
+    Ok(())
+}
+
+// The format's Logical Types: an INT(8) or INT(16) value is stored as INT32 and must be in range.
+@test
+fn dictionary_words_outside_the_declared_width_are_refused() -> Result[(), String] {
+    let narrow: List[
+        (Kind, List[u32], u32),
+    ] = [
+        (Int(8), [0x7f, 0xffffff80, 0, 1, 0xffffffff], 0x80),
+        (Int(16), [0x7fff, 0xffff8000, 0, 1, 0xffffffff], 0xffff7fff),
+        (Uint(8), [0xff, 0, 1, 2, 3], 0x100),
+        (Uint(16), [0xffff, 0, 1, 2, 3], 0x10000),
+    ]
+    // Width 3, one group: the ids 0 to 7, of which the page has five.
+    let body: Bytes = [3u8, 3, 0x88, 0xc6, 0xfa]
+    for (kind, words, wrong) in narrow {
+        for bad in 0u64 ..= list.len(words) {
+            let mut dict: Bytes = list.new()
+            for i in 0 .. list.len(words) {
+                list.put_word_le(
+                    mut dict,
+                    if i == bad {
+                        wrong
+                    } else {
+                        words[i]
+                    },
+                )
+            }
+            let mut chunk: Bytes = list.new()
+            page_header(mut chunk, list.len(dict), list.len(dict), list.len(words), true, 2)
+            list.append(mut chunk, dict)
+            let data_at = list.len(chunk)
+            page_header(mut chunk, list.len(body), list.len(body), 5, false, 8)
+            list.append(mut chunk, body)
+            let data = fz_single_col_file(
+                Column(name: "n", kind, nullable: false),
+                0,
+                5,
+                5,
+                chunk,
+                data_at,
+                Some(0),
+            )
+            let f = open(data, limits()) ?=> |_| "open narrow words"
+            let p = plan(f, Query(columns: Some(["n"]), groups: None, filter: None))
+                ?=> |_| "plan narrow words"
+            let got = read_group(f, p, 0, data, [], limits())
+            if bad < list.len(words) {
+                fz_expect_corrupt(got, "word \(bad) out of its width")?
+            } else {
+                let _ = got ?=> |_| "words in their width"
             }
         }
     }
