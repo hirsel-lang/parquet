@@ -2467,7 +2467,9 @@ fn open_source[C: shareable + cross](
 ) -> ChunkSource[SharedReader[C]] {
     match take source {
         Held(take data) => InBuffer(take data),
-        Ranged(load) => InRanges(RangeReader(
+        Ranged(
+            load,
+        ) => InRanges(RangeReader(
             handle: SharedReader(ctx: shared.share(ctx), load),
             load: load_shared,
             buf: replace(mut zr.chunk, list.new()),
@@ -2484,15 +2486,6 @@ fn close_source[H](take src: ChunkSource[H], mut zr: DecodeReuse) {
     }
 }
 
-// Reads and folds one whole group of the file with the given ordinal.
-type FoldGroup[C, A] = fn(
-    C,
-    u64,
-    UnpackedReadMeta,
-    GroupSpanRef,
-    mut DecodeReuse,
-) -> Result[A, Fault]
-
 type FoldPoolReq[
     C: shareable + cross,
     A: cross,
@@ -2505,14 +2498,7 @@ type FoldPoolReq[
         Shared[C],
         fn(ColumnGroup, C) -> A,
     )
-    | FoldWhole(
-        u64,
-        u64,
-        Shared[ReadMeta],
-        Shared[GroupSpanRef],
-        Shared[C],
-        FoldGroup[C, A],
-    )
+    | FoldWhole(u64, A, fn(take A, mut DecodeReuse) -> Result[A, Fault])
     | FoldInflate(u64, Shared[Bytes], Shared[List[FrameSpan]], u64, u64)
     | FoldPoolColMorsel(
         u64,
@@ -2812,12 +2798,9 @@ fn answer_fold_req[C: shareable + cross, A: cross](
     mut zr: DecodeReuse,
 ) -> FoldPoolRes[C, A] {
     match take req {
-        FoldWhole(slot, file, take meta, take grp, take ctx, run) => {
-            let m = unpack_read_meta(meta)
-            match run(ctx, file, m, grp, mut zr) {
-                Ok(take a) => FoldWholeOk(worker_id, slot, take a),
-                Error(take e) => FoldPoolErr(worker_id, slot, pack_fault(e)),
-            }
+        FoldWhole(slot, take a, run) => match run(take a, mut zr) {
+            Ok(take a) => FoldWholeOk(worker_id, slot, take a),
+            Error(take e) => FoldPoolErr(worker_id, slot, pack_fault(e)),
         },
         FoldInflate(part, take raw, take frames, lo, hi) => {
             let mut size = 0u64
@@ -3072,9 +3055,7 @@ pub fn open_fold_pool_parallel[C: shareable + cross, A: cross](
             broken: false,
         ))
     }
-    let worker_fn: fn(
-        take FoldPoolInit[C, A],
-    ) -> () = fn(take winit: FoldPoolInit[C, A]) -> () {
+    let worker_fn: fn(take FoldPoolInit[C, A]) -> () = fn(take winit: FoldPoolInit[C, A]) -> () {
         fold_pool_worker::[C, A](take winit)
     }
     let down_fn: fn(

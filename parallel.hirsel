@@ -343,9 +343,7 @@ fn spawn_supervised_adaptive[X: cross, R: cross](
     take tx: Client[R],
     make_down: fn(u64, take Option[FaultMsg]) -> R,
 ) -> Option[(Task[()], u64)] {
-    let runner: fn(
-        take SupervisedInit[X, R],
-    ) -> () = fn(take sup: SupervisedInit[X, R]) -> () {
+    let runner: fn(take SupervisedInit[X, R]) -> () = fn(take sup: SupervisedInit[X, R]) -> () {
         run_supervised_worker::[X, R](take sup)
     }
     let sup = SupervisedInit(
@@ -741,9 +739,7 @@ pub fn write_groups_parallel[T: readable, C: shareable + cross](
     }
     let shared_ctx = shared.new(take ctx)
     let comp_code = pack_compression(compression)
-    let worker_fn: fn(
-        take FieldWriteInit[T, C],
-    ) -> () = fn(take init: FieldWriteInit[T, C]) -> () {
+    let worker_fn: fn(take FieldWriteInit[T, C]) -> () = fn(take init: FieldWriteInit[T, C]) -> () {
         field_write_worker::[T, C](take init)
     }
     let mut watchers: List[Task[()]] = list.with_capacity(plan_workers)
@@ -3978,9 +3974,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
     }
     let schema_sh = shared.new(pack_col_schema(columns, compression))
     let shared_ctx = shared.new(take ctx)
-    let worker_fn: fn(
-        take ColGroupWriteInit[C],
-    ) -> () = fn(take init: ColGroupWriteInit[C]) -> () {
+    let worker_fn: fn(take ColGroupWriteInit[C]) -> () = fn(take init: ColGroupWriteInit[C]) -> () {
         col_group_write_worker::[C](take init)
     }
     let mut watchers: List[Task[()]] = list.with_capacity(plan_workers)
@@ -4342,13 +4336,18 @@ type HeldGroups[C: shareable + cross, A: cross]: shareable + cross {
     fold: fn(ColumnGroup, C) -> A,
 }
 
+type HeldJob[C: shareable + cross, A: cross]: cross {
+    held: Shared[HeldGroups[C, A]],
+    meta: Shared[ReadMeta],
+    grp: Shared[GroupSpanRef],
+}
+
 fn fold_held_group[C: shareable + cross, A: cross](
-    held: HeldGroups[C, A],
-    _file: u64,
-    meta: UnpackedReadMeta,
-    grp: GroupSpanRef,
+    take job: HeldJob[C, A],
     mut zr: DecodeReuse,
 ) -> Result[A, Fault] {
+    let HeldJob(held, meta: packed, grp) = take job
+    let meta = unpack_read_meta(packed)
     let group = decode_group_colbufs(meta, grp, held.data, mut zr)?
     fold_decoded_group::[C, A](meta, grp, take group, held.ctx, held.fold, mut zr)
 }
@@ -4371,17 +4370,25 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
     let meta = shared.new(build_read_meta_untyped(f, p, l)?)
     let mut n = 0u64
     let mut out: List[A] = list.with_capacity(count)
-    let _ = fold_ordered::[HeldGroups[C, A], A](
+    let held = shared.new(HeldGroups(data: shared.share(data_sh), ctx: take ctx, fold))
+    let _ = fold_ordered::[HeldJob[C, A], A](
         tasks,
         order.min(workers, count),
-        shared.new(HeldGroups(data: shared.share(data_sh), ctx: take ctx, fold)),
-        scoped fn() -> Result[Option[ScanGroup], Fault] {
+        scoped fn() -> Result[Option[OrderedJob[HeldJob[C, A]]], Fault] {
             if n == count {
                 return Ok(None)
             }
             let grp = stage_group(n)?
             n += 1
-            Ok(Some(ScanGroup(file: 0, meta: shared.share(meta), grp: take grp)))
+            Ok(Some(OrderedJob(
+                file: 0,
+                group: grp.group_idx,
+                job: HeldJob(
+                    held: shared.share(held),
+                    meta: shared.share(meta),
+                    grp: shared.new(take grp),
+                ),
+            )))
         },
         fold_held_group,
         scoped fn(_i: u64, _j: u64, take a: A) -> Result[(), Fault] {

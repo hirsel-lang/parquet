@@ -153,12 +153,15 @@ filtered read can accept a file that an unfiltered read refuses with `Corrupt`.
 `open_io(mut handle, size, limits, load)` reads the header, trailer and
 footer through `open_staged` and returns the file metadata and bytes read.
 To execute one query across immutable files, call
-`scan_files_parallel(tasks, workers, files, query, limits, take ctx, open_file, load, fold, merge)`.
+`scan_files_parallel(tasks, workers, files, query, limits, context, open_file, load, fold, merge)`.
 
+- `context()` runs on the calling unit, once for itself and once for each row
+  group. Its result moves to the worker that takes the group and is the `ctx`
+  of the other callbacks. It holds whatever they need, such as a directory and
+  the file names in the order you chose. It may hold a `Client`, so a fold can
+  send its rows on instead of returning them to `merge`.
 - `open_file(ctx, i)` returns a handle on file `i`, counted from zero, and its
-  byte length. `ctx` holds whatever the callbacks need, such as a directory and
-  the file names in the order you chose. The calling unit opens each file to
-  read its footer, and a worker opens it again for each row group it reads.
+  byte length. The calling unit opens each file to read its footer, and a worker opens it again for each row group it reads.
 - `load(mut handle, offset, length, mut out)` appends exactly `length` bytes.
   The buffer has that much spare capacity. Short reads fail with
   `MissingRange` unless the callback reports its own error first. Every worker

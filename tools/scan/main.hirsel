@@ -313,7 +313,9 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), S
             files,
             q,
             parquet.limits(),
-            Source(data: shared.share(data), ends: shared.share(ends), mode),
+            scoped fn() -> Source {
+                Source(data: shared.share(data), ends: shared.share(ends), mode)
+            },
             open_source,
             load_source,
             aggregate,

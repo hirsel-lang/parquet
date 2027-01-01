@@ -57,15 +57,13 @@ pub fn scan_files_matches_apache_corpus(tasks: Tasks, suite: Dir) -> Result[(), 
             3,
             q,
             limits(),
-            suite,
+            scoped fn() -> Dir {
+                clone(suite)
+            },
             open_apache_file,
             load_file_range,
             scan_apache_rows,
-            scoped fn(
-                file: u64,
-                group: u64,
-                take rows: List[(i64, u8)],
-            ) -> Result[(), Fault] {
+            scoped fn(file: u64, group: u64, take rows: List[(i64, u8)]) -> Result[(), Fault] {
                 if file != seen || group != 0 {
                     return Error(Shape("wrong file order"))
                 }
@@ -193,12 +191,7 @@ fn open_scan_source(s: ScanSource, i: u64) -> Result[(ScanHandle, u64), Fault] {
     Ok((ScanHandle(data: take data, barred: take barred, short), size))
 }
 
-fn load_scan_source(
-    mut h: ScanHandle,
-    at: u64,
-    length: u64,
-    mut out: Bytes,
-) -> Result[(), Fault] {
+fn load_scan_source(mut h: ScanHandle, at: u64, length: u64, mut out: Bytes) -> Result[(), Fault] {
     for i in 0u64 .. list.len(h.barred) {
         let (from, count) = h.barred[i]
         if at < from + count && at + length > from {
@@ -330,7 +323,9 @@ pub fn scan_files_skips_middle_groups_and_whole_files(tasks: Tasks) -> Result[()
             3,
             q,
             limits(),
-            clone(source),
+            scoped fn() -> ScanSource {
+                clone(source)
+            },
             open_scan_source,
             load_scan_source,
             scan_edge_value,
@@ -422,7 +417,9 @@ pub fn scan_files_limits_read_ahead_and_releases_workers_on_error(
                 count,
                 q,
                 l,
-                take source,
+                scoped fn() -> ScanSource {
+                    clone(source)
+                },
                 open_scan_source,
                 load_scan_source,
                 scan_sum,
@@ -442,9 +439,7 @@ pub fn scan_files_limits_read_ahead_and_releases_workers_on_error(
                     let Ok(stats) = result else {
                         return Error("unexpected scan failure after cleanup")
                     }
-                    if merged != count
-                        || stats.files != count
-                        || stats.groups != count {
+                    if merged != count || stats.files != count || stats.groups != count {
                         return Error("lost or duplicated a file across ring reuse")
                     }
                     let width = if trial == NoInputs {
@@ -539,13 +534,16 @@ pub fn folds_transfer_large_shared_results_and_retain_them_after_close(
         }
     }
     let mut parts: List[Shared[Bytes]] = list.new()
+    let source = scan_source(shared.new(take source), 1048576)
     let stats = scan_files_parallel(
         tasks,
         4,
         2,
         q,
         limits(),
-        scan_source(shared.new(take source), 1048576),
+        scoped fn() -> ScanSource {
+            clone(source)
+        },
         open_scan_source,
         load_scan_source,
         scan_shared_payload,
@@ -636,7 +634,9 @@ pub fn scan_files_keeps_disjoint_reads_and_reports_a_short_middle_range(
                 1,
                 q,
                 l,
-                take source,
+                scoped fn() -> ScanSource {
+                    clone(source)
+                },
                 open_scan_source,
                 load_scan_source,
                 scan_wide_projection,
@@ -709,7 +709,9 @@ pub fn scan_files_load_each_stored_byte_once(tasks: Tasks) -> Result[(), String]
             1,
             Query(columns: None, groups: None, filter: None),
             limits(),
-            clone(source),
+            scoped fn() -> ScanSource {
+                clone(source)
+            },
             open_scan_source,
             load_scan_source,
             scan_row_numbers,
