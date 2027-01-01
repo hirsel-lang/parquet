@@ -509,6 +509,7 @@ fn reason(f: Fault) -> String {
     match f {
         Unsupported(w) => "unsupported \(w)",
         Corrupt(w) => "corrupt \(w)",
+        Shape(w) => "shape \(w)",
         Truncated => "truncated",
         Over(w) => "over \(w)",
         NoColumn(w) => "no column \(w)",
@@ -522,7 +523,6 @@ fn reason(f: Fault) -> String {
             | parquet.OutOfRange(..)
             | parquet.Partial(..)
             | parquet.Predicate(..)
-            | parquet.Shape(..)
             | parquet.Rejected(..)
             | parquet.Decode => "another fault",
     }

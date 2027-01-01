@@ -24,6 +24,7 @@ pkg_v1.Workspace(
             ("typed.hirsel", "parquet"),
             ("parallel.hirsel", "parquet"),
             ("pool.hirsel", "parquet"),
+            ("group_rows.hirsel", "parquet"),
             ("scan.hirsel", "parquet"),
         ],
         dependencies: [

@@ -167,11 +167,17 @@ To execute one query across immutable files, call
   `MissingRange` unless the callback reports its own error first. Every worker
   runs `open_file` and `load`, several at once.
 - The scanner checks projected names and logical kinds across files. It
-  skips groups using their statistics. For the rest, a worker loads projected
-  and predicate chunks a few pages at a time, loads the predicate columns
-  first, and skips the other columns when no row passes.
-- `fold(group, ctx)` gets all projected columns together, in projection
-  order. `col_cell(group, col, row)` reads one owned cell at a physical row.
+  skips groups using their statistics. For the rest, a worker loads and decodes
+  projected and predicate chunks a few pages at a time, the predicate columns
+  first, and skips the other columns' pages when none of their rows pass.
+- `fold(mut rows, ctx)` runs once for each of those row groups and returns its
+  partial result. It calls `each_rows(mut rows, step)`, which calls
+  `step(group)` with a few pages of rows at a time, in order, and leaves out
+  stretches without a selected row. A group that has none still gets its fold.
+  `rows_group_index(rows)` is the row group's index in its file.
+- Each `group` has all projected columns together, in projection order, for
+  the same rows. `col_cell(group, col, row)` reads one owned cell at a
+  physical row, counted from the first one of this `group`.
   `col_var_at(group, col, row)` borrows text or binary bytes, resolving any
   dictionary ID. Nulls and excluded rows give `Missing` or empty bytes.
   Use the row mask and `col_cell` to distinguish them from empty values.
@@ -182,8 +188,8 @@ To execute one query across immutable files, call
 Each worker folds one group and has the next one waiting, and at most three
 groups per worker are started or waiting to merge. A waiting group costs only
 its plan and a finished one only its partial result. Set the root memory limit
-for one decoded group per worker, those partials, your context and your own
-accumulator.
+for a few decoded pages of every column per worker, those partials, your
+context and your own accumulator.
 `ScanStats` gives the admitted width, file count, groups decoded and skipped,
 and range bytes including metadata. `workers <= 1` runs serially. A scan
 opens its pool once even when individual files have only one group.

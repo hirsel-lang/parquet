@@ -85,7 +85,7 @@ type ScanJob[H, C: cross, A: cross]: cross {
     grp: Shared[GroupSpanRef],
     open_file: fn(C, u64) -> Result[(H, u64), Fault],
     load: LoadRange[H],
-    fold: fn(ColumnGroup, C) -> A,
+    fold: fn(mut GroupReader[H], C) -> Result[A, Fault],
 }
 
 fn next_scan_group[H, C: cross](
@@ -156,17 +156,17 @@ fn fold_scanned_group[H, C: cross, A: cross](
     let ScanJob(ctx: take ctx, file, meta: packed, grp, open_file, load, fold) = take job
     let meta = unpack_read_meta(packed)
     let (take handle, _) = open_file(ctx, file)?
-    let mut src = InRanges(RangeReader(
-        handle: take handle,
-        load: load,
-        buf: replace(mut zr.chunk, list.new()),
-        loaded: 0,
-    ))
-    let group = decode_group_source(mut src, meta, grp, mut zr)
-    let loaded = loaded_bytes(src)
-    close_source(take src, mut zr)
-    let a = fold_decoded_group::[C, A](meta, grp, group?, ctx, fold, mut zr)?
-    Ok((loaded, take a))
+    let mut group = open_group_rows(
+        take handle,
+        load,
+        meta,
+        grp,
+        replace(mut zr, new_decode_reuse()),
+    )?
+    let folded = fold(mut group, ctx)
+    let (loaded, take kept) = close_group_rows(take group)
+    zr = take kept
+    Ok((loaded, folded?))
 }
 
 /// Scan immutable files in ordinal order with one query. The calling unit calls `context`
@@ -177,8 +177,9 @@ fn fold_scanned_group[H, C: cross, A: cross](
 /// the requested bytes into a buffer with exactly that much spare capacity.
 /// The calling unit opens each file once to read its footer. Workers then open
 /// it again for each row group and load that group's chunks a few pages at a
-/// time, so both callbacks run on every worker at once. Merge runs on the
-/// calling unit and gets one result per whole projected group in (file, row
+/// time, so both callbacks run on every worker at once. `fold` runs once for each
+/// row group whose statistics do not rule it out, and reads its rows with `each_rows`. Merge
+/// runs on the calling unit and gets one result per fold in (file, row
 /// group) order. An error leaves the already merged prefix visible and stops
 /// further merges.
 pub fn scan_files_parallel[H, C: cross, A: cross](
@@ -190,7 +191,7 @@ pub fn scan_files_parallel[H, C: cross, A: cross](
     context: scoped fn() -> C,
     open_file: fn(C, u64) -> Result[(H, u64), Fault],
     load: fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault],
-    fold: fn(ColumnGroup, C) -> A,
+    fold: fn(mut GroupReader[H], C) -> Result[A, Fault],
     merge: scoped fn(u64, u64, take A) -> Result[(), Fault],
 ) -> Result[ScanStats, Fault] {
     let mut stats = ScanStats(files: 0, groups: 0, skipped: 0, bytes_read: 0, workers: 0)

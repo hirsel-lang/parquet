@@ -944,41 +944,7 @@ fn decode_group_two_stage(
     list.fill(mut mask, rows, 1u8)
     let mut kept = rows
     // Order single-column AND filter columns by selectivity priority, then smaller chunk size.
-    let mut filter_order: List[(u64, u64, u64)] = list.new()
-    for i in 0u64 .. width {
-        if list.len(single[i]) > 0 {
-            let prio = col_filter_priority(single[i], kinds[i])
-            list.push(mut filter_order, (prio, slices[i].raw_len, i))
-        }
-    }
-    if list.len(filter_order) > 1 {
-        list.sort(
-            mut filter_order,
-            fn(a: (u64, u64, u64), b: (u64, u64, u64)) -> Order {
-                if a.0 != b.0 {
-                    if a.0 < b.0 {
-                        Less
-                    } else {
-                        Greater
-                    }
-                } else if a.1 != b.1 {
-                    if a.1 < b.1 {
-                        Less
-                    } else {
-                        Greater
-                    }
-                } else if a.2 < b.2 {
-                    Less
-                } else if a.2 > b.2 {
-                    Greater
-                } else {
-                    Equal
-                }
-            },
-        )
-    }
-    // Stage 1A: single-column AND filter columns with page-index / V1 stats / dict pruning.
-    for (_, _, c) in filter_order {
+    for (_, _, c) in filter_columns(single, slices, kinds) {
         if kept == 0 {
             break
         }
@@ -1118,34 +1084,47 @@ type RangeReader[H] {
 // loaded one at a time into a buffer that serves the next one.
 type ChunkSource[H] = InBuffer(Shared[Bytes]) | InRanges(RangeReader[H])
 
+// Appends the `length` checked bytes at `at` to a buffer that `held` of them already end, and
+// returns where in it they start.
+fn load_window[H](
+    mut handle: H,
+    load: LoadRange[H],
+    mut buf: Bytes,
+    at: u64,
+    length: u64,
+    held: u64,
+) -> Result[u64, Fault] {
+    let end = list.len(buf)
+    if list.capacity(buf) < length {
+        let old = replace(mut buf, list.with_capacity(length))
+        list.fill(mut buf, list.capacity(buf) - length, 0u8)
+        list.append(mut buf, list.slice(old, end - held, end))
+    } else {
+        // What an earlier range left fills the buffer up to the room `load` may use.
+        let over = list.capacity(buf) - length
+        if end < over + held {
+            list.fill(mut buf, over + held - end, 0u8)
+        }
+        list.copy_within(mut buf, end - held, over, held)
+        list.truncate(mut buf, over + held)
+    }
+    let full = list.capacity(buf)
+    load(mut handle, at + held, length - held, mut buf)?
+    if list.len(buf) != full {
+        return Error(MissingRange(at + held, length - held))
+    }
+    Ok(full - length)
+}
+
 // Makes the `length` checked bytes at `at` readable and returns where `fetched` holds them.
 // The first `held` of them are the last bytes of the range before, and are not loaded again.
 fn fetch[H](mut src: ChunkSource[H], at: u64, length: u64, held: u64) -> Result[u64, Fault] {
     match src {
         InBuffer(_) => Ok(at),
         InRanges(mut r) => {
-            let end = list.len(r.buf)
-            if list.capacity(r.buf) < length {
-                let old = replace(mut r.buf, list.new())
-                r.buf = list.with_capacity(length)
-                list.fill(mut r.buf, list.capacity(r.buf) - length, 0u8)
-                list.append(mut r.buf, list.slice(old, end - held, end))
-            } else {
-                // What an earlier range left fills the buffer up to the room `load` may use.
-                let over = list.capacity(r.buf) - length
-                if end < over + held {
-                    list.fill(mut r.buf, over + held - end, 0u8)
-                }
-                list.copy_within(mut r.buf, end - held, over, held)
-                list.truncate(mut r.buf, over + held)
-            }
-            let full = list.capacity(r.buf)
-            (r.load)(mut r.handle, at + held, length - held, mut r.buf)?
-            if list.len(r.buf) != full {
-                return Error(MissingRange(at + held, length - held))
-            }
+            let from = load_window(mut r.handle, r.load, mut r.buf, at, length, held)?
             r.loaded += length - held
-            Ok(full - length)
+            Ok(from)
         },
     }
 }
@@ -1184,7 +1163,7 @@ fn decode_source_chunk[H](
     page_stats: Option[List[PageStatsEntry]],
     materialize_col: bool,
 ) -> Result[(ColBuf, bool), Fault] {
-    let mut part = new_column_part()
+    let mut part = new_column_part(false)
     let mut done = 0u64
     let mut window = match src {
         InBuffer(_) => s.raw_len,
@@ -1213,7 +1192,7 @@ fn decode_source_chunk[H](
             page_stats,
             materialize_col,
         )? {
-            Whole(take col, applied) => return Ok((take col, applied)),
+            Whole => return Ok(whole_column(take part, kind, list.len(col_preds) > 0, mut zr)),
             // The next pages are likely about as large as this one.
             Stopped(next, need) => {
                 done += next
@@ -1222,6 +1201,48 @@ fn decode_source_chunk[H](
             },
         }
     }
+}
+
+// The columns with terms of their own, cheapest first.
+fn filter_columns(
+    single: List[List[ColTerm]],
+    slices: List[ChunkSlice],
+    kinds: List[Kind],
+) -> List[(u64, u64, u64)] {
+    let mut filter_order: List[(u64, u64, u64)] = list.new()
+    for i in 0u64 .. list.len(single) {
+        if list.len(single[i]) > 0 {
+            let prio = col_filter_priority(single[i], kinds[i])
+            list.push(mut filter_order, (prio, slices[i].raw_len, i))
+        }
+    }
+    if list.len(filter_order) > 1 {
+        list.sort(
+            mut filter_order,
+            fn(a: (u64, u64, u64), b: (u64, u64, u64)) -> Order {
+                if a.0 != b.0 {
+                    if a.0 < b.0 {
+                        Less
+                    } else {
+                        Greater
+                    }
+                } else if a.1 != b.1 {
+                    if a.1 < b.1 {
+                        Less
+                    } else {
+                        Greater
+                    }
+                } else if a.2 < b.2 {
+                    Less
+                } else if a.2 > b.2 {
+                    Greater
+                } else {
+                    Equal
+                }
+            },
+        )
+    }
+    take filter_order
 }
 
 fn decode_group_stage1[H](
@@ -1254,40 +1275,7 @@ fn decode_group_stage1[H](
     let mut mask: Bytes = list.with_capacity(rows)
     list.fill(mut mask, rows, 1u8)
     let mut kept = rows
-    let mut filter_order: List[(u64, u64, u64)] = list.new()
-    for i in 0u64 .. width {
-        if list.len(single[i]) > 0 {
-            let prio = col_filter_priority(single[i], kinds[i])
-            list.push(mut filter_order, (prio, slices[i].raw_len, i))
-        }
-    }
-    if list.len(filter_order) > 1 {
-        list.sort(
-            mut filter_order,
-            fn(a: (u64, u64, u64), b: (u64, u64, u64)) -> Order {
-                if a.0 != b.0 {
-                    if a.0 < b.0 {
-                        Less
-                    } else {
-                        Greater
-                    }
-                } else if a.1 != b.1 {
-                    if a.1 < b.1 {
-                        Less
-                    } else {
-                        Greater
-                    }
-                } else if a.2 < b.2 {
-                    Less
-                } else if a.2 > b.2 {
-                    Greater
-                } else {
-                    Equal
-                }
-            },
-        )
-    }
-    for (_, _, c) in filter_order {
+    for (_, _, c) in filter_columns(single, slices, kinds) {
         if kept == 0 {
             break
         }
@@ -1436,86 +1424,6 @@ fn decode_group_stage1[H](
         rem_budget: budget,
         rem_work: work,
     ))
-}
-
-// Decodes a whole group from ranges, loading nothing that a filter has made unneeded.
-fn decode_group_source[H](
-    mut src: ChunkSource[H],
-    meta: UnpackedReadMeta,
-    grp: GroupSpanRef,
-    mut zr: DecodeReuse,
-) -> Result[Decoded, Fault] {
-    let slices = build_group_slices(grp, list.len(meta.fields))
-    let mut budget = meta.limits.group_bytes
-    let mut work = grp.work
-    let mut cols: List[ColBuf] = list.with_capacity(meta.proj_count)
-    let mut mask: Bytes = list.new()
-    let mut kept = grp.rows
-    let mut decoded: Bytes = list.filled(meta.proj_count, 0u8)
-    for c in 0u64 .. meta.proj_count {
-        list.push(mut cols, empty_col_buf(meta.kinds[c]))
-    }
-    if !grp.all_pass {
-        let Some(cp) = meta.pred else {
-            return Error(Decode)
-        }
-        let first = decode_group_stage1(
-            mut src,
-            slices,
-            meta.fields,
-            meta.kinds,
-            meta.proj_count,
-            grp.rows,
-            cp,
-            meta.limits,
-            work,
-            mut zr,
-        )?
-        let Stage1Decoded(
-            proj_slots: slots,
-            proj_cols: take ready,
-            decoded_flags: take flags,
-            row_mask: take rows,
-            kept: left,
-            rem_budget,
-            rem_work,
-        ) = take first
-        let mut i = 0u64
-        for take col in take ready {
-            cols[slots[i]] = take col
-            i += 1
-        }
-        decoded = take flags
-        mask = take rows
-        kept = left
-        budget = rem_budget
-        work = rem_work
-    }
-    for c in 0u64 .. meta.proj_count {
-        if decoded[c] == 0u8 {
-            let (
-                take col,
-                _,
-            ) = decode_source_chunk(
-                mut src,
-                slices[c],
-                meta.fields[c],
-                meta.kinds[c],
-                meta.limits,
-                mut budget,
-                mut work,
-                mut zr,
-                kept < grp.rows,
-                mut mask,
-                mut kept,
-                list.new(),
-                None,
-                true,
-            )?
-            cols[c] = take col
-        }
-    }
-    Ok(Decoded(cols: take cols, all_pass: grp.all_pass, row_mask: take mask, kept))
 }
 
 fn decode_staged_with_index(
