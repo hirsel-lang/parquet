@@ -1574,34 +1574,107 @@ fn hybrid_run(
     Ok((true, int.narrow(v), order.min(units, want)))
 }
 
+// How far the `left` values still to take of an RLE/bit-packed hybrid are decoded. `held` of them
+// are in the current run: a repeated `value`, or the groups of eight literals from `at` on,
+// whose first `used` are taken.
+type IdCursor {
+    at: u64,
+    width: u64,
+    left: u64,
+    repeated: bool,
+    value: u32,
+    held: u64,
+    used: u64,
+}
+
+fn id_cursor(at: u64, width: u64, count: u64) -> Result[IdCursor, Fault] {
+    if width > 32 {
+        return Error(corrupt("bit width"))
+    }
+    Ok(IdCursor(at, width, left: count, repeated: false, value: 0, held: 0, used: 0))
+}
+
+// How many of the next `want` values the current run has.
+fn next_ids(b: Bytes, mut ids: IdCursor, want: u64, dlen: u64) -> Result[u64, Fault] {
+    if ids.held == 0 {
+        let (
+            repeated,
+            value,
+            n,
+        ) = hybrid_run(b, mut ids.at, list.len(b), ids.width, ids.left, dlen)?
+        ids.repeated = repeated
+        ids.value = value
+        ids.held = n
+    }
+    Ok(order.min(ids.held, want))
+}
+
+// Moves past `n` values of the current run. Only a page's last run ends inside a group.
+fn pass_ids(mut ids: IdCursor, n: u64) {
+    ids.left -= n
+    ids.held -= n
+    if !ids.repeated {
+        let to = ids.used + n
+        ids.at += to / 8 * ids.width
+        ids.used = to % 8
+    }
+}
+
+fn skip_ids(b: Bytes, mut ids: IdCursor, count: u64, dlen: u64) -> Result[(), Fault] {
+    let mut want = count
+    while want > 0 {
+        let n = next_ids(b, mut ids, want, dlen)?
+        pass_ids(mut ids, n)
+        want -= n
+    }
+    Ok(())
+}
+
+// Appends the next `n` literals of the current run.
+fn take_literals(
+    b: Bytes,
+    mut ids: IdCursor,
+    n: u64,
+    dlen: u64,
+    mut out: List[u32],
+) -> Result[(), Fault] {
+    let mask = (1u64 << ids.width) - 1
+    let mut want = n
+    if ids.used != 0 {
+        let used = ids.used
+        let end = order.min(8, used + ids.held)
+        let mut group: List[u32] = list.new()
+        unpack_checked_literals(b, ids.at, ids.width, mask, end, dlen, mut group)?
+        let some = order.min(want, end - used)
+        list.append(mut out, list.slice(group, used, used + some))
+        pass_ids(mut ids, some)
+        want -= some
+    }
+    if want > 0 {
+        unpack_checked_literals(b, ids.at, ids.width, mask, want, dlen, mut out)?
+        pass_ids(mut ids, want)
+    }
+    Ok(())
+}
+
 fn dense_hybrid(
     b: Bytes,
-    start: u64,
-    end: u64,
-    width: u64,
+    mut ids: IdCursor,
     count: u64,
     dlen: u64,
     mut out: List[u32],
 ) -> Result[(), Fault] {
-    if width > 32 {
-        return Error(corrupt("bit width"))
-    }
-    if end < start || end > list.len(b) {
-        return Error(Truncated)
-    }
-    list.reserve(mut out, order.min(count, order.max((end - start) * 8, 256u64)))
-    let mut at = start
-    let mask = (1u64 << width) - 1
+    list.reserve(mut out, order.min(count, order.max((list.len(b) - ids.at) * 8, 256u64)))
     let mut want = count
     while want > 0 {
-        let (repeated, value, n) = hybrid_run(b, mut at, end, width, want, dlen)?
-        if repeated {
-            if !list.fill_within(mut out, n, value) {
-                list.fill(mut out, n, value)
+        let n = next_ids(b, mut ids, want, dlen)?
+        if ids.repeated {
+            if !list.fill_within(mut out, n, ids.value) {
+                list.fill(mut out, n, ids.value)
             }
+            pass_ids(mut ids, n)
         } else {
-            unpack_checked_literals(b, at, width, mask, n, dlen, mut out)?
-            at += ((n + 7) / 8) * width
+            take_literals(b, mut ids, n, dlen, mut out)?
         }
         want -= n
     }
@@ -1610,9 +1683,7 @@ fn dense_hybrid(
 
 fn consume_hybrid(
     b: Bytes,
-    start: u64,
-    end: u64,
-    width: u64,
+    mut ids: IdCursor,
     count: u64,
     dlen: u64,
     present: Bytes,
@@ -1626,16 +1697,8 @@ fn consume_hybrid(
     mut out: List[u32],
 ) -> Result[(), Fault] {
     if materialize && list.len(present) == 0 && list.len(matches) == 0 {
-        return dense_hybrid(b, start, end, width, count, dlen, mut out)
+        return dense_hybrid(b, mut ids, count, dlen, mut out)
     }
-    if width > 32 {
-        return Error(corrupt("bit width"))
-    }
-    if end < start || end > list.len(b) {
-        return Error(Truncated)
-    }
-    let mut at = start
-    let mask = (1u64 << width) - 1
     let dense = list.len(present) == 0
     let filter = list.len(matches) > 0
     let total_rows = list.len(present)
@@ -1643,7 +1706,7 @@ fn consume_hybrid(
         if !dense {
             list.reserve(mut out, total_rows)
         } else {
-            list.reserve(mut out, order.min(count, order.max((end - start) * 8, 256u64)))
+            list.reserve(mut out, order.min(count, order.max((list.len(b) - ids.at) * 8, 256u64)))
         }
     }
     let mut scratch: List[u32] = list.new()
@@ -1651,8 +1714,12 @@ fn consume_hybrid(
     let mut row = 0u64
     let mut want = count
     while want > 0 {
-        let (repeated, value, nvalues) = hybrid_run(b, mut at, end, width, want, dlen)?
-        let mut remaining = nvalues
+        let mut remaining = next_ids(b, mut ids, want, dlen)?
+        let repeated = ids.repeated
+        let value = ids.value
+        if repeated {
+            pass_ids(mut ids, remaining)
+        }
         want -= remaining
         if dense && repeated {
             if materialize {
@@ -1732,10 +1799,10 @@ fn consume_hybrid(
             continue
         }
         while remaining > 0 {
-            let n = order.min(remaining, 4096u64)
+            let n = order.min(remaining, 4096 - ids.used)
             if dense && materialize {
                 let base = list.len(out)
-                unpack_checked_literals(b, at, width, mask, n, dlen, mut out)?
+                take_literals(b, mut ids, n, dlen, mut out)?
                 if filter {
                     apply_dict_match_ids(
                         out,
@@ -1752,7 +1819,7 @@ fn consume_hybrid(
             } else {
                 if !repeated {
                     list.clear(mut scratch)
-                    unpack_checked_literals(b, at, width, mask, n, dlen, mut scratch)?
+                    take_literals(b, mut ids, n, dlen, mut scratch)?
                 }
                 if dense {
                     if filter {
@@ -1872,9 +1939,6 @@ fn consume_hybrid(
                     }
                 }
             }
-            if !repeated {
-                at += ((n + 7) / 8) * width
-            }
             remaining -= n
         }
     }
@@ -1890,10 +1954,41 @@ fn consume_hybrid(
     Ok(())
 }
 
-fn decode_ids(
+// A page of dictionary ids decoded up to `row`. No row of a blank one is selected, so its ids
+// stay unread.
+type IdPage {
+    blank: bool,
+    row: u64,
+    rows: u64,
+    ids: IdCursor,
+}
+
+fn blank_page(rows: u64) -> IdPage {
+    IdPage(
+        blank: true,
+        row: 0,
+        rows,
+        ids: IdCursor(at: 0, width: 0, left: 0, repeated: false, value: 0, held: 0, used: 0),
+    )
+}
+
+// The cursor at the `count` ids of a page body, which start with their bit width.
+fn page_ids(body: Bytes, start: u64, count: u64) -> Result[IdCursor, Fault] {
+    if count == 0 {
+        return id_cursor(start, 0, 0)
+    }
+    if start >= list.len(body) {
+        return Error(Truncated)
+    }
+    id_cursor(start + 1, int.widen(body[start]), count)
+}
+
+// Decodes up to `most` more rows of an open page, whose ids are in `body` and whose levels are
+// in `present`, and closes it at its last row. Returns how many it decoded.
+fn decode_id_rows(
     body: Bytes,
-    start: u64,
-    count: u64,
+    mut open: Option[IdPage],
+    most: u64,
     dlen: u64,
     present: Bytes,
     decoded: u64,
@@ -1904,37 +1999,56 @@ fn decode_ids(
     mut kept: u64,
     materialize: bool,
     mut out: List[u32],
-) -> Result[(), Fault] {
-    if count > 0 && start >= list.len(body) {
-        return Error(Truncated)
+) -> Result[u64, Fault] {
+    let mut rows = 0u64
+    let mut ended = true
+    if let Some(mut page) = open {
+        let row = page.row
+        rows = order.min(most, page.rows - row)
+        page.row += rows
+        ended = page.row == page.rows
+        let skipped = page.blank || (use_mask && !mask_any_in_range(selection, decoded, rows))
+        if skipped && materialize {
+            list.fill(mut out, rows, NULL_ID)
+        }
+        if !page.blank && !(skipped && ended) {
+            let dense = list.is_empty(present)
+            let count = if ended {
+                page.ids.left
+            } else if dense {
+                rows
+            } else {
+                list.count_byte(present, row, row + rows, 1u8)
+            }
+            if skipped {
+                skip_ids(body, mut page.ids, count, dlen)?
+            } else {
+                consume_hybrid(
+                    body,
+                    mut page.ids,
+                    count,
+                    dlen,
+                    if dense {
+                        list.slice(present, 0, 0)
+                    } else {
+                        list.slice(present, row, row + rows)
+                    },
+                    decoded,
+                    matches,
+                    null_ok,
+                    use_mask,
+                    mut selection,
+                    mut kept,
+                    materialize,
+                    mut out,
+                )?
+            }
+        }
     }
-    let width: u64 = if count == 0 {
-        0
-    } else {
-        int.widen(body[start])
+    if ended {
+        open = None
     }
-    let payload = if count == 0 {
-        start
-    } else {
-        start + 1
-    }
-    consume_hybrid(
-        body,
-        payload,
-        list.len(body),
-        width,
-        count,
-        dlen,
-        present,
-        decoded,
-        matches,
-        null_ok,
-        use_mask,
-        mut selection,
-        mut kept,
-        materialize,
-        mut out,
-    )
+    Ok(rows)
 }
 
 pub fn hybrid_decode_into(
@@ -1945,7 +2059,11 @@ pub fn hybrid_decode_into(
     count: u64,
     mut out: List[u32],
 ) -> Result[(), Fault] {
-    dense_hybrid(b, start, end, width, count, 1u64 << 32, mut out)
+    if end < start || end > list.len(b) {
+        return Error(Truncated)
+    }
+    let mut ids = id_cursor(start, width, count)?
+    dense_hybrid(list.slice(b, 0, end), mut ids, count, 1u64 << 32, mut out)
 }
 
 // Decodes `count` values of the RLE/bit-packed hybrid in `b[at..end]`.
@@ -2896,9 +3014,10 @@ fn remap_lazy_ids(
     Ok(())
 }
 
-// A column whose pages up to `decoded` are decoded. The buffers hold its rows from `run` on.
+// A column whose rows up to `decoded` are decoded. The buffers hold its rows from `run` on.
 // `coded` says whether those are dictionary ids. A run that `splits` ends where the column
-// changes between ids and plain values, so it never adds to the dictionary.
+// changes between ids and plain values, so it never adds to the dictionary. One of ids can also
+// end inside a page, which then stays `open` with its body in `page_buf`.
 type ColumnPart {
     splits: bool,
     run: u64,
@@ -2922,6 +3041,7 @@ type ColumnPart {
     page_idx: u64,
     page_buf: Bytes,
     present: Bytes,
+    open: Option[IdPage],
 }
 
 fn new_column_part(splits: bool) -> ColumnPart {
@@ -2948,6 +3068,7 @@ fn new_column_part(splits: bool) -> ColumnPart {
         page_idx: 0,
         page_buf: list.new(),
         present: list.new(),
+        open: None,
     )
 }
 
@@ -3204,8 +3325,18 @@ fn scatter_plain64(body: Bytes, start: u64, set: u64, present: Bytes, mut raw: B
 // bytes to have from there.
 type ChunkStep = Whole | Stopped(u64, u64)
 
-// A run that splits takes no more pages once it has this many rows.
+// A run that splits takes no more pages once it has this many rows. One of ids ends at a multiple
+// of it, so that the runs of most columns end at the same rows.
 const RUN_ROWS: u64 = 65536
+
+// How many more rows of ids a run can take.
+fn id_room(part: ColumnPart, decoded: u64, rows: u64) -> u64 {
+    if part.splits {
+        order.min(rows, RUN_ROWS - decoded % RUN_ROWS)
+    } else {
+        rows
+    }
+}
 
 // What a run can take next: any page, only one of ids or of plain values, or none.
 type RunKind: key = AnyRun | IdRun | PlainRun | FullRun
@@ -3213,7 +3344,7 @@ type RunKind: key = AnyRun | IdRun | PlainRun | FullRun
 fn run_kind(part: ColumnPart, decoded: u64) -> RunKind {
     if !part.splits || decoded == part.run {
         AnyRun
-    } else if decoded - part.run >= RUN_ROWS {
+    } else if decoded - part.run >= RUN_ROWS || (part.coded && decoded % RUN_ROWS == 0) {
         FullRun
     } else if part.coded {
         IdRun
@@ -3391,9 +3522,36 @@ fn decode_chunk_raw(
     let end = list.len(chunk)
     let mut page_buf = replace(mut part.page_buf, list.new())
     let mut present = replace(mut part.present, list.new())
+    let mut open = replace(mut part.open, None)
     let mut tmp_ids: List[u32] = list.new()
     let mut stopped: Option[u64] = None
     while decoded < rows {
+        if option.is_some(open) {
+            if run_kind(part, decoded) == FullRun {
+                stopped = Some(0)
+                break
+            }
+            part.coded = true
+            decoded += decode_id_rows(
+                page_buf,
+                mut open,
+                id_room(part, decoded, rows),
+                orig_dict_len,
+                present,
+                decoded,
+                dict_match,
+                null_ok,
+                use_mask,
+                mut mask,
+                mut kept,
+                materialize_col,
+                mut out_ids,
+            )?
+            if option.is_none(open) {
+                let_go(mut zr, replace(mut page_buf, list.new()))
+            }
+            continue
+        }
         let (
             h,
             from,
@@ -3510,23 +3668,23 @@ fn decode_chunk_raw(
                     if stats_skip || dict_skip {
                         zero_mask_range(mut mask, mut kept, decoded, h.values)
                     }
+                    page_idx += 1
+                    if part.coded {
+                        open = Some(blank_page(h.values))
+                        continue
+                    }
                     if materialize_col {
-                        if part.coded {
-                            list.fill(mut out_ids, h.values, NULL_ID)
-                        } else {
-                            if !raw_reserved {
-                                raw = spare_bytes(mut zr, run_room(part, rows, h.values) * width)
-                                list.reserve(mut raw, run_room(part, init_rows, h.values) * width)
-                                raw_reserved = true
-                            }
-                            list.fill(mut raw, h.values * width, 0u8)
-                            if field.nullable {
-                                append_absent(mut valid, decoded - part.run, h.values)
-                            }
+                        if !raw_reserved {
+                            raw = spare_bytes(mut zr, run_room(part, rows, h.values) * width)
+                            list.reserve(mut raw, run_room(part, init_rows, h.values) * width)
+                            raw_reserved = true
+                        }
+                        list.fill(mut raw, h.values * width, 0u8)
+                        if field.nullable {
+                            append_absent(mut valid, decoded - part.run, h.values)
                         }
                     }
                     decoded += h.values
-                    page_idx += 1
                     continue
                 }
                 let data_plain = h.plain - lead
@@ -3570,11 +3728,19 @@ fn decode_chunk_raw(
                 }
                 let levels_view = list.slice(stored, levels, lead)
                 let rest_view = list.slice(stored, lead, h.stored)
+                let stays_open = part.coded
+                    && h.encoding != 0
+                    && h.values > id_room(part, decoded, h.values)
                 let body = if let Some((bundle, part)) = h.ready {
                     list.slice(bundle.data, bundle.offsets[part], bundle.offsets[part + 1])
-                } else if need_decomp {
+                } else if need_decomp || stays_open {
+                    let codec = if need_decomp {
+                        info.codec
+                    } else {
+                        0u64
+                    }
                     page_scratch(mut zr, mut page_buf, data_plain)
-                    decompress_into(info.codec, rest_view, data_plain, mut page_buf, mut zr)?
+                    decompress_into(codec, rest_view, data_plain, mut page_buf, mut zr)?
                     list.slice(page_buf, 0, list.len(page_buf))
                 } else {
                     if h.stored != h.plain {
@@ -3593,13 +3759,20 @@ fn decode_chunk_raw(
                 )
                 let (start, set) = decode_levels_for_page(field, h, levels_view, body, mut present)?
                 let bend = list.len(body)
+                let mut taken = h.values
                 if part.coded {
                     match h.encoding {
                         2 | 8 => {
-                            decode_ids(
+                            open = Some(IdPage(
+                                blank: false,
+                                row: 0,
+                                rows: h.values,
+                                ids: page_ids(body, start, set)?,
+                            ))
+                            taken = decode_id_rows(
                                 body,
-                                start,
-                                set,
+                                mut open,
+                                id_room(part, decoded, h.values),
                                 orig_dict_len,
                                 present,
                                 decoded,
@@ -3869,7 +4042,7 @@ fn decode_chunk_raw(
                         }
                     }
                 }
-                decoded += h.values
+                decoded += taken
                 page_idx += 1
             },
         }
@@ -3889,6 +4062,7 @@ fn decode_chunk_raw(
     part.page_idx = page_idx
     part.page_buf = take page_buf
     part.present = take present
+    part.open = take open
     part.dict = take dict
     keep_u32(mut zr, take tmp_ids)
     Ok(
@@ -4088,21 +4262,8 @@ fn decode_chunk_bool(
                             return Error(corrupt("dictionary-encoded page without a dictionary"))
                         }
                         list.clear(mut ids)
-                        decode_ids(
-                            body,
-                            start,
-                            set,
-                            list.len(dict),
-                            [],
-                            0,
-                            [],
-                            true,
-                            false,
-                            mut mask,
-                            mut kept,
-                            true,
-                            mut ids,
-                        )?
+                        let mut cursor = page_ids(body, start, set)?
+                        dense_hybrid(body, mut cursor, set, list.len(dict), mut ids)?
                         list.reserve(mut bits, set)
                         for id in ids {
                             list.push(mut bits, dict[int.widen(id)])
@@ -4206,8 +4367,35 @@ fn decode_chunk_var(
     let end = list.len(chunk)
     let mut page_buf = replace(mut part.page_buf, list.new())
     let mut present = replace(mut part.present, list.new())
+    let mut open = replace(mut part.open, None)
     let mut stopped: Option[u64] = None
     while decoded < rows {
+        if option.is_some(open) {
+            if run_kind(part, decoded) == FullRun {
+                stopped = Some(0)
+                break
+            }
+            part.coded = true
+            decoded += decode_id_rows(
+                page_buf,
+                mut open,
+                id_room(part, decoded, rows),
+                orig_dict_len,
+                present,
+                decoded,
+                dict_match,
+                null_ok,
+                use_mask,
+                mut mask,
+                mut kept,
+                true,
+                mut ids,
+            )?
+            if option.is_none(open) {
+                let_go(mut zr, replace(mut page_buf, list.new()))
+            }
+            continue
+        }
         let (
             h,
             from,
@@ -4314,21 +4502,21 @@ fn decode_chunk_var(
                     if stats_skip || dict_skip {
                         zero_mask_range(mut mask, mut kept, decoded, h.values)
                     }
-                    if part.coded {
-                        list.fill(mut ids, h.values, NULL_ID)
-                    } else {
-                        if list.len(plain_offsets) == 0 {
-                            plain_offsets = spare_u64(mut zr, run_room(part, rows, h.values) + 1)
-                            list.reserve(mut plain_offsets, run_room(part, init_rows, h.values) + 1)
-                            list.push(mut plain_offsets, 0u64)
-                        }
-                        if field.nullable {
-                            append_absent(mut valid, decoded - part.run, h.values)
-                        }
-                        list.fill(mut plain_offsets, h.values, list.len(plain_data))
-                    }
-                    decoded += h.values
                     page_idx += 1
+                    if part.coded {
+                        open = Some(blank_page(h.values))
+                        continue
+                    }
+                    if list.len(plain_offsets) == 0 {
+                        plain_offsets = spare_u64(mut zr, run_room(part, rows, h.values) + 1)
+                        list.reserve(mut plain_offsets, run_room(part, init_rows, h.values) + 1)
+                        list.push(mut plain_offsets, 0u64)
+                    }
+                    if field.nullable {
+                        append_absent(mut valid, decoded - part.run, h.values)
+                    }
+                    list.fill(mut plain_offsets, h.values, list.len(plain_data))
+                    decoded += h.values
                     continue
                 }
                 let data_plain = h.plain - lead
@@ -4415,11 +4603,19 @@ fn decode_chunk_var(
                     page_idx += 1
                     continue
                 }
+                let stays_open = part.coded
+                    && h.encoding != 0
+                    && h.values > id_room(part, decoded, h.values)
                 let body = if let Some((bundle, part)) = h.ready {
                     list.slice(bundle.data, bundle.offsets[part], bundle.offsets[part + 1])
-                } else if need_decomp {
+                } else if need_decomp || stays_open {
+                    let codec = if need_decomp {
+                        info.codec
+                    } else {
+                        0u64
+                    }
                     page_scratch(mut zr, mut page_buf, data_plain)
-                    decompress_into(info.codec, rest_view, data_plain, mut page_buf, mut zr)?
+                    decompress_into(codec, rest_view, data_plain, mut page_buf, mut zr)?
                     list.slice(page_buf, 0, list.len(page_buf))
                 } else {
                     if h.stored != h.plain {
@@ -4429,13 +4625,20 @@ fn decode_chunk_var(
                 }
                 let (start, set) = decode_levels_for_page(field, h, levels_view, body, mut present)?
                 let bend = list.len(body)
+                let mut taken = h.values
                 if part.coded {
                     match h.encoding {
                         2 | 8 => {
-                            decode_ids(
+                            open = Some(IdPage(
+                                blank: false,
+                                row: 0,
+                                rows: h.values,
+                                ids: page_ids(body, start, set)?,
+                            ))
+                            taken = decode_id_rows(
                                 body,
-                                start,
-                                set,
+                                mut open,
+                                id_room(part, decoded, h.values),
                                 orig_dict_len,
                                 present,
                                 decoded,
@@ -4655,7 +4858,7 @@ fn decode_chunk_var(
                         any_unapplied_page = true
                     }
                 }
-                decoded += h.values
+                decoded += taken
                 page_idx += 1
             },
         }
@@ -4668,6 +4871,7 @@ fn decode_chunk_var(
     part.page_idx = page_idx
     part.page_buf = take page_buf
     part.present = take present
+    part.open = take open
     part.dict_data = take dict_data
     part.dict_offsets = take dict_offsets
     part.dict_len = orig_dict_len

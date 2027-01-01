@@ -815,6 +815,14 @@ fn piece_flag(r: u64) -> bool {
     r / 50021 % 2 == 1
 }
 
+fn piece_tier(r: u64) -> u64 {
+    if r / 1000 % 2 == 0 {
+        r / 3000 % 5
+    } else {
+        r % 5
+    }
+}
+
 fn piece_query(trial: u64) -> Query {
     let filter = match trial {
         0 => None,
@@ -825,9 +833,9 @@ fn piece_query(trial: u64) -> Query {
         _ => Some(And([Ge("id", Signed(140000)), Or([Eq("code", Signed(8)), IsNull("note")])])),
     }
     let columns: List[String] = if trial < 4 {
-        ["flag", "code", "id", "note"]
+        ["flag", "code", "tier", "id", "note"]
     } else {
-        ["note", "id", "flag"]
+        ["note", "id", "flag", "tier"]
     }
     Query(columns: Some(take columns), groups: None, filter: take filter)
 }
@@ -863,6 +871,7 @@ fn scan_pieces(mut rows: GroupReader[ScanHandle], source: ScanSource) -> Result[
                     let want = match fields[c].name {
                         "id" => Signed(int.narrow(next)),
                         "flag" => Flag(piece_flag(next)),
+                        "tier" => Signed(int.narrow(piece_tier(next))),
                         "code" => match piece_code(next) {
                             None => Missing,
                             Some(v) => Signed(v),
@@ -887,8 +896,8 @@ fn scan_pieces(mut rows: GroupReader[ScanHandle], source: ScanSource) -> Result[
     Ok(next)
 }
 
-// The pages of the four columns end at different rows, and the notes change from dictionary
-// ids to plain values inside the chunk.
+// The pages of the five columns end at different rows, some hold more rows than a run, and the
+// notes change from dictionary ids to plain values inside the chunk.
 @test
 pub fn group_pieces_hold_the_selected_rows_in_order(tasks: Tasks) -> Result[(), String] {
     let mut w = writer(
@@ -897,6 +906,7 @@ pub fn group_pieces_hold_the_selected_rows_in_order(tasks: Tasks) -> Result[(), 
             Column(name: "note", kind: Text, nullable: true),
             Column(name: "code", kind: Int(32), nullable: true),
             Column(name: "flag", kind: parquet.Bool, nullable: false),
+            Column(name: "tier", kind: Int(32), nullable: false),
         ],
         Uncompressed,
         PIECE_ROWS,
@@ -913,6 +923,7 @@ pub fn group_pieces_hold_the_selected_rows_in_order(tasks: Tasks) -> Result[(), 
             Some(v) => push_i64(mut w, v),
         }
         push_bool(mut w, piece_flag(r))
+        push_i64(mut w, int.narrow(piece_tier(r)))
     }
     let data = shared.new(finish(take w))
     for trial in 0u64 .. 6 {

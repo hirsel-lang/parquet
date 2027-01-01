@@ -301,29 +301,58 @@ pub fn hybrid_streams_read_by_the_format_grammar() -> Result[(), String] {
             list.push(mut want, NULL_ID)
         }
     }
-    let mut got: List[u32] = list.new()
-    let mut sel: Bytes = list.new()
-    let mut kept = 0u64
-    consume_hybrid(
-        stream,
-        0,
-        list.len(stream),
-        8,
-        set_count,
-        256,
-        present,
-        0,
-        list.new(),
-        true,
-        false,
-        mut sel,
-        mut kept,
-        true,
-        mut got,
-    )
-        ?=> |_| "consume_hybrid refused valid nullable stream"
-    if got != want {
-        return Error("consume_hybrid nullable scatter disagrees with spec oracle")
+    let mut body: Bytes = [8u8]
+    list.append(mut body, stream)
+    pieces_agree(body, set_count, present, want)?
+    let mut dense: Bytes = [8u8]
+    list.append(mut dense, stream)
+    pieces_agree(dense, set_count, list.new(), values)?
+    Ok(())
+}
+
+// Decodes a page of ids in pieces of several sizes, and again with every other fifty rows
+// selected, where a piece without a selected row may leave its ids out.
+fn pieces_agree(body: Bytes, count: u64, present: Bytes, want: List[u32]) -> Result[(), String] {
+    let rows = list.len(want)
+    let sizes: List[u64] = [rows, 1, 3, 13, 50, 4099]
+    for most in sizes {
+        for masked in [false, true] {
+            let mut sel: Bytes = list.new()
+            for r in 0u64 .. rows {
+                list.push(mut sel, int.truncate(r / 50 % 2))
+            }
+            let mut kept = list.count_byte(sel, 0, rows, 1u8)
+            let ids = page_ids(body, 0, count) ?=> |_| "a valid page refused"
+            let mut open = Some(IdPage(blank: false, row: 0, rows, ids: take ids))
+            let mut got: List[u32] = list.new()
+            while option.is_some(open) {
+                let at = list.len(got)
+                let _ = decode_id_rows(
+                    body,
+                    mut open,
+                    most,
+                    256,
+                    present,
+                    at,
+                    list.new(),
+                    true,
+                    masked,
+                    mut sel,
+                    mut kept,
+                    true,
+                    mut got,
+                )
+                    ?=> |_| "a valid piece refused"
+            }
+            if list.len(got) != rows {
+                return Error("pieces of \(most) rows decode \(list.len(got)) of \(rows)")
+            }
+            for r in 0u64 .. rows {
+                if (!masked || sel[r] == 1) && got[r] != want[r] {
+                    return Error("row \(r) in pieces of \(most)")
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -367,7 +396,8 @@ pub fn hybrid_page_gathers_check_only_live_ids_and_require_complete_groups() -> 
             if let Ok(()) = page_gather_u32(packed, width, live + 1, [42u32], mut got) {
                 return Error("invalid packed index width \(width) lane \(live)")
             }
-            if let Ok(()) = dense_hybrid(packed, 0, list.len(packed), width, live + 1, 1, mut got) {
+            let mut ids = id_cursor(0, width, live + 1) ?=> |_| "a valid width"
+            if let Ok(()) = dense_hybrid(packed, mut ids, live + 1, 1, mut got) {
                 return Error("dense decode accepted invalid index")
             }
         }

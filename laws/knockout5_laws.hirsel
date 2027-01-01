@@ -2242,9 +2242,7 @@ fn mixed_pages_validate_only_live_ids_against_the_original_dictionary() -> Resul
 }
 
 @test
-fn disjoint_projection_reads_single_spans_in_projection_order(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn disjoint_projection_reads_single_spans_in_projection_order(tasks: Tasks) -> Result[(), String] {
     // Enough rows that a chunk is loaded in several ranges: the integers have more distinct
     // values than a dictionary holds, and the doubles 16.
     let rows = 280000u64
@@ -2313,9 +2311,7 @@ fn disjoint_projection_reads_single_spans_in_projection_order(
 // A pool outlives its calls, so whatever a worker still holds of a call's arguments after its last
 // answer stays charged to the caller. The schema is wide to give the workers much else to drop.
 @test
-fn a_returned_pool_call_leaves_none_of_its_arguments_held(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn a_returned_pool_call_leaves_none_of_its_arguments_held(tasks: Tasks) -> Result[(), String] {
     let (take schema, take cols) = k5_make_wide_table(800, 64)
     let data = write_columns(clone(schema), Uncompressed, 64, [], cols) ?=> |_| "write"
     let f = open(data, limits()) ?=> |_| "open"
@@ -3035,11 +3031,10 @@ fn checked_runs_sparse_sums_and_compressed_mixed_pages() -> Result[(), String] {
             let mut ids: List[u32] = list.new()
             let mut mask = clone(initial)
             let mut n = kept
+            let mut ids_at = id_cursor(0, width, i) ?=> |_| "a valid width"
             consume_hybrid(
                 encoded,
-                0,
-                list.len(encoded),
-                width,
+                mut ids_at,
                 i,
                 dlen,
                 present,
@@ -3154,9 +3149,7 @@ fn checked_runs_sparse_sums_and_compressed_mixed_pages() -> Result[(), String] {
 }
 
 @test
-fn batch_boundaries_dictionary_reuse_and_ordered_emission(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn batch_boundaries_dictionary_reuse_and_ordered_emission(tasks: Tasks) -> Result[(), String] {
     let mut table = small_table()
     let stamp = next_generation(mut table)
     table.slots[65535] = stamp | 123u32

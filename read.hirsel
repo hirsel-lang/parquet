@@ -1109,7 +1109,9 @@ fn load_window[H](
         list.truncate(mut buf, over + held)
     }
     let full = list.capacity(buf)
-    load(mut handle, at + held, length - held, mut buf)?
+    if length > held {
+        load(mut handle, at + held, length - held, mut buf)?
+    }
     if list.len(buf) != full {
         return Error(MissingRange(at + held, length - held))
     }
