@@ -259,7 +259,7 @@ const SPARE_BYTES: u64 = 16777216
 // Smaller buffers cost little to allocate again: the allocator keeps them for each worker.
 const SPARE_MIN_BYTES: u64 = 131072
 
-// An empty buffer, and when it came back.
+// A buffer, and when it came back.
 type Spare[T] {
     xs: List[T],
     at: u64,
@@ -324,6 +324,13 @@ fn lend(mut zr: DecodeReuse, room: u64) {
 // The spare buffers are empty and may have less room than `want`, which can come from an
 // unchecked header: callers reserve what they have checked.
 fn spare_bytes(mut zr: DecodeReuse, want: u64) -> Bytes {
+    let mut xs = used_bytes(mut zr, want)
+    list.clear(mut xs)
+    take xs
+}
+
+// A spare buffer with the bytes that its last user left in it.
+fn used_bytes(mut zr: DecodeReuse, want: u64) -> Bytes {
     let Some(i) = best_spare(zr.bytes, want) else {
         lend(mut zr, want)
         return list.new()
@@ -342,6 +349,8 @@ fn spare_u32(mut zr: DecodeReuse, want: u64) -> List[u32] {
     let (take xs, room) = unhold(mut zr.words32, i, 4u64)
     zr.held -= room
     lend(mut zr, room)
+    let mut xs = take xs
+    list.clear(mut xs)
     take xs
 }
 
@@ -353,6 +362,8 @@ fn spare_u64(mut zr: DecodeReuse, want: u64) -> List[u64] {
     let (take xs, room) = unhold(mut zr.words64, i, 8u64)
     zr.held -= room
     lend(mut zr, room)
+    let mut xs = take xs
+    list.clear(mut xs)
     take xs
 }
 
@@ -364,11 +375,9 @@ fn take_back[T](
     size: u64,
     take xs: List[T],
 ) {
-    let mut xs = take xs
     let room = list.capacity(xs) * size
     lent -= order.min(lent, room)
     if room >= SPARE_MIN_BYTES {
-        list.clear(mut xs)
         held += room
         list.push(mut spares, Spare(xs: take xs, at: clock))
         clock += 1
@@ -394,8 +403,32 @@ fn let_go(mut zr: DecodeReuse, take xs: Bytes) {
     shed(mut zr, zr.most_held)
 }
 
-// Empties a page's scratch buffer, swapping it for a held one when it has no room for `want`.
-fn page_scratch(mut zr: DecodeReuse, mut scratch: Bytes, want: u64) {
+// Decompresses a page of `plain` bytes to the start of `page`. What was there before stays
+// behind it, so that a column's pages do not each fill the buffer again.
+fn load_page(
+    codec: u64,
+    stored: Bytes,
+    plain: u64,
+    mut page: Bytes,
+    mut zr: DecodeReuse,
+) -> Result[(), Fault] {
+    // Snappy decodes with the rest of its input right behind the page.
+    let want = plain + plain / 1024 + 256
+    if list.capacity(page) < want {
+        keep_bytes(mut zr, replace(mut page, list.new()))
+        page = used_bytes(mut zr, want)
+    }
+    if codec == 1 && !list.is_empty(stored) {
+        check_snappy(stored, plain)?
+        snappy.decode_over(stored, plain, mut page, 0) ?=> |e| snappy_fault(e)
+        return Ok(())
+    }
+    list.clear(mut page)
+    decompress_into(codec, stored, plain, mut page, mut zr)
+}
+
+// Empties a page's list of levels, swapping it for a held one when it has no room for `want`.
+fn level_scratch(mut zr: DecodeReuse, mut scratch: Bytes, want: u64) {
     list.clear(mut scratch)
     if list.capacity(scratch) < want {
         keep_bytes(mut zr, replace(mut scratch, list.new()))
@@ -594,6 +627,17 @@ fn hybrid_header(b: Bytes, mut at: u64, end: u64) -> Result[u64, Fault] {
     Ok(header)
 }
 
+fn check_snappy(data: Bytes, plain: u64) -> Result[(), Fault] {
+    let declared = snappy.declared_length(data) ?=> |e| snappy_fault(e)
+    if declared != plain {
+        return Error(corrupt("snappy length differs from its page header"))
+    }
+    if declared / 32 > list.len(data) {
+        return Error(corrupt("snappy output differs from its declared length"))
+    }
+    Ok(())
+}
+
 fn decompress_into(
     codec: u64,
     data: Bytes,
@@ -614,13 +658,7 @@ fn decompress_into(
             list.append(mut out, data)
         },
         1 => {
-            let declared = snappy.declared_length(data) ?=> |e| snappy_fault(e)
-            if declared != plain {
-                return Error(corrupt("snappy length differs from its page header"))
-            }
-            if declared / 32 > list.len(data) {
-                return Error(corrupt("snappy output differs from its declared length"))
-            }
+            check_snappy(data, plain)?
             snappy.decode_into(data, plain, mut out) ?=> |e| snappy_fault(e)
         },
         2 => {
@@ -1954,9 +1992,10 @@ fn consume_hybrid(
     Ok(())
 }
 
-// A page of dictionary ids decoded up to `row`. No row of a blank one is selected, so its ids
-// stay unread.
+// A page of dictionary ids decoded up to `row`, whose body has `size` bytes. No row of a blank
+// one is selected, so its ids stay unread.
 type IdPage {
+    size: u64,
     blank: bool,
     row: u64,
     rows: u64,
@@ -1965,6 +2004,7 @@ type IdPage {
 
 fn blank_page(rows: u64) -> IdPage {
     IdPage(
+        size: 0,
         blank: true,
         row: 0,
         rows,
@@ -2003,6 +2043,7 @@ fn decode_id_rows(
     let mut rows = 0u64
     let mut ended = true
     if let Some(mut page) = open {
+        let body = list.slice(body, 0, page.size)
         let row = page.row
         rows = order.min(most, page.rows - row)
         page.row += rows
@@ -2803,9 +2844,9 @@ fn eval_terms_bytes(raw: Bytes, terms: List[ColTerm]) -> bool {
             TermIsNull => return false,
             TermNotNull => (),
             TermCmp(op, target) if op == HAS_BYTES || op == LACKS_BYTES => {
-            let Octets(needle) = view target else {
-                fail("expected a byte pattern")
-            }
+                let Octets(needle) = view target else {
+                    fail("expected a byte pattern")
+                }
                 if option.is_some(list.find_bytes(raw, 0, needle)) != (op == HAS_BYTES) {
                     return false
                 }
@@ -3605,9 +3646,8 @@ fn decode_chunk_raw(
                     }
                     stored
                 } else {
-                    page_scratch(mut zr, mut page_buf, h.plain)
-                    decompress_into(info.codec, stored, h.plain, mut page_buf, mut zr)?
-                    list.slice(page_buf, 0, list.len(page_buf))
+                    load_page(info.codec, stored, h.plain, mut page_buf, mut zr)?
+                    list.slice(page_buf, 0, h.plain)
                 }
                 if h.values > list.len(body) / width {
                     return Error(Truncated)
@@ -3628,6 +3668,7 @@ fn decode_chunk_raw(
                         list.append(mut dict_raw_buf, body)
                     } else {
                         dict_raw_buf = replace(mut page_buf, list.new())
+                        list.truncate(mut dict_raw_buf, h.plain)
                     }
                     dict = spare_u64(mut zr, order.min(kept, init_rows))
                     list.reserve(mut dict, order.min(kept, init_rows))
@@ -3750,16 +3791,15 @@ fn decode_chunk_raw(
                     } else {
                         0u64
                     }
-                    page_scratch(mut zr, mut page_buf, data_plain)
-                    decompress_into(codec, rest_view, data_plain, mut page_buf, mut zr)?
-                    list.slice(page_buf, 0, list.len(page_buf))
+                    load_page(codec, rest_view, data_plain, mut page_buf, mut zr)?
+                    list.slice(page_buf, 0, data_plain)
                 } else {
                     if h.stored != h.plain {
                         return Error(corrupt("page size differs from its header"))
                     }
                     rest_view
                 }
-                page_scratch(
+                level_scratch(
                     mut zr,
                     mut present,
                     if field.nullable {
@@ -3775,6 +3815,7 @@ fn decode_chunk_raw(
                     match h.encoding {
                         2 | 8 => {
                             open = Some(IdPage(
+                                size: bend,
                                 blank: false,
                                 row: 0,
                                 rows: h.values,
@@ -4175,9 +4216,8 @@ fn decode_chunk_bool(
                     }
                     stored
                 } else {
-                    page_scratch(mut zr, mut page_buf, h.plain)
-                    decompress_into(info.codec, stored, h.plain, mut page_buf, mut zr)?
-                    list.slice(page_buf, 0, list.len(page_buf))
+                    load_page(info.codec, stored, h.plain, mut page_buf, mut zr)?
+                    list.slice(page_buf, 0, h.plain)
                 }
                 if (h.values + 7) / 8 > list.len(body) {
                     return Error(Truncated)
@@ -4231,16 +4271,15 @@ fn decode_chunk_bool(
                 let body = if let Some((bundle, part)) = h.ready {
                     list.slice(bundle.data, bundle.offsets[part], bundle.offsets[part + 1])
                 } else if need_decomp {
-                    page_scratch(mut zr, mut page_buf, data_plain)
-                    decompress_into(info.codec, rest_view, data_plain, mut page_buf, mut zr)?
-                    list.slice(page_buf, 0, list.len(page_buf))
+                    load_page(info.codec, rest_view, data_plain, mut page_buf, mut zr)?
+                    list.slice(page_buf, 0, data_plain)
                 } else {
                     if h.stored != h.plain {
                         return Error(corrupt("page size differs from its header"))
                     }
                     rest_view
                 }
-                page_scratch(
+                level_scratch(
                     mut zr,
                     mut present,
                     if field.nullable {
@@ -4449,9 +4488,8 @@ fn decode_chunk_var(
                     }
                     stored
                 } else {
-                    page_scratch(mut zr, mut page_buf, h.plain)
-                    decompress_into(info.codec, stored, h.plain, mut page_buf, mut zr)?
-                    list.slice(page_buf, 0, list.len(page_buf))
+                    load_page(info.codec, stored, h.plain, mut page_buf, mut zr)?
+                    list.slice(page_buf, 0, h.plain)
                 }
                 if h.values > list.len(body) / 4 {
                     return Error(Truncated)
@@ -4534,7 +4572,7 @@ fn decode_chunk_var(
                 let need_decomp = info.codec != 0 && (h.kind == DataV1 || h.compressed)
                 let levels_view = list.slice(stored, levels, lead)
                 let rest_view = list.slice(stored, lead, h.stored)
-                page_scratch(
+                level_scratch(
                     mut zr,
                     mut present,
                     if field.nullable {
@@ -4625,9 +4663,8 @@ fn decode_chunk_var(
                     } else {
                         0u64
                     }
-                    page_scratch(mut zr, mut page_buf, data_plain)
-                    decompress_into(codec, rest_view, data_plain, mut page_buf, mut zr)?
-                    list.slice(page_buf, 0, list.len(page_buf))
+                    load_page(codec, rest_view, data_plain, mut page_buf, mut zr)?
+                    list.slice(page_buf, 0, data_plain)
                 } else {
                     if h.stored != h.plain {
                         return Error(corrupt("page size differs from its header"))
@@ -4641,6 +4678,7 @@ fn decode_chunk_var(
                     match h.encoding {
                         2 | 8 => {
                             open = Some(IdPage(
+                                size: bend,
                                 blank: false,
                                 row: 0,
                                 rows: h.values,

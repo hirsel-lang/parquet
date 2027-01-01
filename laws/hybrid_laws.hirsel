@@ -307,6 +307,36 @@ pub fn hybrid_streams_read_by_the_format_grammar() -> Result[(), String] {
     let mut dense: Bytes = [8u8]
     list.append(mut dense, stream)
     pieces_agree(dense, set_count, list.new(), values)?
+    short_page_refused(dense, set_count)?
+    Ok(())
+}
+
+// A page without its last byte is refused though what an earlier page left follows it.
+fn short_page_refused(body: Bytes, count: u64) -> Result[(), String] {
+    let size = list.len(body) - 1
+    let ids = page_ids(body, 0, count) ?=> |_| "a valid page refused"
+    let mut open = Some(IdPage(size, blank: false, row: 0, rows: count, ids: take ids))
+    let mut none: Bytes = list.new()
+    let mut kept = 0u64
+    let mut got: List[u32] = list.new()
+    let end = decode_id_rows(
+        body,
+        mut open,
+        count,
+        256,
+        list.new(),
+        0,
+        list.new(),
+        true,
+        false,
+        mut none,
+        mut kept,
+        true,
+        mut got,
+    )
+    if result.is_ok(end) {
+        return Error("a page reads past its end")
+    }
     Ok(())
 }
 
@@ -323,7 +353,13 @@ fn pieces_agree(body: Bytes, count: u64, present: Bytes, want: List[u32]) -> Res
             }
             let mut kept = list.count_byte(sel, 0, rows, 1u8)
             let ids = page_ids(body, 0, count) ?=> |_| "a valid page refused"
-            let mut open = Some(IdPage(blank: false, row: 0, rows, ids: take ids))
+            let mut open = Some(IdPage(
+                size: list.len(body),
+                blank: false,
+                row: 0,
+                rows,
+                ids: take ids,
+            ))
             let mut got: List[u32] = list.new()
             while option.is_some(open) {
                 let at = list.len(got)

@@ -48,10 +48,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/snappy",
                     major: 1,
-                    root: "sha256:2431cad4fe1c6cd7898c1c8820f647dc174ec42e575530b1a19eb4902f942370",
+                    root: "sha256:2d23d726ef42be866162679e79ea6f7244f5d75dc711f9b784e5ee70f1d66213",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/formats",
-                        rev: "402dcb414db75b1a8757d245a43c6a5bdb227621",
+                        rev: "888bb877da834df7bb03b301d6ce219ba80aef29",
                         reference: None,
                         dir: Some("packages/snappy"),
                     ),
