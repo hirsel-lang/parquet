@@ -2208,9 +2208,14 @@ fn decode_levels_for_page(
     Ok((start, set))
 }
 
-// Single-column predicate conjunct used for page-level statistics pruning and
-// dictionary-level LUT pushdown during chunk decoding.
-type ColTerm = TermCmp(u8, Cell) | TermIsNull | TermNotNull
+// A condition on the values of one column. Pages are dropped by their statistics with it, and
+// a dictionary is tested once per entry. `TermAny` holds where all terms of one list do.
+type ColTerm: shareable + cross =
+    TermCmp(u8, Cell)
+    | TermIn(Shared[KeySet])
+    | TermIsNull
+    | TermNotNull
+    | TermAny(List[List[ColTerm]])
 
 fn append_validity(mut valid: Bytes, decoded: u64, count: u64, present: Bytes) {
     if list.len(present) == 0 {
@@ -2236,10 +2241,33 @@ fn terms_allow_null(terms: List[ColTerm]) -> bool {
     for t in terms {
         match t {
             TermIsNull => (),
-            parquet.TermCmp(..) | parquet.TermNotNull => return false,
+            TermCmp(..) | TermIn(_) | TermNotNull => return false,
+            TermAny(ways) => if !any_way(ways, terms_allow_null) {
+                return false
+            },
         }
     }
     true
+}
+
+// The key set of a column of signed 64-bit numbers with no other term.
+fn lone_keys(terms: List[ColTerm], kind: Kind) -> Option[Shared[KeySet]] {
+    if list.len(terms) != 1 || (kind != Int(64) && kind != Micros) {
+        return None
+    }
+    match terms[0] {
+        TermIn(set) => Some(shared.share(set)),
+        TermCmp(..) | TermIsNull | TermNotNull | TermAny(_) => None,
+    }
+}
+
+fn any_way(ways: List[List[ColTerm]], holds: scoped fn(List[ColTerm]) -> bool) -> bool {
+    for terms in ways {
+        if holds(terms) {
+            return true
+        }
+    }
+    false
 }
 
 fn page_stats_may_match(field: Field, page_rows: u64, stats: Stats, terms: List[ColTerm]) -> bool {
@@ -2251,6 +2279,24 @@ fn page_stats_may_match(field: Field, page_rows: u64, stats: Stats, terms: List[
             },
             TermNotNull => if all_null {
                 return false
+            },
+            TermAny(ways) => if !any_way(
+                ways,
+                scoped fn(each: List[ColTerm]) -> bool {
+                    page_stats_may_match(field, page_rows, stats, each)
+                },
+            ) {
+                return false
+            },
+            TermIn(set) => {
+                if all_null {
+                    return false
+                }
+                if let (Some(lo), Some(hi)) = (view stats.min, view stats.max) {
+                    if !bounds_have_key(set, lo, hi) {
+                        return false
+                    }
+                }
             },
             TermCmp(op, v) => {
                 if all_null {
@@ -2357,6 +2403,24 @@ fn eval_terms_u32(w: u32, kind: Kind, terms: List[ColTerm]) -> bool {
         match t {
             TermIsNull => return false,
             TermNotNull => (),
+            TermIn(set) => {
+                let found = match kind {
+                    Int(_) => has_key(set, signed32(w)),
+                    Uint(_) => has_unsigned_key(set, int.widen(w)),
+                    Micros | Bool | Float | Double | Text | Blob => false,
+                }
+                if !found {
+                    return false
+                }
+            },
+            TermAny(ways) => if !any_way(
+                ways,
+                scoped fn(each: List[ColTerm]) -> bool {
+                    eval_terms_u32(w, kind, each)
+                },
+            ) {
+                return false
+            },
             TermCmp(op, target) => {
                 let cmp = match kind {
                     Int(_) => compare_signed_target(signed32(w), target),
@@ -2393,6 +2457,24 @@ fn eval_terms_u64(w: u64, kind: Kind, terms: List[ColTerm]) -> bool {
         match t {
             TermIsNull => return false,
             TermNotNull => (),
+            TermIn(set) => {
+                let found = match kind {
+                    Int(_) | Micros => has_key(set, int.truncate(w)),
+                    Uint(_) => has_unsigned_key(set, w),
+                    Bool | Float | Double | Text | Blob => false,
+                }
+                if !found {
+                    return false
+                }
+            },
+            TermAny(ways) => if !any_way(
+                ways,
+                scoped fn(each: List[ColTerm]) -> bool {
+                    eval_terms_u64(w, kind, each)
+                },
+            ) {
+                return false
+            },
             TermCmp(op, target) => {
                 let cmp = match kind {
                     Int(_) | Micros => compare_signed_target(int.truncate(w), target),
@@ -2417,6 +2499,15 @@ fn eval_terms_bool(b: u8, terms: List[ColTerm]) -> bool {
         match t {
             TermIsNull => return false,
             TermNotNull => (),
+            TermIn(_) => return false,
+            TermAny(ways) => if !any_way(
+                ways,
+                scoped fn(each: List[ColTerm]) -> bool {
+                    eval_terms_bool(b, each)
+                },
+            ) {
+                return false
+            },
             TermCmp(op, target) => {
                 let cmp = match target {
                     Flag(y) => Some(order_u64(int.widen(b), bit(y))),
@@ -2444,6 +2535,15 @@ fn eval_terms_bytes(raw: Bytes, terms: List[ColTerm]) -> bool {
         match t {
             TermIsNull => return false,
             TermNotNull => (),
+            TermIn(_) => return false,
+            TermAny(ways) => if !any_way(
+                ways,
+                scoped fn(each: List[ColTerm]) -> bool {
+                    eval_terms_bytes(raw, each)
+                },
+            ) {
+                return false
+            },
             TermCmp(op, target) if op == HAS_BYTES || op == LACKS_BYTES => {
                 let Octets(needle) = view target else {
                     fail("expected a byte pattern")
@@ -3671,13 +3771,21 @@ fn decode_chunk_raw(
                             if width32 {
                                 validate_raw32(body, start, set, kind, field.name)?
                             }
-                            for j in 0u64 .. h.values {
-                                let r = decoded + j
-                                if mask[r] != 0u8 {
-                                    let w: u64 = word_width(body, start + j * width, width32)
-                                    if !eval_terms_word(w, width32, kind, col_preds) {
-                                        mask[r] = 0u8
-                                        kept -= 1
+                            if let Some(keys) = lone_keys(col_preds, kind) {
+                                let page = list.slice(body, start, start + set * 8)
+                                let before = list.count_byte(mask, decoded, decoded + set, 1u8)
+                                keep_keys(page, set, keys, mut mask, decoded)
+                                let after = list.count_byte(mask, decoded, decoded + set, 1u8)
+                                kept -= before - after
+                            } else {
+                                for j in 0u64 .. h.values {
+                                    let r = decoded + j
+                                    if mask[r] != 0u8 {
+                                        let w: u64 = word_width(body, start + j * width, width32)
+                                        if !eval_terms_word(w, width32, kind, col_preds) {
+                                            mask[r] = 0u8
+                                            kept -= 1
+                                        }
                                     }
                                 }
                             }

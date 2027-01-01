@@ -58,7 +58,7 @@ pub fn limits() -> Limits {
 
 /// A cell of a flat row. `Missing` is a null; integers widen to 64 bits and
 /// FLOAT widens exactly to `Real`.
-pub type Cell: send =
+pub type Cell: shareable + cross =
     Missing
     | Flag(bool)
     | Signed(i64)

@@ -1,0 +1,80 @@
+/// Whole numbers that lie close together, such as the keys of a join. Bit `i` of `words`,
+/// counted from the lowest bit of the first word, stands for `low + i`.
+pub type KeySet: shareable + cross {
+    low: i64,
+    words: List[u64],
+}
+
+// How many numbers from `low` on can be in the set.
+fn key_span(set: KeySet) -> u64 noalloc {
+    let past: u64 = int.truncate(int.wrapping_sub(0x7fffffffffffffffi64, set.low))
+    order.min(list.len(set.words) * 64, int.saturating_add(past, 1))
+}
+
+fn has_key(set: KeySet, x: i64) -> bool noalloc {
+    let at: u64 = int.truncate(int.wrapping_sub(x, set.low))
+    at < key_span(set) && (set.words[at >> 6] >> (at & 63)) & 1 == 1
+}
+
+// A number of an unsigned column. Those past the signed range are in no set.
+fn has_unsigned_key(set: KeySet, x: u64) -> bool noalloc {
+    x >> 63 == 0 && has_key(set, int.truncate(x))
+}
+
+// Whether a number from `lo` to `hi` is in the set.
+fn has_key_between(set: KeySet, lo: i64, hi: i64) -> bool noalloc {
+    let span = key_span(set)
+    if lo > hi || hi < set.low || span == 0 {
+        return false
+    }
+    let first: u64 = int.truncate(int.wrapping_sub(order.max(lo, set.low), set.low))
+    let past: u64 = int.truncate(int.wrapping_sub(hi, set.low))
+    let last = order.min(past, span - 1)
+    if first > last {
+        return false
+    }
+    let mut at = first >> 6
+    let mut bits = set.words[at] & (int.U64_MAX << (first & 63))
+    while at < last >> 6 {
+        if bits != 0 {
+            return true
+        }
+        at += 1
+        bits = set.words[at]
+    }
+    bits & (int.U64_MAX >> (63 - (last & 63))) != 0
+}
+
+// Whether the bounds of a column leave room for a number of the set.
+fn bounds_have_key(set: KeySet, lo: Cell, hi: Cell) -> bool noalloc {
+    let from = match lo {
+        Signed(x) => x,
+        Unsigned(x) if x >> 63 == 0 => int.truncate(x),
+        Unsigned(_) => return false,
+        Missing | Flag(_) | Real(_) | Chars(_) | Octets(_) => return true,
+    }
+    let to = match hi {
+        Signed(x) => x,
+        Unsigned(x) if x >> 63 == 0 => int.truncate(x),
+        Unsigned(_) => 0x7fffffffffffffffi64,
+        Missing | Flag(_) | Real(_) | Chars(_) | Octets(_) => return true,
+    }
+    has_key_between(set, from, to)
+}
+
+// Drops the rows of 64-bit signed numbers that are not in the set, from `start` of the mask on.
+// Nobody can guess which key a selective join misses, so nothing here branches on that.
+fn keep_keys(raw: Bytes, rows: u64, set: KeySet, mut mask: Bytes, start: u64) noalloc {
+    let low: u64 = int.truncate(set.low)
+    let span = key_span(set)
+    let words = view set.words
+    for r in 0u64 .. rows {
+        let x: u64 = list.word_le(raw, r * 8)
+        let at = int.wrapping_sub(x, low)
+        let mut hit = 0u64
+        if at < span {
+            hit = words[at >> 6] >> (at & 63)
+        }
+        mask[start + r] = mask[start + r] & int.truncate(hit)
+    }
+}

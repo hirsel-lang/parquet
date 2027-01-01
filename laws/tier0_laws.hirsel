@@ -683,6 +683,18 @@ fn oracle_contains(cell: Cell, needle: Bytes) -> Option[bool] {
     }
 }
 
+fn oracle_in_set(cell: Cell, set: KeySet) -> bool {
+    for i in 0u64 .. list.len(set.words) * 64 {
+        let step: i64 = int.truncate(i)
+        if (set.words[i / 64] >> (i % 64)) % 2 == 1
+            && set.low <= 0x7fffffffffffffffi64 - step
+            && compare(cell, Signed(set.low + step)) == Some(0) {
+            return true
+        }
+    }
+    false
+}
+
 fn oracle_eval_pred(p: Pred, names: List[String], row: List[Cell]) -> bool {
     match p {
         And(ps) => {
@@ -709,6 +721,7 @@ fn oracle_eval_pred(p: Pred, names: List[String], row: List[Cell]) -> bool {
             let idx = t0c_find_col(names, n)
             !is_missing(row[idx])
         },
+        In(n, set) => oracle_in_set(row[t0c_find_col(names, n)], set),
         HasBytes(n, v) => oracle_contains(row[t0c_find_col(names, n)], v) == Some(true),
         LacksBytes(n, v) => oracle_contains(row[t0c_find_col(names, n)], v) == Some(false),
         Eq(n, v) => {
@@ -1660,8 +1673,109 @@ fn t0c_make_cmp(take col: String, o: u64, take val: Cell) -> Pred {
     }
 }
 
+/// Every question a key set answers, against the list of its members.
+@test
+pub fn key_sets_answer_like_the_list_of_their_members() -> Result[(), String] {
+    let mut rng = 0x6b657973u64
+    for trial in 0u64 .. 400 {
+        let low: i64 = match trial % 4 {
+            0 => -0x7fffffffffffffffi64 - 1,
+            1 => 0x7fffffffffffffffi64 - int.truncate(t0_next_rng(mut rng) % 200),
+            _ => int.truncate(t0_next_rng(mut rng) % 400) - 200,
+        }
+        let mut words: List[u64] = []
+        let mut members: List[i64] = []
+        for w in 0u64 .. t0_next_rng(mut rng) % 5 {
+            let some = t0_next_rng(mut rng) & t0_next_rng(mut rng) & t0_next_rng(mut rng)
+            let bits = if t0_next_rng(mut rng) % 2 == 0 {
+                some & t0_next_rng(mut rng)
+            } else {
+                0u64
+            }
+            list.push(mut words, bits)
+            for b in 0u64 .. 64 {
+                let step: i64 = int.truncate(w * 64 + b)
+                if (bits >> b) % 2 == 1 && low <= 0x7fffffffffffffffi64 - step {
+                    list.push(mut members, low + step)
+                }
+            }
+        }
+        let set = KeySet(low, words: take words)
+        for _ in 0u64 .. 60 {
+            let a = t0c_near_key(mut rng, low)
+            let b = t0c_near_key(mut rng, low)
+            let mut has_a = false
+            let mut has_between = false
+            let mut has_above = false
+            for x in members {
+                has_a = has_a || x == a
+                has_between = has_between || (a <= x && x <= b)
+                has_above = has_above || a <= x
+            }
+            if has_key(set, a) != has_a {
+                return Error("\(a) from \(low)")
+            }
+            if bounds_have_key(set, Signed(a), Signed(b)) != has_between {
+                return Error("\(a) to \(b) from \(low)")
+            }
+            if a < 0 && has_unsigned_key(set, int.truncate(a)) {
+                return Error("the unsigned twin of \(a) from \(low)")
+            }
+            if a >= 0 {
+                let from: u64 = int.truncate(a)
+                if has_unsigned_key(set, from) != has_a || has_unsigned_key(set, from + (1 << 63)) {
+                    return Error("unsigned \(a) from \(low)")
+                }
+                if bounds_have_key(set, Unsigned(from), Unsigned(1 << 63)) != has_above {
+                    return Error("unsigned \(a) and up from \(low)")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A number around the first five words of a set, or at an end of the signed range.
+fn t0c_near_key(mut rng: u64, low: i64) -> i64 {
+    let x = int.wrapping_add(low, int.truncate(t0_next_rng(mut rng) % 400))
+    match t0_next_rng(mut rng) % 12 {
+        0 => -0x7fffffffffffffffi64 - 1,
+        1 => 0x7fffffffffffffffi64,
+        _ => int.wrapping_sub(x, 40),
+    }
+}
+
+/// Keys close together, far apart or none, below and above zero and past a column's values.
+fn t0c_key_set(mut rng: u64) -> Pred {
+    let names: List[String] = ["i32_dict", "i32_plain", "id", "u32_col", "u64_col"]
+    let name = clone(names[t0_next_rng(mut rng) % list.len(names)])
+    let spread: u64 = if name == "i32_dict" {
+        160
+    } else {
+        9000
+    }
+    let low: i64 = match t0_next_rng(mut rng) % 8 {
+        0 => 3000000000i64,
+        1 => 0x7fffffffffffffc0i64,
+        _ => int.truncate(t0_next_rng(mut rng) % spread) - int.truncate(spread / 2),
+    }
+    let mut words: List[u64] = []
+    for _ in 0u64 .. t0_next_rng(mut rng) % 12 {
+        let bits = t0_next_rng(mut rng)
+        list.push(
+            mut words,
+            if bits % 3 == 0 {
+                0u64
+            } else {
+                bits & t0_next_rng(mut rng)
+            },
+        )
+    }
+    In(take name, shared.new(KeySet(low, words: take words)))
+}
+
 fn gen_random_atom(mut rng: u64) -> Pred {
-    let pick = t0_next_rng(mut rng) % 14
+    let pick = t0_next_rng(mut rng) % 17
     let op = t0_next_rng(mut rng) % 5
     match pick {
         0 => {
@@ -1728,6 +1842,8 @@ fn gen_random_atom(mut rng: u64) -> Pred {
             let b0: u8 = int.narrow(t0_next_rng(mut rng) % 256)
             t0c_make_cmp(string.from("bin_col"), op, Octets([b0, 0x10u8]))
         },
+        14 | 15 => t0c_key_set(mut rng),
+        16 => Or([t0c_key_set(mut rng), IsNull("i32_dict"), And([])]),
         12 => {
             let cols: List[
                 String,
@@ -1870,6 +1986,21 @@ pub fn tier0c_late_materialization_and_pruning_match_naive_full_decode_oracle(
                 ]),
             ]),
         ]
+        check_query_against_oracle(
+            tasks,
+            data,
+            f,
+            names,
+            all_rows,
+            Query(
+                columns: Some(["txt_plain"]),
+                groups: None,
+                filter: Some(In(
+                    "id",
+                    shared.new(KeySet(low: -1800, words: list.filled(40, 0x1111111111111111u64))),
+                )),
+            ), "c\(comp_idx)-keys only looked at",
+        )?
         for i in 0u64 .. list.len(fixed_preds) {
             let proj: Option[List[String]] = match i % 4 {
                 0 => None,

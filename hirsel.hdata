@@ -13,6 +13,7 @@ pkg_v1.Workspace(
             ("thrift_write.hirsel", "parquet"),
             ("thrift_read.hirsel", "parquet"),
             ("footer.hirsel", "parquet"),
+            ("key_set.hirsel", "parquet"),
             ("page_read.hirsel", "parquet"),
             ("read.hirsel", "parquet"),
             ("layout.hirsel", "parquet"),

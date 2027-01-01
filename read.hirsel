@@ -4,7 +4,8 @@
 /// IEEE order (any NaN compares false), and integers by value across
 /// signedness. HasBytes and LacksBytes search within each non-null Text or
 /// Blob value, case sensitively. The empty needle matches every such value.
-pub type Pred: send =
+/// `In` compares whole numbers by value across signedness too.
+pub type Pred: shareable + cross =
     Eq(String, Cell)
     | Lt(String, Cell)
     | Le(String, Cell)
@@ -12,6 +13,7 @@ pub type Pred: send =
     | Ge(String, Cell)
     | HasBytes(String, Bytes)
     | LacksBytes(String, Bytes)
+    | In(String, Shared[KeySet])
     | IsNull(String)
     | NotNull(String)
     | And(List[Pred])
@@ -19,7 +21,7 @@ pub type Pred: send =
 
 /// What to read. `columns` None reads every column; `groups` None considers
 /// every row group; `filter` prunes groups by statistics and drops rows.
-pub type Query: send {
+pub type Query: shareable + cross {
     columns: Option[List[String]],
     groups: Option[List[u64]],
     filter: Option[Pred],
@@ -115,6 +117,7 @@ fn check_pred(f: File, p: Pred, mut used: List[u64], depth: u64) -> Result[(), F
         Le(n, v) => check_pred_cmp(f, n, v, mut used),
         Gt(n, v) => check_pred_cmp(f, n, v, mut used),
         Ge(n, v) => check_pred_cmp(f, n, v, mut used),
+        In(n, _) => check_pred_cmp(f, n, Signed(0), mut used),
         HasBytes(n, _) | LacksBytes(n, _) => check_pred_cmp(f, n, Octets([]), mut used),
         IsNull(n) => {
             let _ = check_pred_col(f, n, mut used)?
@@ -287,6 +290,19 @@ fn may_match(f: File, group: u64, p: Pred) -> bool {
             return false
         },
         HasBytes(..) | LacksBytes(..) => return true,
+        In(n, set) => {
+            let Some(i) = field_index(f, n) else {
+                return true
+            }
+            let s = view g.chunks[i].stats
+            if s.nulls == Some(g.rows) {
+                return false
+            }
+            let (Some(lo), Some(hi)) = (view s.min, view s.max) else {
+                return true
+            }
+            return bounds_have_key(set, lo, hi)
+        },
         Eq(n, v) => (clone(n), 0u8, Some(clone(v))),
         Lt(n, v) => (clone(n), 1u8, Some(clone(v))),
         Le(n, v) => (clone(n), 2u8, Some(clone(v))),
@@ -350,7 +366,7 @@ fn must_match(f: File, group: u64, p: Pred) -> bool {
             }
             return false
         },
-        HasBytes(..) | LacksBytes(..) => return false,
+        HasBytes(..) | LacksBytes(..) | In(..) => return false,
         Eq(n, v) => (clone(n), 0u8, Some(clone(v))),
         Lt(n, v) => (clone(n), 1u8, Some(clone(v))),
         Le(n, v) => (clone(n), 2u8, Some(clone(v))),
@@ -495,10 +511,10 @@ const HAS_BYTES: u8 = 7
 
 const LACKS_BYTES: u8 = 8
 
-type CompiledPred =
-    CmpCol(u64, u8, Cell)
-    | CmpIsNull(u64)
-    | CmpNotNull(u64)
+// A predicate by the position of its columns. `CmpCol` has the terms of one column, all of
+// which must hold.
+type CompiledPred: shareable + cross =
+    CmpCol(u64, ColTerm)
     | CmpAnd(List[CompiledPred])
     | CmpOr(List[CompiledPred])
 
@@ -510,31 +526,74 @@ fn find_col_name(names: List[String], name: String) -> u64 {
     at
 }
 
+fn compile_preds(ps: List[Pred], names: List[String]) -> List[CompiledPred] {
+    let mut out: List[CompiledPred] = list.with_capacity(list.len(ps))
+    for p in ps {
+        list.push(mut out, compile_pred(p, names))
+    }
+    take out
+}
+
 fn compile_pred(p: Pred, names: List[String]) -> CompiledPred {
-    match p {
-        And(ps) => {
-            let mut out: List[CompiledPred] = list.with_capacity(list.len(ps))
-            for q in ps {
-                list.push(mut out, compile_pred(q, names))
-            }
-            CmpAnd(take out)
-        },
+    let (name, term) = match p {
+        And(ps) => return CmpAnd(compile_preds(ps, names)),
         Or(ps) => {
-            let mut out: List[CompiledPred] = list.with_capacity(list.len(ps))
-            for q in ps {
-                list.push(mut out, compile_pred(q, names))
+            let ways = compile_preds(ps, names)
+            return match terms_of_one(ways) {
+                Some((at, take terms)) => CmpCol(at, TermAny(take terms)),
+                None => CmpOr(take ways),
             }
-            CmpOr(take out)
         },
-        Eq(n, v) => CmpCol(find_col_name(names, n), 0u8, clone(v)),
-        Lt(n, v) => CmpCol(find_col_name(names, n), 1u8, clone(v)),
-        Le(n, v) => CmpCol(find_col_name(names, n), 2u8, clone(v)),
-        Gt(n, v) => CmpCol(find_col_name(names, n), 3u8, clone(v)),
-        Ge(n, v) => CmpCol(find_col_name(names, n), 4u8, clone(v)),
-        HasBytes(n, v) => CmpCol(find_col_name(names, n), HAS_BYTES, Octets(clone(v))),
-        LacksBytes(n, v) => CmpCol(find_col_name(names, n), LACKS_BYTES, Octets(clone(v))),
-        IsNull(n) => CmpIsNull(find_col_name(names, n)),
-        NotNull(n) => CmpNotNull(find_col_name(names, n)),
+        Eq(n, v) => (clone(n), TermCmp(0u8, clone(v))),
+        Lt(n, v) => (clone(n), TermCmp(1u8, clone(v))),
+        Le(n, v) => (clone(n), TermCmp(2u8, clone(v))),
+        Gt(n, v) => (clone(n), TermCmp(3u8, clone(v))),
+        Ge(n, v) => (clone(n), TermCmp(4u8, clone(v))),
+        HasBytes(n, v) => (clone(n), TermCmp(HAS_BYTES, Octets(clone(v)))),
+        LacksBytes(n, v) => (clone(n), TermCmp(LACKS_BYTES, Octets(clone(v)))),
+        In(n, set) => (clone(n), TermIn(shared.share(set))),
+        IsNull(n) => (clone(n), TermIsNull),
+        NotNull(n) => (clone(n), TermNotNull),
+    }
+    CmpCol(find_col_name(names, name), take term)
+}
+
+// The terms of each predicate, if all of them are about the same column.
+fn terms_of_one(ways: List[CompiledPred]) -> Option[(u64, List[List[ColTerm]])] {
+    let mut found: Option[u64] = None
+    let mut out: List[List[ColTerm]] = list.with_capacity(list.len(ways))
+    for p in ways {
+        let mut terms: List[ColTerm] = []
+        if !column_terms(p, mut found, mut terms) {
+            return None
+        }
+        list.push(mut out, take terms)
+    }
+    let Some(at) = found else {
+        return None
+    }
+    Some((at, take out))
+}
+
+fn column_terms(p: CompiledPred, mut found: Option[u64], mut terms: List[ColTerm]) -> bool {
+    match p {
+        CmpCol(at, term) => {
+            if option.is_some(found) && found != Some(at) {
+                return false
+            }
+            found = Some(at)
+            list.push(mut terms, clone(term))
+            true
+        },
+        CmpAnd(ps) => {
+            for q in ps {
+                if !column_terms(q, mut found, mut terms) {
+                    return false
+                }
+            }
+            true
+        },
+        CmpOr(_) => false,
     }
 }
 
@@ -822,7 +881,7 @@ type ChunkSlice {
 
 fn mark_pred_cols(cp: CompiledPred, mut flags: List[bool]) {
     match cp {
-        CmpCol(at, _, _) | CmpIsNull(at) | CmpNotNull(at) => {
+        CmpCol(at, _) => {
             flags[at] = true
         },
         CmpAnd(ps) | CmpOr(ps) => for q in ps {
@@ -841,9 +900,7 @@ fn collect_top_and(
         CmpAnd(ps) => for q in ps {
             collect_top_and(q, mut single, mut residuals, mut in_residual)
         },
-        CmpCol(at, op, v) => list.push(mut single[at], TermCmp(op, clone(v))),
-        CmpIsNull(at) => list.push(mut single[at], TermIsNull),
-        CmpNotNull(at) => list.push(mut single[at], TermNotNull),
+        CmpCol(at, term) => list.push(mut single[at], clone(term)),
         CmpOr(_) => {
             mark_pred_cols(cp, mut in_residual)
             list.push(mut residuals, clone(cp))
@@ -851,60 +908,51 @@ fn collect_top_and(
     }
 }
 
+// Terms that are cheap to test or leave few rows come first.
 fn col_filter_priority(terms: List[ColTerm], kind: Kind) -> u64 {
-    let is_var = match kind {
-        Text | Blob => true,
-        parquet.Bool
-            | parquet.Int(..)
-            | parquet.Uint(..)
-            | parquet.Float
-            | parquet.Double
-            | parquet.Micros => false,
-    }
-    let mut has_null = false
+    let is_var = kind == Text || kind == Blob
+    let mut slowest = 0u64
     let mut has_eq = false
     let mut has_lo = false
     let mut has_hi = false
     for t in terms {
         match t {
-            TermIsNull | TermNotNull => {
-                has_null = true
+            TermIsNull | TermNotNull => {},
+            TermIn(_) => {
+                has_eq = true
             },
-            TermCmp(op, _) => {
-                if op == HAS_BYTES || op == LACKS_BYTES {
-                    return if op == HAS_BYTES {
-                        6u64
-                    } else {
-                        7u64
-                    }
-                }
-                if op == 0 {
-                    has_eq = true
-                } else if op == 1 || op == 2 {
-                    has_hi = true
-                } else {
-                    has_lo = true
-                }
+            TermAny(ways) => for each in ways {
+                slowest = order.max(slowest, col_filter_priority(each, kind))
+            },
+            TermCmp(op, _) => if op == HAS_BYTES {
+                slowest = order.max(slowest, 6)
+            } else if op == LACKS_BYTES {
+                slowest = order.max(slowest, 7)
+            } else if op == 0 {
+                has_eq = true
+            } else if op == 1 || op == 2 {
+                has_hi = true
+            } else {
+                has_lo = true
             },
         }
     }
-    if has_null && !has_eq && !has_lo && !has_hi {
-        return 0u64
-    }
-    if !is_var {
+    let own = if !has_eq && !has_lo && !has_hi {
+        0u64
+    } else if is_var {
         if has_eq {
-            return 1u64
+            4
+        } else {
+            5
         }
-        if has_lo && has_hi {
-            return 2u64
-        }
-        return 3u64
-    }
-    if has_eq {
-        4u64
+    } else if has_eq {
+        1
+    } else if has_lo && has_hi {
+        2
     } else {
-        5u64
+        3
     }
+    order.max(own, slowest)
 }
 
 fn decode_group_two_stage(
@@ -3679,7 +3727,11 @@ pub fn col_var_offsets(g: ColumnGroup, col: u64) -> View[List[u64]] in g {
     match g.cols[col] {
         BufVar(_, offsets, _, _)
             | BufDictVar(_, offsets, _, _) => list.slice(offsets, 0, list.len(offsets)),
-        BufRaw32(..) | BufDict32(..) | BufRaw64(..) | BufDict64(..) | BufBool(..) => list.slice(g.empty_u64, 0, 0),
+        BufRaw32(..)
+            | BufDict32(..)
+            | BufRaw64(..)
+            | BufDict64(..)
+            | BufBool(..) => list.slice(g.empty_u64, 0, 0),
     }
 }
 
@@ -4230,11 +4282,102 @@ fn eval_cmp_u64_and(
     }
 }
 
+fn drop_absent(valid: Bytes, rows: u64, mut mask: Bytes) noalloc {
+    for r in 0u64 .. rows {
+        mask[r] = mask[r] & valid[r]
+    }
+}
+
+// Keeps the rows that `test` keeps for one of the `ways`. Each way tests only the rows that no
+// way before it kept.
+fn keep_either(
+    ways: u64,
+    rows: u64,
+    mut mask: Bytes,
+    mut kept: u64,
+    test: scoped fn(u64, mut Bytes, mut u64) -> (),
+) {
+    let mut passed: Bytes = list.filled(rows, 0u8)
+    let mut left = replace(mut mask, list.new())
+    let mut left_kept = kept
+    kept = 0
+    for i in 0u64 .. ways {
+        if left_kept == 0 {
+            break
+        }
+        let mut sub = clone(left)
+        let mut sub_kept = left_kept
+        test(i, mut sub, mut sub_kept)
+        if sub_kept == 0 {
+            continue
+        }
+        for r in 0u64 .. rows {
+            passed[r] = passed[r] | sub[r]
+            left[r] = left[r] ^ sub[r]
+        }
+        kept += sub_kept
+        left_kept -= sub_kept
+    }
+    mask = take passed
+}
+
 fn eval_single_term_and(term: ColTerm, col: ColBuf, rows: u64, mut mask: Bytes, mut kept: u64) {
     if kept == 0 {
         return
     }
     match term {
+        TermAny(
+            ways,
+        ) => keep_either(
+            list.len(ways),
+            rows,
+            mut mask,
+            mut kept,
+            scoped fn(i: u64, mut sub: Bytes, mut sub_kept: u64) {
+                eval_col_terms_and_into(ways[i], col, rows, mut sub, mut sub_kept)
+            },
+        ),
+        TermIn(set) => {
+            match col {
+                BufRaw64(raw, valid, kind) if kind == Int(64) || kind == Micros => {
+                    keep_keys(raw, rows, set, mut mask, 0)
+                    if !list.is_empty(valid) {
+                        drop_absent(valid, rows, mut mask)
+                    }
+                },
+                BufRaw32(raw, valid, kind) | BufRaw64(raw, valid, kind) => {
+                    let width32 = list.len(raw) == rows * 4
+                    for r in 0u64 .. rows {
+                        if mask[r] != 0
+                            && (
+                                (!list.is_empty(valid) && valid[r] == 0)
+                                    || !eval_terms_word(
+                                        word_width(
+                                            raw,
+                                            if width32 {
+                                                r * 4
+                                            } else {
+                                                r * 8
+                                            },
+                                            width32,
+                                        ),
+                                        width32,
+                                        kind,
+                                        [clone(term)],
+                                    )
+                            ) {
+                            mask[r] = 0
+                        }
+                    }
+                },
+                BufDict32(..)
+                    | BufDict64(..)
+                    | BufDictVar(..)
+                    | BufBool(..)
+                    | BufVar(..) => fail("expected plain numbers"),
+            }
+            kept = list.count_byte(mask, 0, rows, 1u8)
+        },
         TermIsNull => match col {
             BufRaw32(_, valid, _)
                 | BufRaw64(_, valid, _)
@@ -4589,6 +4732,32 @@ fn cell_as_u64(c: Cell) -> Option[u64] {
     }
 }
 
+// Keeps the rows whose dictionary entry matches, and those of null if the terms allow it.
+fn keep_matching_ids(
+    ids: List[u32],
+    matches: Bytes,
+    terms: List[ColTerm],
+    rows: u64,
+    mut mask: Bytes,
+    mut kept: u64,
+) {
+    let null = if terms_allow_null(terms) {
+        1u8
+    } else {
+        0
+    }
+    let count = list.len(matches)
+    for r in 0u64 .. rows {
+        let id: u64 = int.widen(ids[r])
+        let mut hit = null
+        if id < count {
+            hit = matches[id]
+        }
+        mask[r] = mask[r] & hit
+    }
+    kept = list.count_byte(mask, 0, rows, 1u8)
+}
+
 fn eval_col_terms_and_into(
     terms: List[ColTerm],
     col: ColBuf,
@@ -4599,143 +4768,21 @@ fn eval_col_terms_and_into(
     if kept == 0 || list.len(terms) == 0 {
         return
     }
-    let mut has_is_null = false
-    let mut has_non_null_req = false
-    for t in terms {
-        match t {
-            TermIsNull => {
-                has_is_null = true
-            },
-            parquet.TermCmp(..) | parquet.TermNotNull => {
-                has_non_null_req = true
-            },
-        }
-    }
-    if has_is_null && has_non_null_req {
-        zero_mask_range(mut mask, mut kept, 0u64, rows)
-        return
-    }
-    if has_is_null {
-        eval_single_term_and(TermIsNull, col, rows, mut mask, mut kept)
-        return
-    }
-    // Dictionary-encoded columns: evaluate ALL terms on the dictionary once via LUT!
+    // A dictionary answers all terms at once.
     match col {
         BufDict32(dict, ids, kind) => {
-            let (dmatch, any) = build_dict_match_word(dict, true, kind, terms)
-            if !any {
-                zero_mask_range(mut mask, mut kept, 0u64, rows)
-                return
-            }
-            let mut r = 0u64
-            while r + 8 <= rows {
-                let mw: u64 = list.word_le(mask, r)
-                if mw == 0u64 {
-                    r += 8
-                    continue
-                }
-                for k in 0u64 .. 8 {
-                    let rr = r + k
-                    if mask[rr] != 0u8 {
-                        let id = ids[rr]
-                        if id == NULL_ID || dmatch[int.widen(id)] == 0u8 {
-                            mask[rr] = 0u8
-                            kept -= 1
-                        }
-                    }
-                }
-                r += 8
-            }
-            while r < rows {
-                if mask[r] != 0u8 {
-                    let id = ids[r]
-                    if id == NULL_ID || dmatch[int.widen(id)] == 0u8 {
-                        mask[r] = 0u8
-                        kept -= 1
-                    }
-                }
-                r += 1
-            }
-            return
+            let (matches, _) = build_dict_match_word(dict, true, kind, terms)
+            return keep_matching_ids(ids, matches, terms, rows, mut mask, mut kept)
         },
         BufDict64(dict, ids, kind) => {
-            let (dmatch, any) = build_dict_match_word(dict, false, kind, terms)
-            if !any {
-                zero_mask_range(mut mask, mut kept, 0u64, rows)
-                return
-            }
-            let mut r = 0u64
-            while r + 8 <= rows {
-                let mw: u64 = list.word_le(mask, r)
-                if mw == 0u64 {
-                    r += 8
-                    continue
-                }
-                for k in 0u64 .. 8 {
-                    let rr = r + k
-                    if mask[rr] != 0u8 {
-                        let id = ids[rr]
-                        if id == NULL_ID || dmatch[int.widen(id)] == 0u8 {
-                            mask[rr] = 0u8
-                            kept -= 1
-                        }
-                    }
-                }
-                r += 8
-            }
-            while r < rows {
-                if mask[r] != 0u8 {
-                    let id = ids[r]
-                    if id == NULL_ID || dmatch[int.widen(id)] == 0u8 {
-                        mask[r] = 0u8
-                        kept -= 1
-                    }
-                }
-                r += 1
-            }
-            return
+            let (matches, _) = build_dict_match_word(dict, false, kind, terms)
+            return keep_matching_ids(ids, matches, terms, rows, mut mask, mut kept)
         },
         BufDictVar(data, offsets, ids, _) => {
-            let (dmatch, any) = build_dict_match_var(data, offsets, terms)
-            if !any {
-                zero_mask_range(mut mask, mut kept, 0u64, rows)
-                return
-            }
-            let mut r = 0u64
-            while r + 8 <= rows {
-                let mw: u64 = list.word_le(mask, r)
-                if mw == 0u64 {
-                    r += 8
-                    continue
-                }
-                for k in 0u64 .. 8 {
-                    let rr = r + k
-                    if mask[rr] != 0u8 {
-                        let id = ids[rr]
-                        if id == NULL_ID || dmatch[int.widen(id)] == 0u8 {
-                            mask[rr] = 0u8
-                            kept -= 1
-                        }
-                    }
-                }
-                r += 8
-            }
-            while r < rows {
-                if mask[r] != 0u8 {
-                    let id = ids[r]
-                    if id == NULL_ID || dmatch[int.widen(id)] == 0u8 {
-                        mask[r] = 0u8
-                        kept -= 1
-                    }
-                }
-                r += 1
-            }
-            return
+            let (matches, _) = build_dict_match_var(data, offsets, terms)
+            return keep_matching_ids(ids, matches, terms, rows, mut mask, mut kept)
         },
-        parquet.BufRaw32(..)
-            | parquet.BufRaw64(..)
-            | parquet.BufBool(..)
-            | parquet.BufVar(..) => (),
+        BufRaw32(..) | BufRaw64(..) | BufBool(..) | BufVar(..) => (),
     }
     // Try to fuse one lower bound (Gt/Ge) and one upper bound (Lt/Le) into a single pass.
     let nt = list.len(terms)
@@ -4982,44 +5029,21 @@ fn eval_pred_and_into(
                 eval_pred_and_into(rp, cols, rows, mut mask, mut kept)
             }
         },
-        CmpOr(ps) => {
-            let mut passed: Bytes = list.filled(rows, 0u8)
-            let mut passed_kept = 0u64
-            let mut left = replace(mut mask, list.new())
-            let mut left_kept = kept
-            for q in ps {
-                if left_kept == 0 {
-                    break
-                }
-                let mut sub = clone(left)
-                let mut sub_kept = left_kept
-                eval_pred_and_into(q, cols, rows, mut sub, mut sub_kept)
-                if sub_kept == 0 {
-                    continue
-                }
-                for r in 0u64 .. rows {
-                    passed[r] = passed[r] | sub[r]
-                    left[r] = left[r] ^ sub[r]
-                }
-                passed_kept += sub_kept
-                left_kept -= sub_kept
-            }
-            mask = take passed
-            kept = passed_kept
-        },
-        CmpIsNull(at) => eval_single_term_and(TermIsNull, cols[at], rows, mut mask, mut kept),
-        CmpNotNull(at) => eval_single_term_and(TermNotNull, cols[at], rows, mut mask, mut kept),
-        CmpCol(
-            at,
-            op,
-            target,
-        ) => eval_col_terms_and_into(
-            [TermCmp(op, clone(target))],
-            cols[at],
+        CmpOr(
+            ps,
+        ) => keep_either(
+            list.len(ps),
             rows,
             mut mask,
             mut kept,
+            scoped fn(i: u64, mut sub: Bytes, mut sub_kept: u64) {
+                eval_pred_and_into(ps[i], cols, rows, mut sub, mut sub_kept)
+            },
         ),
+        CmpCol(
+            at,
+            term,
+        ) => eval_col_terms_and_into([clone(term)], cols[at], rows, mut mask, mut kept),
     }
 }
 

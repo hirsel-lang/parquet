@@ -2225,71 +2225,6 @@ fn unpack_cell_bin(b: Bytes, mut at: u64) -> Cell {
     }
 }
 
-fn pack_compiled_pred(mut out: Bytes, p: CompiledPred) {
-    match p {
-        CmpCol(at, op, v) => {
-            list.push(mut out, 0u8)
-            put_u64_le(mut out, at)
-            list.push(mut out, op)
-            pack_cell_bin(mut out, v)
-        },
-        CmpIsNull(at) => {
-            list.push(mut out, 1u8)
-            put_u64_le(mut out, at)
-        },
-        CmpNotNull(at) => {
-            list.push(mut out, 2u8)
-            put_u64_le(mut out, at)
-        },
-        CmpAnd(ps) => {
-            list.push(mut out, 3u8)
-            put_u64_le(mut out, list.len(ps))
-            for q in ps {
-                pack_compiled_pred(mut out, q)
-            }
-        },
-        CmpOr(ps) => {
-            list.push(mut out, 4u8)
-            put_u64_le(mut out, list.len(ps))
-            for q in ps {
-                pack_compiled_pred(mut out, q)
-            }
-        },
-    }
-}
-
-fn unpack_compiled_pred(b: Bytes, mut at: u64) -> CompiledPred {
-    let tag = b[at]
-    at += 1
-    match tag {
-        0 => {
-            let col = take_u64_le(b, mut at)
-            let op = b[at]
-            at += 1
-            let v = unpack_cell_bin(b, mut at)
-            CmpCol(col, op, take v)
-        },
-        1 => CmpIsNull(take_u64_le(b, mut at)),
-        2 => CmpNotNull(take_u64_le(b, mut at)),
-        3 => {
-            let n = take_u64_le(b, mut at)
-            let mut ps: List[CompiledPred] = list.with_capacity(n)
-            for _ in 0u64 .. n {
-                list.push(mut ps, unpack_compiled_pred(b, mut at))
-            }
-            CmpAnd(take ps)
-        },
-        _ => {
-            let n = take_u64_le(b, mut at)
-            let mut ps: List[CompiledPred] = list.with_capacity(n)
-            for _ in 0u64 .. n {
-                list.push(mut ps, unpack_compiled_pred(b, mut at))
-            }
-            CmpOr(take ps)
-        },
-    }
-}
-
 type ReadMeta: shareable + cross {
     limits: List[u64],
     decode_count: u64,
@@ -2301,8 +2236,7 @@ type ReadMeta: shareable + cross {
     col_nullable: Bytes,
     col_physical: Bytes,
     col_units: List[Unit],
-    has_filter: bool,
-    pred_bytes: Bytes,
+    pred: Option[CompiledPred],
     field_flat: bool,
     field_slots: List[FieldBinding],
     bound_slots: List[u64],
@@ -2394,12 +2328,9 @@ fn build_read_meta_untyped(f: File, p: Plan, l: Limits) -> Result[ReadMeta, Faul
         list.push(mut col_units, field.unit)
         list.push(mut names, clone(field.name))
     }
-    let mut has_filter = false
-    let mut pred_bytes: Bytes = list.new()
-    if let Some(filter) = p.filter {
-        has_filter = true
-        let cp = compile_pred(filter, names)
-        pack_compiled_pred(mut pred_bytes, cp)
+    let pred = match p.filter {
+        Some(filter) => Some(compile_pred(filter, names)),
+        None => None,
     }
     Ok(ReadMeta(
         limits: pack_limits(l),
@@ -2412,8 +2343,7 @@ fn build_read_meta_untyped(f: File, p: Plan, l: Limits) -> Result[ReadMeta, Faul
         col_nullable: take col_nullable,
         col_physical: take col_physical,
         col_units: take col_units,
-        has_filter,
-        pred_bytes: take pred_bytes,
+        pred: take pred,
         field_flat: false,
         field_slots: list.new(),
         bound_slots: list.new(),
@@ -2464,12 +2394,6 @@ fn unpack_read_meta(m: ReadMeta) -> UnpackedReadMeta {
             ),
         )
     }
-    let pred = if m.has_filter {
-        let mut at = 0u64
-        Some(unpack_compiled_pred(m.pred_bytes, mut at))
-    } else {
-        None
-    }
     let bn = list.len(m.bound_slots)
     let mut bound_slots: List[Option[u64]] = list.with_capacity(bn)
     let mut under: Map[String, bool] = map.new()
@@ -2498,7 +2422,7 @@ fn unpack_read_meta(m: ReadMeta) -> UnpackedReadMeta {
         kinds: take kinds,
         nullable: take nullable,
         proj_count: m.proj_count,
-        pred: take pred,
+        pred: clone(m.pred),
         bound_slots: take bound_slots,
         under: take under,
     )
