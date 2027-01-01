@@ -713,35 +713,6 @@ fn buf_compare(col: ColBuf, r: u64, target: Cell) -> Option[i8] {
     }
 }
 
-fn holds_bufs(p: CompiledPred, cols: List[ColBuf], r: u64) -> bool {
-    match p {
-        CmpAnd(ps) => {
-            for q in ps {
-                if !holds_bufs(q, cols, r) {
-                    return false
-                }
-            }
-            true
-        },
-        CmpOr(ps) => {
-            for q in ps {
-                if holds_bufs(q, cols, r) {
-                    return true
-                }
-            }
-            false
-        },
-        CmpIsNull(at) => buf_is_null(cols[at], r),
-        CmpNotNull(at) => !buf_is_null(cols[at], r),
-        CmpCol(at, op, v) => {
-            let Some(o) = buf_compare(cols[at], r, v) else {
-                return false
-            }
-            op_matches(op, o)
-        },
-    }
-}
-
 fn reserve_work(mut left: u64, count: u64, width: u64) -> Result[(), Fault] {
     if count > left / width {
         return Error(Over("work_bytes"))
@@ -4989,65 +4960,6 @@ fn eval_col_terms_and_into(
     }
 }
 
-fn eval_pred_or_masked(
-    cp: CompiledPred,
-    cols: List[ColBuf],
-    rows: u64,
-    active: Bytes,
-    mut out_mask: Bytes,
-    mut out_kept: u64,
-    active_kept: u64,
-) {
-    if out_kept >= active_kept {
-        return
-    }
-    match cp {
-        CmpOr(ps) => for q in ps {
-            if out_kept >= active_kept {
-                return
-            }
-            eval_pred_or_masked(q, cols, rows, active, mut out_mask, mut out_kept, active_kept)
-        },
-        CmpAnd(_) => {
-            // Restrict candidate set to rows currently active AND not yet set in out_mask.
-            let mut sub: Bytes = list.with_capacity(rows)
-            let mut sub_kept = 0u64
-            for r in 0u64 .. rows {
-                if active[r] != 0u8 && out_mask[r] == 0u8 {
-                    list.push(mut sub, 1u8)
-                    sub_kept += 1
-                } else {
-                    list.push(mut sub, 0u8)
-                }
-            }
-            if sub_kept == 0 {
-                return
-            }
-            eval_pred_and_into(cp, cols, rows, mut sub, mut sub_kept)
-            if sub_kept == 0 {
-                return
-            }
-            for r in 0u64 .. rows {
-                if sub[r] != 0u8 && out_mask[r] == 0u8 {
-                    out_mask[r] = 1u8
-                    out_kept += 1
-                }
-            }
-        },
-        parquet.CmpCol(..)
-            | parquet.CmpIsNull(..)
-            | parquet.CmpNotNull(..) => for r in 0u64 .. rows {
-            if active[r] != 0u8 && out_mask[r] == 0u8 && holds_bufs(cp, cols, r) {
-                out_mask[r] = 1u8
-                out_kept += 1
-                if out_kept >= active_kept {
-                    return
-                }
-            }
-        },
-    }
-}
-
 fn eval_pred_and_into(
     cp: CompiledPred,
     cols: List[ColBuf],
@@ -5087,21 +4999,29 @@ fn eval_pred_and_into(
             }
         },
         CmpOr(ps) => {
-            if list.len(ps) == 0 {
-                zero_mask_range(mut mask, mut kept, 0u64, rows)
-                return
-            }
-            let mut sub_mask: Bytes = list.with_capacity(rows)
-            list.fill(mut sub_mask, rows, 0u8)
-            let mut sub_kept = 0u64
+            let mut passed: Bytes = list.filled(rows, 0u8)
+            let mut passed_kept = 0u64
+            let mut left = replace(mut mask, list.new())
+            let mut left_kept = kept
             for q in ps {
-                if sub_kept >= kept {
+                if left_kept == 0 {
                     break
                 }
-                eval_pred_or_masked(q, cols, rows, mask, mut sub_mask, mut sub_kept, kept)
+                let mut sub = clone(left)
+                let mut sub_kept = left_kept
+                eval_pred_and_into(q, cols, rows, mut sub, mut sub_kept)
+                if sub_kept == 0 {
+                    continue
+                }
+                for r in 0u64 .. rows {
+                    passed[r] = passed[r] | sub[r]
+                    left[r] = left[r] ^ sub[r]
+                }
+                passed_kept += sub_kept
+                left_kept -= sub_kept
             }
-            mask = take sub_mask
-            kept = sub_kept
+            mask = take passed
+            kept = passed_kept
         },
         CmpIsNull(at) => eval_single_term_and(TermIsNull, cols[at], rows, mut mask, mut kept),
         CmpNotNull(at) => eval_single_term_and(TermNotNull, cols[at], rows, mut mask, mut kept),
