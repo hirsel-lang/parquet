@@ -25,6 +25,7 @@ fn validate_columns_schema(columns: List[Column]) -> Result[(), Fault] {
             parquet.Bool
                 | parquet.Int(..)
                 | parquet.Uint(..)
+                | parquet.Float16
                 | parquet.Float
                 | parquet.Double
                 | parquet.Text
@@ -45,7 +46,7 @@ fn col_input_slice_bytes(c: ColumnInput, row_lo: u64, row_hi: u64) -> u64 {
     match c {
         BoolCol(_, _) => order.max(1u64, n),
         Int8Col(_, _) | Uint8Col(_, _) => order.max(1u64, n),
-        Int16Col(_, _) | Uint16Col(_, _) => order.max(1u64, n * 2),
+        Int16Col(_, _) | Uint16Col(_, _) | Float16Col(_, _) => order.max(1u64, n * 2),
         Int32Col(_, _) | Uint32Col(_, _) | Float32Col(_, _) => order.max(1u64, n * 4),
         Int64Col(_, _) | Uint64Col(_, _) | Float64Col(_, _) => order.max(1u64, n * 8),
         TextCol(_, offs, _) | BlobCol(_, offs, _) => {
@@ -3239,17 +3240,7 @@ fn index_frames(
         if h.stored > list.len(chunk) - at || h.plain > l.page_bytes || h.plain > room {
             return None
         }
-        if let Error(
-            _,
-        ) = reserve_work(
-            mut remaining,
-            h.plain,
-            if h.kind == Dict && field.physical == 0 {
-                10u64
-            } else {
-                4u64
-            },
-        ) {
+        if let Error(_) = reserve_work(mut remaining, h.plain, page_work_width(h, field)) {
             return None
         }
         room -= h.plain

@@ -124,6 +124,7 @@ fn pack_kind(k: Kind) -> (u8, u8) {
         Bool => (0u8, 0u8),
         Int(b) => (1u8, b),
         Uint(b) => (2u8, b),
+        Float16 => (8u8, 0u8),
         Float => (3u8, 0u8),
         Double => (4u8, 0u8),
         Text => (5u8, 0u8),
@@ -137,6 +138,7 @@ fn unpack_kind(tag: u8, bits: u8) -> Kind {
         0 => Bool,
         1 => Int(bits),
         2 => Uint(bits),
+        8 => Float16,
         3 => Float,
         4 => Double,
         5 => Text,
@@ -1373,6 +1375,7 @@ pub fn writer_parallel(
             parquet.Bool
                 | parquet.Int(..)
                 | parquet.Uint(..)
+                | parquet.Float16
                 | parquet.Float
                 | parquet.Double
                 | parquet.Text
@@ -1786,6 +1789,7 @@ pub fn push_i64_parallel(mut w: ParallelWriter, v: i64) {
                 },
                 parquet.Bool
                     | parquet.Uint(..)
+                    | parquet.Float16
                     | parquet.Float
                     | parquet.Double
                     | parquet.Text
@@ -1818,6 +1822,7 @@ pub fn push_u64_parallel(mut w: ParallelWriter, v: u64) {
                 },
                 parquet.Bool
                     | parquet.Int(..)
+                    | parquet.Float16
                     | parquet.Float
                     | parquet.Double
                     | parquet.Text
@@ -1825,6 +1830,22 @@ pub fn push_u64_parallel(mut w: ParallelWriter, v: u64) {
                     | parquet.Micros => fail("push_u64 requires an unsigned integer column"),
             }
             advance_cursor_parallel(mut w, size)
+        },
+    }
+}
+
+pub fn push_f16_parallel(mut w: ParallelWriter, v: f16) {
+    match w.serial_fallback {
+        Some(mut sw) => push_f16(mut sw, v),
+        None => {
+            let idx = w.cursor
+            let kind = w.columns[idx].kind
+            let nullable = w.columns[idx].nullable
+            if kind != Float16 {
+                fail("push_f16 requires FLOAT16")
+            }
+            col_push_32(mut w.cols[idx], nullable, float16_word(v))
+            advance_cursor_parallel(mut w, 4)
         },
     }
 }
@@ -1928,6 +1949,7 @@ pub fn push_cells_parallel(mut w: ParallelWriter, cells: List[Cell]) {
             Signed(x) => push_i64_parallel(mut w, x),
             Unsigned(x) => push_u64_parallel(mut w, x),
             Real(x) => match w.columns[w.cursor].kind {
+                Float16 => push_f16_parallel(mut w, result.unwrap(field_float16(x, ""))),
                 Float => push_f32_parallel(mut w, float.narrow(x)),
                 parquet.Bool
                     | parquet.Int(..)
@@ -1954,126 +1976,7 @@ fn fast_shred_push_parallel(
     if w.cursor != 0 {
         fail("fast_shred_push inside a row")
     }
-    let end = list.len(raw)
-    let mut pos = 0u64
-    let mut added_bytes = 0u64
-    for f in ops {
-        if f.opt {
-            if pos + 4 > end {
-                return Error(Decode)
-            }
-            let tag: u32 = list.word_le(raw, pos)
-            pos += 4
-            if tag == 0 {
-                col_push_null(mut w.cols[f.col])
-                added_bytes += 1
-                continue
-            }
-            if tag != 1 {
-                return Error(Decode)
-            }
-        }
-        match f.op {
-            0 => {
-                col_push_var(mut w.cols[f.col], f.nullable, b"null")
-                added_bytes += 8
-            },
-            1 => {
-                if pos >= end {
-                    return Error(Decode)
-                }
-                let b = raw[pos]
-                if b > 1 {
-                    return Error(Decode)
-                }
-                pos += 1
-                col_push_bool(mut w.cols[f.col], f.nullable, b == 1)
-                added_bytes += 1
-            },
-            2 => {
-                let ch = std.codec.take_char(raw, mut pos) ?=> |_| Decode
-                added_bytes += col_push_char(mut w.cols[f.col], f.nullable, ch)
-            },
-            3 => {
-                if pos >= end {
-                    return Error(Decode)
-                }
-                let v: u32 = int.widen(raw[pos])
-                pos += 1
-                col_push_32(mut w.cols[f.col], f.nullable, v)
-                added_bytes += 4
-            },
-            4 => {
-                if pos + 2 > end {
-                    return Error(Decode)
-                }
-                let v: u16 = list.word_le(raw, pos)
-                pos += 2
-                col_push_32(mut w.cols[f.col], f.nullable, int.widen(v))
-                added_bytes += 4
-            },
-            5 | 9 | 11 => {
-                if pos + 4 > end {
-                    return Error(Decode)
-                }
-                let v: u32 = list.word_le(raw, pos)
-                pos += 4
-                col_push_32(mut w.cols[f.col], f.nullable, v)
-                added_bytes += 4
-            },
-            6 | 10 | 12 => {
-                if pos + 8 > end {
-                    return Error(Decode)
-                }
-                let v: u64 = list.word_le(raw, pos)
-                pos += 8
-                col_push_64(mut w.cols[f.col], f.nullable, v)
-                added_bytes += 8
-            },
-            7 => {
-                if pos >= end {
-                    return Error(Decode)
-                }
-                let v8: i8 = int.truncate(raw[pos])
-                pos += 1
-                let v32: i32 = int.widen(v8)
-                col_push_32(mut w.cols[f.col], f.nullable, int.truncate(v32))
-                added_bytes += 4
-            },
-            8 => {
-                if pos + 2 > end {
-                    return Error(Decode)
-                }
-                let w16: u16 = list.word_le(raw, pos)
-                let v16: i16 = int.truncate(w16)
-                pos += 2
-                let v32: i32 = int.widen(v16)
-                col_push_32(mut w.cols[f.col], f.nullable, int.truncate(v32))
-                added_bytes += 4
-            },
-            _ => {
-                if pos + 4 > end {
-                    return Error(Decode)
-                }
-                let n32: u32 = list.word_le(raw, pos)
-                let n: u64 = int.widen(n32)
-                pos += 4
-                if n > end - pos {
-                    return Error(Decode)
-                }
-                if n > 0x7fffff00 {
-                    fail("Parquet byte value exceeds V1 page size")
-                }
-                col_push_var(mut w.cols[f.col], f.nullable, list.slice(raw, pos, pos + n))
-                pos += n
-                added_bytes += n + 4
-            },
-        }
-    }
-    if pos != end {
-        return Error(Decode)
-    }
-    w.pending_bytes += added_bytes
+    w.pending_bytes += fast_shred_columns(mut w.cols, ops, raw)?
     w.pending_rows += 1
     w.total_rows += 1
     if w.pending_rows == w.group_rows {
@@ -2253,7 +2156,7 @@ type GroupSpanRef: shareable + cross {
     all_pass: bool,
     // 4 u64s per decoded column: codec, values, file_offset, length
     chunk_meta: List[u64],
-    // Per decoded column ordered flag (1u8 = TYPE_DEFINED_ORDER)
+    // Per decoded column ordered flag (1u8 = usable statistics order)
     chunk_ordered: Bytes,
     // Per decoded column byte offset inside the shared source buffer
     buf_offs: List[u64],
@@ -3882,6 +3785,7 @@ pub fn write_column_groups_parallel[C: shareable + cross](
             parquet.Bool
                 | parquet.Int(..)
                 | parquet.Uint(..)
+                | parquet.Float16
                 | parquet.Float
                 | parquet.Double
                 | parquet.Text

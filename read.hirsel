@@ -75,15 +75,25 @@ fn comparable(kind: Kind, value: Cell) -> bool {
             Int(_) => true,
             Uint(_) => true,
             Micros => true,
-            parquet.Bool | parquet.Float | parquet.Double | parquet.Text | parquet.Blob => false,
+            parquet.Bool
+                | parquet.Float16
+                | parquet.Float
+                | parquet.Double
+                | parquet.Text
+                | parquet.Blob => false,
         },
         Unsigned(_) => match kind {
             Int(_) => true,
             Uint(_) => true,
             Micros => true,
-            parquet.Bool | parquet.Float | parquet.Double | parquet.Text | parquet.Blob => false,
+            parquet.Bool
+                | parquet.Float16
+                | parquet.Float
+                | parquet.Double
+                | parquet.Text
+                | parquet.Blob => false,
         },
-        Real(_) => kind == Float || kind == Double,
+        Real(_) => floating_kind(kind),
         Chars(_) | Octets(_) => kind == Text || kind == Blob,
         Missing => false,
     }
@@ -390,8 +400,10 @@ fn must_match(f: File, group: u64, p: Pred) -> bool {
     if !no_nulls {
         return false
     }
-    if (field.kind == Some(Float) || field.kind == Some(Double)) && s.nans != Some(0u64) {
-        return false
+    if let Some(k) = field.kind {
+        if floating_kind(k) && s.nans != Some(0u64) {
+            return false
+        }
     }
     let Some(v) = value else {
         return false
@@ -693,7 +705,7 @@ fn buf_compare(col: ColBuf, r: u64, target: Cell) -> Option[i8] {
             match kind {
                 Int(_) => compare_signed_target(signed32(w), target),
                 Uint(_) => compare_unsigned_target(int.widen(w), target),
-                Float => compare_real_target(float.widen(float.from_bits32(w)), target),
+                Float | Float16 => compare_real_target(float.widen(float.from_bits32(w)), target),
                 parquet.Bool
                     | parquet.Double
                     | parquet.Text
@@ -710,7 +722,7 @@ fn buf_compare(col: ColBuf, r: u64, target: Cell) -> Option[i8] {
             match kind {
                 Int(_) => compare_signed_target(signed32(w), target),
                 Uint(_) => compare_unsigned_target(int.widen(w), target),
-                Float => compare_real_target(float.widen(float.from_bits32(w)), target),
+                Float | Float16 => compare_real_target(float.widen(float.from_bits32(w)), target),
                 parquet.Bool
                     | parquet.Double
                     | parquet.Text
@@ -727,7 +739,11 @@ fn buf_compare(col: ColBuf, r: u64, target: Cell) -> Option[i8] {
                 Int(_) | Micros => compare_signed_target(int.truncate(w), target),
                 Uint(_) => compare_unsigned_target(w, target),
                 Double => compare_real_target(float.from_bits64(w), target),
-                parquet.Bool | parquet.Float | parquet.Text | parquet.Blob => None,
+                parquet.Bool
+                    | parquet.Float16
+                    | parquet.Float
+                    | parquet.Text
+                    | parquet.Blob => None,
             }
         },
         BufDict64(dict, ids, kind) => {
@@ -740,7 +756,11 @@ fn buf_compare(col: ColBuf, r: u64, target: Cell) -> Option[i8] {
                 Int(_) | Micros => compare_signed_target(int.truncate(w), target),
                 Uint(_) => compare_unsigned_target(w, target),
                 Double => compare_real_target(float.from_bits64(w), target),
-                parquet.Bool | parquet.Float | parquet.Text | parquet.Blob => None,
+                parquet.Bool
+                    | parquet.Float16
+                    | parquet.Float
+                    | parquet.Text
+                    | parquet.Blob => None,
             }
         },
         BufBool(raw, valid) => {
@@ -1701,7 +1721,7 @@ fn cell_at(col: ColBuf, r: u64) -> Cell {
         BufRaw32(raw, _, kind) => {
             let w: u32 = list.word_le(raw, r * 4)
             match kind {
-                Float => Real(float.widen(float.from_bits32(w))),
+                Float | Float16 => Real(float.widen(float.from_bits32(w))),
                 Uint(_) => Unsigned(int.widen(w)),
                 parquet.Bool
                     | parquet.Int(..)
@@ -1714,7 +1734,7 @@ fn cell_at(col: ColBuf, r: u64) -> Cell {
         BufDict32(dict, ids, kind) => {
             let w = dict[int.widen(ids[r])]
             match kind {
-                Float => Real(float.widen(float.from_bits32(w))),
+                Float | Float16 => Real(float.widen(float.from_bits32(w))),
                 Uint(_) => Unsigned(int.widen(w)),
                 parquet.Bool
                     | parquet.Int(..)
@@ -1731,6 +1751,7 @@ fn cell_at(col: ColBuf, r: u64) -> Cell {
                 Uint(_) => Unsigned(w),
                 parquet.Bool
                     | parquet.Int(..)
+                    | parquet.Float16
                     | parquet.Float
                     | parquet.Text
                     | parquet.Blob
@@ -1744,6 +1765,7 @@ fn cell_at(col: ColBuf, r: u64) -> Cell {
                 Uint(_) => Unsigned(w),
                 parquet.Bool
                     | parquet.Int(..)
+                    | parquet.Float16
                     | parquet.Float
                     | parquet.Text
                     | parquet.Blob
@@ -2002,6 +2024,7 @@ pub fn col_layout(g: ColumnGroup, col: u64) -> ColumnLayout {
 /// Raw little-endian byte buffer of column `col`:
 /// - `BoolLayout`: `rows` bytes (`0u8`/`1u8`).
 /// - `Fixed32Layout`: `rows * 4` little-endian bytes (`list.word_le` per row).
+///   Float16 words contain the exact f32 representation of each f16 value.
 /// - `Fixed64Layout`: `rows * 8` little-endian bytes (`list.word_le` per row).
 /// - `VarLayout` / `DictVarLayout`: underlying packed byte buffer (prefer
 ///   `col_var_bytes` and `col_var_len`).
@@ -2049,6 +2072,7 @@ pub fn col_dict_ids(g: ColumnGroup, col: u64) -> View[List[u32]] in g {
 }
 
 /// Dictionary value table for `Dict32Layout` (raw 32-bit words); empty otherwise.
+/// Float16 dictionary entries hold widened f32 bits.
 pub fn col_dict_u32(g: ColumnGroup, col: u64) -> View[List[u32]] in g {
     match g.cols[col] {
         BufDict32(dict, _, _) => list.slice(dict, 0, list.len(dict)),
@@ -3498,7 +3522,7 @@ pub fn col_agg_u64(g: ColumnGroup, col: u64) -> UintAgg {
 }
 
 /// Fused floating-point aggregation directly over decoded `ColBuf` pages
-/// (supports `Float` via `Fixed32Layout`/`Dict32Layout` and `Double` via
+/// (supports `Float16` and `Float` via `Fixed32Layout`/`Dict32Layout` and `Double` via
 /// `Fixed64Layout`/`Dict64Layout`).
 pub fn col_agg_f64(g: ColumnGroup, col: u64) -> FloatAgg {
     let rows = g.rows
@@ -4321,6 +4345,17 @@ fn keep_either(
     mask = take passed
 }
 
+fn real_bounds(op: u8, t: f64) -> (f64, bool, f64, bool) {
+    let inf = float.from_bits64(0x7ff0000000000000)
+    match op {
+        0 => (t, false, t, false),
+        1 => (-inf, false, t, true),
+        2 => (-inf, false, t, false),
+        3 => (t, true, inf, false),
+        _ => (t, false, inf, false),
+    }
+}
+
 fn eval_single_term_and(term: ColTerm, col: ColBuf, rows: u64, mut mask: Bytes, mut kept: u64) {
     if kept == 0 {
         return
@@ -4537,8 +4572,25 @@ fn eval_single_term_and(term: ColTerm, col: ColBuf, rows: u64, mut mask: Bytes, 
                         }
                     },
                 },
+                Float | Float16 => {
+                    let Real(t) = target else {
+                        zero_mask_range(mut mask, mut kept, 0u64, rows)
+                        return
+                    }
+                    let (lo, lo_strict, hi, hi_strict) = real_bounds(op, t)
+                    eval_range_f32_and(
+                        raw,
+                        valid,
+                        rows,
+                        lo,
+                        lo_strict,
+                        hi,
+                        hi_strict,
+                        mut mask,
+                        mut kept,
+                    )
+                },
                 parquet.Bool
-                    | parquet.Float
                     | parquet.Double
                     | parquet.Text
                     | parquet.Blob
@@ -4620,9 +4672,27 @@ fn eval_single_term_and(term: ColTerm, col: ColBuf, rows: u64, mut mask: Bytes, 
                         }
                     },
                 },
+                Double => {
+                    let Real(t) = target else {
+                        zero_mask_range(mut mask, mut kept, 0u64, rows)
+                        return
+                    }
+                    let (lo, lo_strict, hi, hi_strict) = real_bounds(op, t)
+                    eval_range_f64_and(
+                        raw,
+                        valid,
+                        rows,
+                        lo,
+                        lo_strict,
+                        hi,
+                        hi_strict,
+                        mut mask,
+                        mut kept,
+                    )
+                },
                 parquet.Bool
+                    | parquet.Float16
                     | parquet.Float
-                    | parquet.Double
                     | parquet.Text
                     | parquet.Blob => for r in 0u64 .. rows {
                     if mask[r] != 0u8 {
@@ -4796,7 +4866,7 @@ fn eval_col_terms_and_into(
                         let fits = match kind {
                             Int(_) => option.is_some(cell_as_i32(target)),
                             Uint(_) => option.is_some(cell_as_u32(target)),
-                            Float => match target {
+                            Float | Float16 => match target {
                                 Real(_) => true,
                                 parquet.Missing
                                     | parquet.Flag(..)
@@ -4856,7 +4926,7 @@ fn eval_col_terms_and_into(
                             mut mask,
                             mut kept,
                         ),
-                        Float => {
+                        Float | Float16 => {
                             let Real(lo_f) = lo_v else {
                                 fail("f32 lo")
                             }
@@ -4901,7 +4971,11 @@ fn eval_col_terms_and_into(
                                     | parquet.Chars(..)
                                     | parquet.Octets(..) => false,
                             },
-                            parquet.Bool | parquet.Float | parquet.Text | parquet.Blob => false,
+                            parquet.Bool
+                                | parquet.Float16
+                                | parquet.Float
+                                | parquet.Text
+                                | parquet.Blob => false,
                         }
                         if fits {
                             if (op == 3 || op == 4) && lo_idx == nt {
@@ -4966,7 +5040,11 @@ fn eval_col_terms_and_into(
                                 mut kept,
                             )
                         },
-                        parquet.Bool | parquet.Float | parquet.Text | parquet.Blob => (),
+                        parquet.Bool
+                            | parquet.Float16
+                            | parquet.Float
+                            | parquet.Text
+                            | parquet.Blob => (),
                     }
                 } else {
                     lo_idx = nt

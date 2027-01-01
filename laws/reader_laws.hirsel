@@ -54,7 +54,9 @@ fn push_cell(mut w: Writer, c: Cell) {
         Flag(x) => push_bool(mut w, x),
         Signed(x) => push_i64(mut w, x),
         Unsigned(x) => push_u64(mut w, x),
-        Real(x) => if next_kind(w) == Float {
+        Real(x) => if next_kind(w) == Float16 {
+            push_f16(mut w, float.narrow64_to16(x))
+        } else if next_kind(w) == Float {
             push_f32(mut w, float.narrow(x))
         } else {
             push_f64(mut w, x)

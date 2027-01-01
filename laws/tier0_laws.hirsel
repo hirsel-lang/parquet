@@ -877,7 +877,8 @@ fn column_group_to_canonical_bytes(g: ColumnGroup, _ctx: u64) -> Bytes {
                 Fixed32Layout => {
                     let w: u32 = list.word_le(col_raw_bytes(g, c), r * 4)
                     match kind {
-                        Float => encode_cell_canonical(
+                        Float16
+                            | Float => encode_cell_canonical(
                             mut out,
                             Real(float.widen(float.from_bits32(w))),
                         ),
@@ -897,7 +898,8 @@ fn column_group_to_canonical_bytes(g: ColumnGroup, _ctx: u64) -> Bytes {
                     } else {
                         let w = col_dict_u32(g, c)[int.widen(id)]
                         match kind {
-                            Float => encode_cell_canonical(
+                            Float16
+                                | Float => encode_cell_canonical(
                                 mut out,
                                 Real(float.widen(float.from_bits32(w))),
                             ),
@@ -921,6 +923,7 @@ fn column_group_to_canonical_bytes(g: ColumnGroup, _ctx: u64) -> Bytes {
                         Uint(_) => encode_cell_canonical(mut out, Unsigned(w)),
                         parquet.Bool
                             | parquet.Int(..)
+                            | parquet.Float16
                             | parquet.Float
                             | parquet.Text
                             | parquet.Blob
@@ -941,6 +944,7 @@ fn column_group_to_canonical_bytes(g: ColumnGroup, _ctx: u64) -> Bytes {
                             Uint(_) => encode_cell_canonical(mut out, Unsigned(w)),
                             parquet.Bool
                                 | parquet.Int(..)
+                                | parquet.Float16
                                 | parquet.Float
                                 | parquet.Text
                                 | parquet.Blob

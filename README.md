@@ -65,7 +65,7 @@ returns the remaining bytes.
 The untyped `writer(columns, compression, group_rows)` takes an explicit
 `Column` list and one `push_*` call per cell in column order. Columns are
 required or optional `Bool`, `Int(bits)` or `Uint(bits)` with 8, 16, 32 or
-64 bits, `Float`, `Double`, `Text`, `Blob` and UTC `Micros`. The writer emits
+64 bits, `Float16`, `Float`, `Double`, `Text`, `Blob` and UTC `Micros`. The writer emits
 V1 pages with PLAIN or dictionary encoding and an uncompressed or Zstandard
 body. Row-group statistics use logical order, keep unsigned extrema and signed
 zero, and exclude NaN from the extrema. Large byte extrema are omitted in
@@ -91,12 +91,24 @@ The reader builds `T: buildable` from the following flat columns.
 Integer widths are kept: a `u16` field is a `Uint(16)` column, stored as INT32
 with the UINT_16 logical type.
 
+| Hirsel | Kind | Row writer | Column input | Parquet storage |
+| --- | --- | --- | --- | --- |
+| `f16` | `Float16` | `push_f16` | `Float16Col` | FLOAT16 on FIXED_LEN_BYTE_ARRAY(2), little-endian binary16 |
+| `f32` | `Float` | `push_f32` | `Float32Col` | FLOAT |
+| `f64` | `Double` | `push_f64` | `Float64Col` | DOUBLE |
+
+The parallel row writer has the same calls with an `_parallel` suffix.
+`Float16` fields and predicates use `Real` cells. The columnar reader widens
+each value exactly to `f32` bits in `Fixed32Layout` or `Dict32Layout`.
+The two-byte representation is used for pages, dictionary entries and
+statistics. Hirsel canonicalizes all binary16 NaNs to `0x7e00`.
+
 ### Bounded files
 
 For a byte-limited stream call `bounded(take w, bounds)` after adding notes
 to a new writer. The `WriteLimits` fields are `row_bytes`, `group_bytes`,
 `footer_bytes`, `row_groups` and `file_bytes`. The last three must fit the
-default reader limits. The row charge counts physical values plus one
+default reader limits. The row charge counts buffered values (four bytes for `Float16`) plus one
 validity byte per column and twelve bytes per variable value for its length
 and offset. The group reserves four times that charge plus 64 bytes per cell
 for encoding and dictionary work, capped at the default page limit. The row
@@ -130,11 +142,13 @@ borrows its bytes. The typed, columnar and parallel readers take the same
 inputs.
 
 The reader handles PLAIN, dictionary, RLE and bit-packed data in V1 and V2
-pages, compressed with nothing, Snappy, gzip or Zstandard. Page checksums are
-not verified. It refuses INT96, fixed-length byte arrays, the DELTA,
-BYTE_STREAM_SPLIT and ALP encodings, decimals stored as bytes, non-UTC or
-non-microsecond timestamps, and nested repetition with `Unsupported` on
-selection. Flat siblings remain readable across an unselected nested subtree.
+pages, compressed with nothing, Snappy, gzip or Zstandard. It also reads
+BYTE_STREAM_SPLIT for FLOAT16. A FLOAT16 annotation requires a fixed-length
+byte array of exactly two bytes. Other fixed-length byte arrays and other
+uses of BYTE_STREAM_SPLIT return `Unsupported` on selection, as do INT96,
+DELTA and ALP encodings, decimals stored as bytes, timestamps outside UTC
+microseconds and nested repetition. The reader skips page checksum verification.
+Flat siblings remain readable across an unselected nested subtree.
 Schema paths are limited to 64 components.
 
 A DATE column and a DECIMAL column stored as INT32 or INT64 read as their
@@ -231,8 +245,8 @@ A `Batch` is the only partial form: it carries cells, not a `T`.
 | --- | --- | --- | --- |
 | Same kind and nullability | reads | reads | reads |
 | Column missing from the file | `MissingColumn` | absent or the field default if `T` allows it, else `MissingColumn` | same as `Widen` |
-| Narrower integer, unsigned into wider signed, Float into `f64`, `Micros` into `i64`, Text into `Bytes` | `Incompatible` | reads | reads |
-| Wider integer, Double into `f32`, Blob into `String` | `Incompatible` | `Narrowing` | per value, `OutOfRange` |
+| Narrower integer, unsigned into wider signed, Float16 into `f32` or `f64`, Float into `f64`, `Micros` into `i64`, Text into `Bytes` | `Incompatible` | reads | reads |
+| Wider integer, Float or Double into `f16`, Double into `f32`, Blob into `String` | `Incompatible` | `Narrowing` | per value, `OutOfRange` |
 | Required column into an `Option` | `Nullability` | reads | reads |
 | Nullable column into a required field | `Nullability` | `Nullability` | per value, `UnexpectedNull` |
 | Any other kind change | `Incompatible` | `Incompatible` | `Incompatible` |
@@ -261,8 +275,11 @@ Field defaults come from the declaration, for example `level: u8 = 7`.
 and three times its length-prefixed variable payload for copies and assembly.
 These are per-group admission charges. The caller budgets input and accumulated
 results separately. Dictionary IDs survive filtering, so only matching rows
-pay for expansion. FLOAT and DOUBLE statistics count NaNs separately, including
-an explicit zero. Missing counts cannot prove a comparison true for every row.
+pay for expansion. The writer uses TYPE_ORDER for FLOAT16, FLOAT and DOUBLE.
+It counts NaNs separately, including an explicit zero, and omits bounds when
+all non-null values are NaN. A zero minimum is written as −0 and a zero
+maximum as +0. The reader also accepts IEEE_754_TOTAL_ORDER and treats NaN
+bounds as missing. Missing NaN counts cannot prove a comparison true for every row.
 
 An input that breaks one fails with `Over("<limit>")`.
 Truncated or malformed input fails with `Truncated`, `NotParquet` or
@@ -351,6 +368,7 @@ it, and finishes with `python -I tools/interop/verify.py check interop-out`.
 The laws cover:
 
 - typed round trips over every layout shape
+- all 65,536 binary16 patterns, including signed zeros and noncanonical NaNs
 - evolution rules and refusals
 - projection, including the exact bytes fetched
 - a brute-force oracle for statistics pruning
@@ -374,7 +392,8 @@ The laws cover:
 
 The interop job checks both directions:
 
-- DuckDB and PyArrow read every file this package writes.
+- DuckDB and PyArrow read the shared fixtures. PyArrow checks the FLOAT16
+  fixture and the test checks its Thrift annotations, encodings and raw bounds.
 - This package reads PyArrow and DuckDB files in every combination of
   compression (none, Snappy, gzip, Zstandard), V1 and V2 pages, and
   dictionary or plain encoding.

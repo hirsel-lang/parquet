@@ -688,6 +688,10 @@ fn field_json_value[T: buildable](
         let x: i64 = int.parse(t) ?=> |_| Decode
         return Ok(Some(s.make(x)))
     }
+    for s in structure.scalar::[T, f16]() {
+        let x = field_json_real(text, mut input)?
+        return Ok(Some(s.make(field_float16(x, "")?)))
+    }
     for s in structure.scalar::[T, f32]() {
         let x = field_json_real(text, mut input)?
         return Ok(Some(s.make(field_float(x, "")?)))
@@ -860,6 +864,14 @@ fn field_real(c: Cell, path: String) -> Result[f64, Fault] {
     Error(Incompatible(clone(path)))
 }
 
+fn field_float16(x: f64, path: String) -> Result[f16, Fault] {
+    let y = float.narrow64_to16(x)
+    if !std.float.is_nan(x) && float.to_bits64(float.widen16_to64(y)) != float.to_bits64(x) {
+        return Error(range_at(path))
+    }
+    Ok(y)
+}
+
 fn field_float(x: f64, path: String) -> Result[f32, Fault] {
     let y = float.narrow(x)
     if !std.float.is_nan(x) && float.to_bits64(float.widen(y)) != float.to_bits64(x) {
@@ -935,6 +947,14 @@ fn build_field[T: buildable](
         cur.column += 1
         let x: bool = field_flag(
             field_cell(cols, cells, slots[j].slot, row),
+            layout.leaves[j].path,
+        )?
+        return Ok(Some(s.make(x)))
+    }
+    for s in structure.scalar::[T, f16]() {
+        cur.column += 1
+        let x: f16 = field_float16(
+            field_real(field_cell(cols, cells, slots[j].slot, row), layout.leaves[j].path)?,
             layout.leaves[j].path,
         )?
         return Ok(Some(s.make(x)))
@@ -1235,6 +1255,9 @@ fn flat_member[T: buildable](col: ColBuf, row: u64) -> T {
     }
     for s in structure.scalar::[T, i64]() {
         return s.make(int.truncate(column64(col, row)))
+    }
+    for s in structure.scalar::[T, f16]() {
+        return s.make(float.narrow16(float.from_bits32(column32(col, row))))
     }
     for s in structure.scalar::[T, f32]() {
         return s.make(float.from_bits32(column32(col, row)))

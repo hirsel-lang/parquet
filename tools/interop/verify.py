@@ -452,9 +452,12 @@ def generate(root):
     out = root / "foreign"
     out.mkdir(parents=True, exist_ok=True)
     table = foreign_table()
+    half = [None, -0., 0., 2.**-24, 65504., -1.5, math.nan, math.inf, -math.inf]
+    arrow = table.append_column("half", pa.array([half[i % len(half)] for i in range(ROWS)],
+                                                 type=pa.float16()))
     names = []
     for name, options in foreign_variants():
-        pq.write_table(table, out / f"{name}.parquet", **options)
+        pq.write_table(arrow, out / f"{name}.parquet", **options)
         names.append(f"{name}.parquet")
     # PyArrow gives the chunks of an empty group no page and offset zero.
     with pq.ParquetWriter(out / "arrow-empty-group.parquet", table.schema, use_dictionary=False,
@@ -500,12 +503,12 @@ def as_cells(row):
     out["at"] = micros(row["at"])
     out["day"] = None if row["day"] is None else (row["day"] - EPOCH.date()).days
     out["cost"] = None if row["cost"] is None else int(row["cost"].scaleb(2))
-    return [out[name] for name in FOREIGN_SCHEMA.names]
+    return list(out.values())
 
 
 KINDS = {"id": "uint64", "small": "int16", "tiny": "uint8", "ratio": "float", "score": "double",
          "name": "text", "blob": "blob", "flag": "bool", "at": "micros", "big": "int64",
-         "word": "uint32", "day": "int32 days", "cost": "int64 scale 2"}
+         "word": "uint32", "half": "float16", "day": "int32 days", "cost": "int64 scale 2"}
 
 
 REQUIRED_IN_FOREIGN = ("id", "tiny", "score", "at", "big")
@@ -521,7 +524,10 @@ def check_foreign(root):
         dump = json.loads(root.joinpath(f"dump-{name}.json").read_text())
         parquet = pq.ParquetFile(path)
         fields = [(base64.b64decode(n).decode(), kind, nullable) for n, kind, nullable in dump["fields"]]
-        assert [f[0] for f in fields] == FOREIGN_SCHEMA.names, (name, fields)
+        columns = FOREIGN_SCHEMA.names
+        if name.startswith("arrow-") and name != "arrow-empty-group.parquet":
+            columns.append("half")
+        assert [f[0] for f in fields] == columns, (name, fields)
         for field_name, kind, nullable in fields:
             assert kind == KINDS[field_name], (name, field_name, kind)
             assert nullable == parquet.schema_arrow.field(field_name).nullable, (name, field_name)
@@ -529,7 +535,7 @@ def check_foreign(root):
         assert len(dump["rows"]) == len(rows) == ROWS, name
         for index, (got, want) in enumerate(zip(dump["rows"], rows, strict=True)):
             for column, (g, w) in enumerate(zip(got, want, strict=True)):
-                assert_value(undump(g), w, (name, index, FOREIGN_SCHEMA.names[column]))
+                assert_value(undump(g), w, (name, index, columns[column]))
         # Typed Foreign values: `at` widens from Micros to i64, every other
         # field reads at its own width.
         # Widen refuses a file column that is optional where Foreign requires
@@ -538,7 +544,7 @@ def check_foreign(root):
         assert dump["mode"] == ("checked" if loosened else "widen"), (name, dump["mode"])
         assert len(dump["typed"]) == ROWS, name
         for index, (got, want) in enumerate(zip(dump["typed"], rows, strict=True)):
-            for column, (g, w) in enumerate(zip(got, want[:-UNTYPED], strict=True)):
+            for column, (g, w) in enumerate(zip(got, want[:len(FOREIGN_SCHEMA) - UNTYPED], strict=True)):
                 assert_value(undump(g), w, (name, "typed", index, FOREIGN_SCHEMA.names[column]))
         # id >= 500: ids are 0..999 in order, so the groups whose statistics
         # put them wholly below 500 are skipped and never fetched.
@@ -560,6 +566,25 @@ def check_foreign(root):
         assert dump["fetched"] == expected_bytes, (name, dump["fetched"], expected_bytes)
     print(f"{len(names)} PyArrow/DuckDB files (none, snappy, gzip, zstd; v1, v2; dictionary, plain): "
           "every cell, typed value, projection, skipped group and fetched byte agrees")
+
+
+def check_half(path):
+    data = path.read_bytes()
+    length = struct.unpack_from("<I", data, len(data) - 8)[0]
+    footer, used = decode_struct(data[-8-length:-8])
+    assert used == length and footer[7] == [{1: {}}, {1: {}}]
+    for leaf in footer[2][1:]:
+        assert leaf[1] == 7 and leaf[2] == 2 and leaf[10] == {15: {}} and 6 not in leaf
+    plain, dictionary = [chunk[3] for chunk in footer[4][0][1]]
+    assert 11 not in plain and 8 in dictionary[2] and 11 in dictionary
+    assert plain[12] == {3: 0, 5: b"\xff\x00", 6: b"\x00\x80", 9: 0}
+    assert dictionary[12] == {3: 64, 5: b"\x00\x00", 6: b"\x00\x80", 9: 64}
+    rows = pq.ParquetFile(path).read().to_pylist()
+    assert len(rows) == 256
+    for i, row in enumerate(rows):
+        assert_value(row["plain"], i * 2.**-24, i)
+        assert_value(row["dict"], [-0., 0., math.nan, None][i % 4], i)
+    print("half.parquet: PyArrow values, plain and dictionary pages, binary16 bounds and NaN counts agree")
 
 
 def check_floating(path):
@@ -591,10 +616,11 @@ def check_floating(path):
 def check(root):
     files = {path.name for path in root.glob("*.parquet")}
     assert files == {
-        "floating.parquet", "plain.parquet", "zstd.parquet", "zstd-wide-input.parquet", "hybrid.parquet",
+        "half.parquet", "floating.parquet", "plain.parquet", "zstd.parquet", "zstd-wide-input.parquet", "hybrid.parquet",
         "hybrid-zstd.parquet", "typed.parquet",
         *{f"zstd-level-{level}.parquet" for level in range(1, 20)}
     }, files
+    check_half(root / "half.parquet")
     check_floating(root / "floating.parquet")
     verify_flat(root / "plain.parquet", compressed=False)
     verify_flat(root / "zstd.parquet", compressed=True)
@@ -653,8 +679,10 @@ def corpus(suite):
                 continue
             for index in range(parquet.metadata.num_columns):
                 column = parquet.metadata.schema.column(index)
+                half = (column.physical_type == "FIXED_LEN_BYTE_ARRAY" and column.length == 2
+                        and column.logical_type.type == "FLOAT16")
                 if (column.max_repetition_level or "." in column.path
-                        or column.physical_type not in FLAT_PHYSICAL
+                        or column.physical_type not in FLAT_PHYSICAL and not half
                         or column.converted_type not in FLAT_CONVERTED
                         and (column.physical_type, column.converted_type) not in UNITS):
                     continue

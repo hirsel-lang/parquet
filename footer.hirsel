@@ -72,9 +72,9 @@ pub type Cell: shareable + cross =
 pub type Unit: key = Plain | Days | Decimal(u8)
 
 /// A leaf column of a file. `kind` is None for a type this reader does not
-/// map (INT96, FIXED_LEN_BYTE_ARRAY, DECIMAL stored as bytes, non-UTC or non-microsecond
-/// timestamps); such a column can be listed but not read. A DATE or DECIMAL column has the
-/// `Int` kind of its stored integers.
+/// map, including INT96, fixed byte arrays other than FLOAT16, byte decimals
+/// and timestamps outside UTC microseconds. Such columns can only be listed.
+/// DATE and integer DECIMAL columns have the `Int` kind of their stored integers.
 pub type Field: send {
     name: String,
     kind: Option[Kind],
@@ -246,6 +246,7 @@ type Element {
 
 type Logical: key =
     NoLogical
+    | LFloat16
     | LString
     | LInteger(u8, bool)
     | LTimestamp(bool, u64)
@@ -262,6 +263,9 @@ fn parse_logical(b: Bytes, mut at: u64) -> Result[Logical, Fault] {
         let (id, kind) = read_field(b, mut at, mut prev)?
         if kind == T_STOP {
             break
+        }
+        if (id == 15 && (kind != T_STRUCT || out != NoLogical)) || out == LFloat16 {
+            return Error(corrupt("invalid FLOAT16 logical type"))
         }
         if kind != T_STRUCT {
             skip(b, mut at, kind, false, 1)?
@@ -295,6 +299,10 @@ fn parse_logical(b: Bytes, mut at: u64) -> Result[Logical, Fault] {
             6 => {
                 skip(b, mut at, kind, false, 1)?
                 out = LDate
+            },
+            15 => {
+                skip(b, mut at, kind, false, 1)?
+                out = LFloat16
             },
             12 => {
                 skip(b, mut at, kind, false, 1)?
@@ -360,6 +368,7 @@ fn parse_logical(b: Bytes, mut at: u64) -> Result[Logical, Fault] {
 
 fn parse_element(b: Bytes, mut at: u64) -> Result[Element, Fault] {
     let mut prev = 0i64
+    let mut type_length = 0u64
     let mut e = Element(
         name: string.new(),
         physical: None,
@@ -377,6 +386,9 @@ fn parse_element(b: Bytes, mut at: u64) -> Result[Element, Fault] {
         match id {
             1 if kind == T_I32 => {
                 e.physical = Some(read_count(b, mut at)?)
+            },
+            2 if kind == T_I32 => {
+                type_length = read_count(b, mut at)?
             },
             3 if kind == T_I32 => {
                 e.repetition = read_count(b, mut at)?
@@ -399,6 +411,10 @@ fn parse_element(b: Bytes, mut at: u64) -> Result[Element, Fault] {
             _ => skip(b, mut at, kind, false, 1)?,
         }
     }
+    if e.logical == LFloat16
+        && (e.physical != Some(7) || type_length != 2 || option.is_some(e.converted)) {
+        return Error(corrupt("FLOAT16 requires FIXED_LEN_BYTE_ARRAY(2)"))
+    }
     Ok(take e)
 }
 
@@ -418,6 +434,7 @@ fn leaf_unit(e: Element) -> Result[Unit, String] {
             Ok(Plain)
         },
         parquet.LString
+            | parquet.LFloat16
             | parquet.LInteger(..)
             | parquet.LTimestamp(..)
             | parquet.LJson
@@ -517,6 +534,7 @@ fn leaf_kind(e: Element) -> Result[Kind, String] {
                     }
                 },
                 parquet.LString
+                    | parquet.LFloat16
                     | parquet.LDate
                     | parquet.LDecimal(..)
                     | parquet.LJson
@@ -545,13 +563,15 @@ fn leaf_kind(e: Element) -> Result[Kind, String] {
             } else {
                 Error("annotated BYTE_ARRAY")
             },
-            parquet.LInteger(..)
+            parquet.LFloat16
+                | parquet.LInteger(..)
                 | parquet.LTimestamp(..)
                 | parquet.LDate
                 | parquet.LDecimal(..)
                 | parquet.LOther => Error("annotated BYTE_ARRAY"),
         },
         3 => Error("INT96"),
+        7 if e.logical == LFloat16 => Ok(Float16),
         7 => Error("FIXED_LEN_BYTE_ARRAY"),
         _ => Error("unknown physical type"),
     }
@@ -763,7 +783,7 @@ type RawFile {
     groups: List[RawGroup],
     notes: List[(String, String)],
     created_by: Option[String],
-    ordered: Option[List[bool]],
+    orders: Option[Bytes],
 }
 
 fn parse_file(b: Bytes, l: Limits) -> Result[RawFile, Fault] {
@@ -775,7 +795,7 @@ fn parse_file(b: Bytes, l: Limits) -> Result[RawFile, Fault] {
         groups: list.new(),
         notes: list.new(),
         created_by: None,
-        ordered: None,
+        orders: None,
     )
     loop {
         let (id, kind) = read_field(b, mut at, mut prev)?
@@ -839,23 +859,23 @@ fn parse_file(b: Bytes, l: Limits) -> Result[RawFile, Fault] {
                 if count > l.columns {
                     return Error(Over("columns"))
                 }
-                let mut orders: List[bool] = list.with_capacity(count)
+                let mut orders: Bytes = list.with_capacity(count)
                 for _ in 0u64 .. count {
                     let mut o = 0i64
-                    let mut type_defined = false
+                    let mut order_id = 0u8
                     loop {
                         let (which, t) = read_field(b, mut at, mut o)?
                         if t == T_STOP {
                             break
                         }
-                        if which == 1 && t == T_STRUCT {
-                            type_defined = true
+                        if (which == 1 || which == 2) && t == T_STRUCT {
+                            order_id = int.narrow(which)
                         }
                         skip(b, mut at, t, false, 2)?
                     }
-                    list.push(mut orders, type_defined)
+                    list.push(mut orders, order_id)
                 }
-                f.ordered = Some(take orders)
+                f.orders = Some(take orders)
             },
             _ => skip(b, mut at, kind, false, 1)?,
         }
@@ -907,6 +927,16 @@ fn stat_cell(kind: Kind, raw: Bytes) -> Option[Cell] {
         } else {
             None
         },
+        Float16 => if n == 2 {
+            let x = float.widen16_to64(float.from_bits16(list.word_le(raw, 0)))
+            if std.float.is_nan(x) {
+                None
+            } else {
+                Some(Real(x))
+            }
+        } else {
+            None
+        },
         Float => if n == 4 {
             let x = float.widen(float.from_bits32(list.word_le(raw, 0)))
             if std.float.is_nan(x) {
@@ -932,6 +962,15 @@ fn stat_cell(kind: Kind, raw: Bytes) -> Option[Cell] {
     }
 }
 
+fn usable_order(id: u8, kind: Option[Kind]) -> bool {
+    if id == 2 {
+        if let Some(k) = kind {
+            return floating_kind(k)
+        }
+    }
+    id == 1
+}
+
 // The deprecated min/max fields used signed order; they bound only kinds
 // whose logical order is signed.
 fn legacy_ordered(kind: Kind) -> bool {
@@ -941,7 +980,7 @@ fn legacy_ordered(kind: Kind) -> bool {
         Micros => true,
         Float => true,
         Double => true,
-        parquet.Uint(..) | parquet.Text | parquet.Blob => false,
+        parquet.Float16 | parquet.Uint(..) | parquet.Text | parquet.Blob => false,
     }
 }
 
@@ -1122,14 +1161,6 @@ fn parse_footer(size: u64, footer_at: u64, meta: Bytes, l: Limits) -> Result[Fil
         )
     }
     let width = list.len(fields)
-    let ordered: List[bool] = match clone(raw.ordered) {
-        Some(take o) if list.len(o) == width => take o,
-        None | Some(..) => {
-            let mut none: List[bool] = list.with_capacity(width)
-            list.fill(mut none, width, false)
-            take none
-        },
-    }
     let mut groups: List[RowGroup] = list.with_capacity(list.len(raw.groups))
     let mut total = 0u64
     for g in raw.groups {
@@ -1209,6 +1240,10 @@ fn parse_footer(size: u64, footer_at: u64, meta: Bytes, l: Limits) -> Result[Fil
                     && ilen <= footer_at - ioff => Some((ioff, ilen)),
                 (None | Some(..), None | Some(..)) => None,
             }
+            let ordered = match raw.orders {
+                Some(ids) if list.len(ids) == width => usable_order(ids[i], f.kind),
+                Some(_) | None => false,
+            }
             list.push(
                 mut chunks,
                 ChunkInfo(
@@ -1216,16 +1251,10 @@ fn parse_footer(size: u64, footer_at: u64, meta: Bytes, l: Limits) -> Result[Fil
                     values: c.values,
                     offset,
                     length: c.stored,
-                    stats: stats_of(
-                        meta,
-                        f.kind,
-                        c.stats,
-                        ordered[i],
-                        !option.is_some(raw.ordered),
-                    ),
+                    stats: stats_of(meta, f.kind, c.stats, ordered, option.is_none(raw.orders)),
                     offset_index,
                     column_index,
-                    ordered: ordered[i],
+                    ordered,
                 ),
             )
         }

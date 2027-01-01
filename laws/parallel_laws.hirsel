@@ -10,6 +10,7 @@ type ParRow: codec + readable + buildable {
     note: Option[String],
     ts: i64,
     score: f64,
+    half: f16,
 }
 
 type ParProj: codec + readable + buildable {
@@ -52,7 +53,15 @@ fn make_par_row(i: u64) -> ParRow {
     }
     let ts: i64 = 1700000000000000i64 + int.truncate(i * 1000)
     let score: f64 = float.from_int(i % 97) + 0.5
-    ParRow(id: i, amount: int.narrow(i * 3 + 7), customer: "cust-\(cid)", note, ts, score)
+    ParRow(
+        id: i,
+        amount: int.narrow(i * 3 + 7),
+        customer: "cust-\(cid)",
+        note,
+        ts,
+        score,
+        half: float.narrow64_to16(score),
+    )
 }
 
 fn fill_par_group(
@@ -277,12 +286,14 @@ pub fn parallel_write_is_bit_identical_to_serial(tasks: Tasks) -> Result[(), Str
         Column,
     ] = [
         Column(name: "id", kind: Uint(32), nullable: false),
+        Column(name: "half", kind: Float16, nullable: false),
         Column(name: "x", kind: Float, nullable: true),
         Column(name: "y", kind: Double, nullable: false),
     ]
     let mut serial = result.unwrap(writer(clone(cols), Uncompressed, 2))
     for i in 0u64 .. 3 {
         push_u64(mut serial, i)
+        push_f16(mut serial, float.from_bits16(0xbc00))
         if i == 1 {
             push_null(mut serial)
         } else {
@@ -299,7 +310,7 @@ pub fn parallel_write_is_bit_identical_to_serial(tasks: Tasks) -> Result[(), Str
             } else {
                 Real(1.25)
             }
-            push_cells_parallel(mut w, [Unsigned(i), take x, Real(1.00000000001)])
+            push_cells_parallel(mut w, [Unsigned(i), Real(-1.0), take x, Real(1.00000000001)])
         }
         if finish_parallel(take w) != expected {
             return Error("mixed float cells differ from serial for workers=\(workers)")

@@ -110,6 +110,7 @@ fn kind_name(k: parquet.Kind) -> String {
         Bool => "Bool",
         Int(n) => "Int(\(n))",
         Uint(n) => "Uint(\(n))",
+        Float16 => "Float16",
         Float => "Float",
         Double => "Double",
         Text => "Text",

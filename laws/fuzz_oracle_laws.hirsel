@@ -1459,6 +1459,7 @@ fn fz_all_kinds() -> List[Kind] {
         Uint(16),
         Uint(32),
         Uint(64),
+        Float16,
         Float,
         Double,
         Text,
@@ -1560,6 +1561,15 @@ fn fz_gen_cell(mut rng: u64, kind: Kind, nullable: bool, low_card: bool, row: u6
             } else {
                 Unsigned(r)
             }
+        },
+        Float16 => {
+            let edge: List[u16] = [0, 0x8000, 1, 0x3c00, 0x7bff, 0x7c00, 0xfc00, 0x7e00]
+            let bits = if low_card || r % 3 == 0 {
+                edge[r % list.len(edge)]
+            } else {
+                int.truncate(r)
+            }
+            Real(float.widen16_to64(float.from_bits16(bits)))
         },
         Float => {
             let bits: List[
@@ -1847,6 +1857,21 @@ fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
             }
             Uint64Col(take vals, take valid)
         },
+        Float16 => {
+            let mut vals: List[f16] = list.with_capacity(n)
+            for c in cells {
+                if let Real(v) = c {
+                    list.push(mut vals, float.narrow64_to16(v))
+                    if col.nullable {
+                        list.push(mut valid, 1u8)
+                    }
+                } else {
+                    list.push(mut vals, float.from_bits16(0))
+                    list.push(mut valid, 0u8)
+                }
+            }
+            Float16Col(take vals, take valid)
+        },
         Float => {
             let mut vals: List[f32] = list.with_capacity(n)
             for c in cells {
@@ -1982,7 +2007,8 @@ fn fz_extract_cg_rows(g: ColumnGroup, _ctx: u64) -> List[List[Cell]] {
                     let raw = col_raw_bytes(g, c)
                     let w: u32 = list.word_le(raw, r * 4)
                     match kind {
-                        Float => list.push(mut row, Real(float.widen(float.from_bits32(w)))),
+                        Float16
+                            | Float => list.push(mut row, Real(float.widen(float.from_bits32(w)))),
                         Uint(_) => list.push(mut row, Unsigned(int.widen(w))),
                         parquet.Bool
                             | parquet.Int(..)
@@ -1996,7 +2022,8 @@ fn fz_extract_cg_rows(g: ColumnGroup, _ctx: u64) -> List[List[Cell]] {
                     let id: u64 = int.widen(col_dict_ids(g, c)[r])
                     let w: u32 = col_dict_u32(g, c)[id]
                     match kind {
-                        Float => list.push(mut row, Real(float.widen(float.from_bits32(w)))),
+                        Float16
+                            | Float => list.push(mut row, Real(float.widen(float.from_bits32(w)))),
                         Uint(_) => list.push(mut row, Unsigned(int.widen(w))),
                         parquet.Bool
                             | parquet.Int(..)
@@ -2014,6 +2041,7 @@ fn fz_extract_cg_rows(g: ColumnGroup, _ctx: u64) -> List[List[Cell]] {
                         Uint(_) => list.push(mut row, Unsigned(w)),
                         parquet.Bool
                             | parquet.Int(..)
+                            | parquet.Float16
                             | parquet.Float
                             | parquet.Text
                             | parquet.Blob
@@ -2028,6 +2056,7 @@ fn fz_extract_cg_rows(g: ColumnGroup, _ctx: u64) -> List[List[Cell]] {
                         Uint(_) => list.push(mut row, Unsigned(w)),
                         parquet.Bool
                             | parquet.Int(..)
+                            | parquet.Float16
                             | parquet.Float
                             | parquet.Text
                             | parquet.Blob
@@ -2466,7 +2495,7 @@ fn fz_rand_target(mut rng: u64, kind: Kind, samples: List[Cell]) -> Cell {
             3 => Signed(0i64),
             _ => Signed(9223372036854775807i64),
         },
-        Float | Double => match r % 6 {
+        Float16 | Float | Double => match r % 6 {
             0 => Real(0.0f64),
             1 => Real(float.from_bits64(0x8000000000000000u64)),
             2 => Real(float.from_bits64(0x7ff8000000000000u64)),
@@ -2600,6 +2629,7 @@ pub fn randomized_filter_pushdown_differential_oracle(tasks: Tasks) -> Result[()
         Column(name: string.from("u32"), kind: Uint(32), nullable: true),
         Column(name: string.from("i64"), kind: Int(64), nullable: true),
         Column(name: string.from("u64"), kind: Uint(64), nullable: false),
+        Column(name: string.from("f16"), kind: Float16, nullable: true),
         Column(name: string.from("f32"), kind: Float, nullable: true),
         Column(name: string.from("f64"), kind: Double, nullable: true),
         Column(name: string.from("txt_dict"), kind: Text, nullable: true),
@@ -2609,7 +2639,23 @@ pub fn randomized_filter_pushdown_differential_oracle(tasks: Tasks) -> Result[()
     ]
     let low_cards: List[
         bool,
-    ] = [true, true, true, true, false, true, false, true, true, true, true, false, true, false]
+    ] = [
+        true,
+        true,
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+        true,
+        true,
+        true,
+        true,
+        false,
+        true,
+        false,
+    ]
     let ncols = list.len(cols)
     let nrows = 150u64
     let mut names: List[String] = list.with_capacity(ncols)
