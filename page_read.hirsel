@@ -2614,6 +2614,9 @@ fn page_stats_may_match(field: Field, page_rows: u64, stats: Stats, terms: List[
                 if all_null {
                     return false
                 }
+                if op == HAS_BYTES || op == LACKS_BYTES {
+                    continue
+                }
                 if let Real(x) = v {
                     if std.float.is_nan(x) {
                         return false
@@ -2799,6 +2802,14 @@ fn eval_terms_bytes(raw: Bytes, terms: List[ColTerm]) -> bool {
         match t {
             TermIsNull => return false,
             TermNotNull => (),
+            TermCmp(op, target) if op == HAS_BYTES || op == LACKS_BYTES => {
+            let Octets(needle) = view target else {
+                fail("expected a byte pattern")
+            }
+                if option.is_some(list.find_bytes(raw, 0, needle)) != (op == HAS_BYTES) {
+                    return false
+                }
+            },
             TermCmp(op, target) => {
                 let Some(o) = compare_bytes_target(raw, target) else {
                     return false

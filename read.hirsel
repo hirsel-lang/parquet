@@ -2,13 +2,16 @@
 /// `IsNull` to select nulls. Text and binary compare by unsigned byte order
 /// using UTF-8 for text. Floating point compares by
 /// IEEE order (any NaN compares false), and integers by value across
-/// signedness.
+/// signedness. HasBytes and LacksBytes search within each non-null Text or
+/// Blob value, case sensitively. The empty needle matches every such value.
 pub type Pred: send =
     Eq(String, Cell)
     | Lt(String, Cell)
     | Le(String, Cell)
     | Gt(String, Cell)
     | Ge(String, Cell)
+    | HasBytes(String, Bytes)
+    | LacksBytes(String, Bytes)
     | IsNull(String)
     | NotNull(String)
     | And(List[Pred])
@@ -112,6 +115,7 @@ fn check_pred(f: File, p: Pred, mut used: List[u64], depth: u64) -> Result[(), F
         Le(n, v) => check_pred_cmp(f, n, v, mut used),
         Gt(n, v) => check_pred_cmp(f, n, v, mut used),
         Ge(n, v) => check_pred_cmp(f, n, v, mut used),
+        HasBytes(n, _) | LacksBytes(n, _) => check_pred_cmp(f, n, Octets([]), mut used),
         IsNull(n) => {
             let _ = check_pred_col(f, n, mut used)?
             Ok(())
@@ -282,6 +286,7 @@ fn may_match(f: File, group: u64, p: Pred) -> bool {
             }
             return false
         },
+        HasBytes(..) | LacksBytes(..) => return true,
         Eq(n, v) => (clone(n), 0u8, Some(clone(v))),
         Lt(n, v) => (clone(n), 1u8, Some(clone(v))),
         Le(n, v) => (clone(n), 2u8, Some(clone(v))),
@@ -345,6 +350,7 @@ fn must_match(f: File, group: u64, p: Pred) -> bool {
             }
             return false
         },
+        HasBytes(..) | LacksBytes(..) => return false,
         Eq(n, v) => (clone(n), 0u8, Some(clone(v))),
         Lt(n, v) => (clone(n), 1u8, Some(clone(v))),
         Le(n, v) => (clone(n), 2u8, Some(clone(v))),
@@ -485,6 +491,10 @@ fn is_missing(c: Cell) -> bool {
     }
 }
 
+const HAS_BYTES: u8 = 7
+
+const LACKS_BYTES: u8 = 8
+
 type CompiledPred =
     CmpCol(u64, u8, Cell)
     | CmpIsNull(u64)
@@ -521,6 +531,8 @@ fn compile_pred(p: Pred, names: List[String]) -> CompiledPred {
         Le(n, v) => CmpCol(find_col_name(names, n), 2u8, clone(v)),
         Gt(n, v) => CmpCol(find_col_name(names, n), 3u8, clone(v)),
         Ge(n, v) => CmpCol(find_col_name(names, n), 4u8, clone(v)),
+        HasBytes(n, v) => CmpCol(find_col_name(names, n), HAS_BYTES, Octets(clone(v))),
+        LacksBytes(n, v) => CmpCol(find_col_name(names, n), LACKS_BYTES, Octets(clone(v))),
         IsNull(n) => CmpIsNull(find_col_name(names, n)),
         NotNull(n) => CmpNotNull(find_col_name(names, n)),
     }
@@ -859,6 +871,13 @@ fn col_filter_priority(terms: List[ColTerm], kind: Kind) -> u64 {
                 has_null = true
             },
             TermCmp(op, _) => {
+                if op == HAS_BYTES || op == LACKS_BYTES {
+                    return if op == HAS_BYTES {
+                        6u64
+                    } else {
+                        7u64
+                    }
+                }
                 if op == 0 {
                     has_eq = true
                 } else if op == 1 || op == 2 {
@@ -3653,6 +3672,17 @@ pub fn col_agg_var(g: ColumnGroup, col: u64) -> VarAgg {
     }
 }
 
+/// Boundaries in col_raw_bytes, per row for VarLayout or per dictionary
+/// entry for DictVarLayout. A stored entry starts with a four-byte length.
+/// Null or skipped rows may have no bytes. Empty for fixed-width layouts.
+pub fn col_var_offsets(g: ColumnGroup, col: u64) -> View[List[u64]] in g {
+    match g.cols[col] {
+        BufVar(_, offsets, _, _)
+            | BufDictVar(_, offsets, _, _) => list.slice(offsets, 0, list.len(offsets)),
+        BufRaw32(..) | BufDict32(..) | BufRaw64(..) | BufDict64(..) | BufBool(..) => list.slice(g.empty_u64, 0, 0),
+    }
+}
+
 /// Exact byte length of entry `index` (a row index for `VarLayout`, or a
 /// dictionary ID for `DictVarLayout`). Returns `0` for NULL or other layouts.
 pub fn col_var_len(g: ColumnGroup, col: u64, index: u64) -> u64 {
@@ -4249,6 +4279,29 @@ fn eval_single_term_and(term: ColTerm, col: ColBuf, rows: u64, mut mask: Bytes, 
                 }
             },
         },
+        TermCmp(op, target) if op == HAS_BYTES || op == LACKS_BYTES => {
+            let Octets(needle) = view target else {
+                fail("expected a byte pattern")
+            }
+            let BufVar(data, offsets, valid, _) = view col else {
+                fail("expected a plain byte column")
+            }
+            let search = list.prepare_bytes(needle)
+            for r in 0u64 .. rows {
+                if mask[r] == 0 {
+                    continue
+                }
+                let start = offsets[r] + 4
+                let end = offsets[r + 1]
+                if (!list.is_empty(valid) && valid[r] == 0)
+                    || start > end
+                    || option.is_some(list.find_prepared(list.slice(data, start, end), 0, search))
+                        != (op == HAS_BYTES) {
+                    mask[r] = 0
+                    kept -= 1
+                }
+            }
+        },
         TermCmp(op, target) => match col {
             BufRaw32(raw, valid, kind) => match kind {
                 Uint(_) => match target {
@@ -4440,6 +4493,27 @@ fn eval_single_term_and(term: ColTerm, col: ColBuf, rows: u64, mut mask: Bytes, 
                         }
                     }
                 },
+            },
+            BufVar(_, offsets, valid, _) if match target {
+                Octets(v) => list.is_empty(v),
+                Chars(v) => v == "",
+                Missing | Flag(..) | Signed(..) | Unsigned(..) | Real(..) => false,
+            } => {
+                let accept_empty = op_matches(op, 0)
+                let accept_nonempty = op_matches(op, 1)
+                for r in 0u64 .. rows {
+                    let span = offsets[r + 1] - offsets[r]
+                    if mask[r] != 0
+                        && (
+                            (!list.is_empty(valid) && valid[r] == 0)
+                                || span < 4
+                                || (span == 4 && !accept_empty)
+                                || (span > 4 && !accept_nonempty)
+                        ) {
+                        mask[r] = 0
+                        kept -= 1
+                    }
+                }
             },
             parquet.BufDict32(..)
                 | parquet.BufDict64(..)

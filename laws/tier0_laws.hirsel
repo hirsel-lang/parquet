@@ -675,6 +675,14 @@ fn t0c_find_col(names: List[String], target: String) -> u64 {
     fail("column not found")
 }
 
+fn oracle_contains(cell: Cell, needle: Bytes) -> Option[bool] {
+    match cell {
+        Octets(raw) => Some(option.is_some(list.find_bytes(raw, 0, needle))),
+        Chars(text) => Some(option.is_some(list.find_bytes(string.as_bytes(text), 0, needle))),
+        Missing | Flag(..) | Signed(..) | Unsigned(..) | Real(..) => None,
+    }
+}
+
 fn oracle_eval_pred(p: Pred, names: List[String], row: List[Cell]) -> bool {
     match p {
         And(ps) => {
@@ -701,6 +709,8 @@ fn oracle_eval_pred(p: Pred, names: List[String], row: List[Cell]) -> bool {
             let idx = t0c_find_col(names, n)
             !is_missing(row[idx])
         },
+        HasBytes(n, v) => oracle_contains(row[t0c_find_col(names, n)], v) == Some(true),
+        LacksBytes(n, v) => oracle_contains(row[t0c_find_col(names, n)], v) == Some(false),
         Eq(n, v) => {
             let idx = t0c_find_col(names, n)
             match compare(row[idx], v) {
@@ -1091,6 +1101,51 @@ fn check_query_against_oracle(
     if got_pcg != expected_bytes {
         return Error("\(label): fold_column_groups_parallel mismatch")
     }
+    Ok(())
+}
+
+@test
+fn byte_filters_match_unpruned_rows_across_encodings(tasks: Tasks) -> Result[(), String] {
+    let data = build_tier0c_dataset(Zstd(3))?
+    let file = open(data, limits()) ?=> |_| "open"
+    let (names, rows) = load_full_table(data, file)?
+    let filters: List[
+        Pred,
+    ] = [
+        HasBytes("txt_dict", b"-1"),
+        LacksBytes("txt_dict", b"cat-1"),
+        HasBytes("txt_plain", b"-2"),
+        LacksBytes("txt_plain", b"-2"),
+        HasBytes("bin_col", b"\x00"),
+        LacksBytes("bin_col", b""),
+        HasBytes("txt_plain", b""),
+        And([
+            Gt("txt_dict", Chars("")),
+            HasBytes("txt_plain", b"-2"),
+            LacksBytes("bin_col", b"\x00"),
+        ]),
+        Or([IsNull("bin_col"), HasBytes("bin_col", b"B"), LacksBytes("txt_dict", b"-0")]),
+        And([Gt("txt_plain", Octets([])), Lt("id", Signed(120))]),
+        Or([Eq("txt_plain", Chars("")), Le("bin_col", Octets([]))]),
+        Ge("txt_plain", Octets([])),
+        Lt("bin_col", Octets([])),
+    ]
+    for i in 0u64 .. list.len(filters) {
+        check_query_against_oracle(
+            tasks,
+            data,
+            file,
+            names,
+            rows,
+            Query(
+                columns: Some(["id", "txt_dict"]),
+                groups: None,
+                filter: Some(clone(filters[i])),
+            ), "byte filter \(i)",
+        )?
+    }
+    let invalid = Query(columns: None, groups: None, filter: Some(HasBytes("id", b"0")))
+    assert(!result.is_ok(plan(file, invalid)))
     Ok(())
 }
 

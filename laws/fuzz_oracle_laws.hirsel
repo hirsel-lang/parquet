@@ -2414,6 +2414,8 @@ fn fz_oracle_eval(p: Pred, names: List[String], row: List[Cell]) -> bool {
             let idx = find_col_name(names, n)
             !is_missing(row[idx])
         },
+        HasBytes(n, v) => oracle_contains(row[find_col_name(names, n)], v) == Some(true),
+        LacksBytes(n, v) => oracle_contains(row[find_col_name(names, n)], v) == Some(false),
         Eq(n, v) => match compare(row[find_col_name(names, n)], v) {
             Some(o) => o == 0,
             None => false,
