@@ -1569,7 +1569,8 @@ fn fz_gen_cell(mut rng: u64, kind: Kind, nullable: bool, low_card: bool, row: u6
             } else {
                 int.truncate(r)
             }
-            Real(float.widen16_to64(float.from_bits16(bits)))
+            let half: f16 = float.from_bits16(bits)
+            Real(float.widen(half))
         },
         Float => {
             let bits: List[
@@ -1861,7 +1862,7 @@ fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
             let mut vals: List[f16] = list.with_capacity(n)
             for c in cells {
                 if let Real(v) = c {
-                    list.push(mut vals, float.narrow64_to16(v))
+                    list.push(mut vals, float.narrow(v))
                     if col.nullable {
                         list.push(mut valid, 1u8)
                     }

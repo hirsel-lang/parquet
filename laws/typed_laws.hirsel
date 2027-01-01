@@ -271,9 +271,9 @@ type HalfRow: codec + readable + buildable {
 
 @test
 pub fn float16_fields_and_evolution(tasks: Tasks) -> Result[(), String] {
-    let v = float.from_bits16(0xbe00)
-    let tiny = float.from_bits16(1)
-    let zero = float.from_bits16(0x8000)
+    let v: f16 = float.from_bits16(0xbe00)
+    let tiny: f16 = float.from_bits16(1)
+    let zero: f16 = float.from_bits16(0x8000)
     let values: List[
         HalfRow,
     ] = [
@@ -353,6 +353,80 @@ pub fn float16_fields_and_evolution(tasks: Tasks) -> Result[(), String] {
             if !same_values(got, [-1.5f64]) {
                 return Error("joined FLOAT16 value changed")
             }
+        }
+    }
+    Ok(())
+}
+
+type NarrowRow: codec + readable + buildable {
+    brain: bf16,
+    small: f8e4m3,
+    wide: Option[f8e5m2],
+    samples: List[f8e4m3],
+}
+
+type BrainRow: codec + readable + buildable {
+    x: bf16,
+}
+
+type SmallRow: codec + readable + buildable {
+    x: f8e4m3,
+}
+
+type SingleRow: codec + readable + buildable {
+    x: f32,
+}
+
+type HalfOnly: codec + readable + buildable {
+    x: f16,
+}
+
+@test
+pub fn narrow_floats_store_exact_values_and_refuse_rounding() -> Result[(), String] {
+    let low: f8e4m3 = float.from_bits8(0x01)
+    let values: List[
+        NarrowRow,
+    ] = [
+        NarrowRow(brain: -1.5bf16, small: 1.25f8e4m3, wide: None, samples: []),
+        NarrowRow(
+            brain: float.from_bits16(0x0001),
+            small: float.from_bits8(0x80),
+            wide: Some(float.from_bits8(0x7c)),
+            samples: [low, float.from_bits8(0x7f), float.from_bits8(0x7e)],
+        ),
+    ]
+    compare_field_reads(values)?
+    let data = typed_file(clone(values), Zstd(1), 1)
+    let back: List[NarrowRow] = read_typed(data, Exact) ?=> |_| "typed narrow floats"
+    if !same_values(values, back) {
+        return Error("narrow fields changed")
+    }
+    let brains = typed_file::[BrainRow](
+        [BrainRow(x: -1.5bf16), BrainRow(x: float.from_bits16(0x3f81))],
+        Uncompressed,
+        2,
+    )
+    let singles: List[SingleRow] = read_typed(brains, Exact) ?=> |_| "bf16 column"
+    if !same_values(singles, [SingleRow(x: -1.5f32), SingleRow(x: 1.0078125f32)]) {
+        return Error("bf16 did not store its exact 32-bit value")
+    }
+    let smalls = typed_file::[SmallRow]([SmallRow(x: low)], Uncompressed, 1)
+    let halves: List[HalfOnly] = read_typed(smalls, Exact) ?=> |_| "f8e4m3 column"
+    if !same_values(halves, [HalfOnly(x: float.from_bits16(0x1800))]) {
+        return Error("f8e4m3 did not store its exact 16-bit value")
+    }
+    let single = typed_file::[SingleRow](
+        [SingleRow(x: float.from_bits32(0x3f800001))],
+        Uncompressed,
+        1,
+    )
+    let half = typed_file::[HalfOnly]([HalfOnly(x: float.from_bits16(0x3c01))], Uncompressed, 1)
+    for mode in [Exact, Widen, Checked] {
+        let Error(OutOfRange(_)) = read_typed::[BrainRow](single, mode) else {
+            return Error("a 32-bit value was rounded to bf16")
+        }
+        let Error(OutOfRange(_)) = read_typed::[SmallRow](half, mode) else {
+            return Error("a 16-bit value was rounded to f8e4m3")
         }
     }
     Ok(())

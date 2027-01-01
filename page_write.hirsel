@@ -33,7 +33,8 @@ fn value_size(kind: Kind, v: Value) -> u64 {
 }
 
 fn put_float16(mut out: Bytes, word: u32) {
-    list.put_word_le(mut out, float.to_bits16(float.narrow16(float.from_bits32(word))))
+    let half: f16 = float.narrow(float.from_bits32(word))
+    list.put_word_le(mut out, float.to_bits16(half))
 }
 
 fn float_bound32(kind: Kind, word: u32) -> Bytes {
@@ -6711,7 +6712,7 @@ fn write_chunk_input_range(
             let mut words: List[u32] = list.with_capacity(rows - nulls)
             for i in row_lo .. row_hi {
                 if nulls == 0 || valid[i] != 0 {
-                    list.push(mut words, float16_word(vals[i]))
+                    list.push(mut words, float_word(vals[i]))
                 }
             }
             let mask = if nulls == 0 {

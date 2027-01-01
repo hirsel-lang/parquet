@@ -95,6 +95,8 @@ with the UINT_16 logical type.
 | --- | --- | --- | --- | --- |
 | `f16` | `Float16` | `push_f16` | `Float16Col` | FLOAT16 on FIXED_LEN_BYTE_ARRAY(2), little-endian binary16 |
 | `f32` | `Float` | `push_f32` | `Float32Col` | FLOAT |
+| `bf16` | `Float` | `push_f32` | `Float32Col` | FLOAT |
+| `f8e4m3`, `f8e5m2` | `Float16` | `push_f16` | `Float16Col` | FLOAT16 |
 | `f64` | `Double` | `push_f64` | `Float64Col` | DOUBLE |
 
 The parallel row writer has the same calls with an `_parallel` suffix.
@@ -102,6 +104,11 @@ The parallel row writer has the same calls with an `_parallel` suffix.
 each value exactly to `f32` bits in `Fixed32Layout` or `Dict32Layout`.
 The two-byte representation is used for pages, dictionary entries and
 statistics. Hirsel canonicalizes all binary16 NaNs to `0x7e00`.
+
+Parquet has no `bf16` or 8-bit float type, so a `bf16` field stores its exact
+`f32` value and an 8-bit float field its exact `f16` value. Reading such a
+column back checks each value and returns `OutOfRange` instead of rounding, in
+every mode.
 
 ### Bounded files
 

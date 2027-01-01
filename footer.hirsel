@@ -928,7 +928,8 @@ fn stat_cell(kind: Kind, raw: Bytes) -> Option[Cell] {
             None
         },
         Float16 => if n == 2 {
-            let x = float.widen16_to64(float.from_bits16(list.word_le(raw, 0)))
+            let half: f16 = float.from_bits16(list.word_le(raw, 0))
+            let x: f64 = float.widen(half)
             if std.float.is_nan(x) {
                 None
             } else {

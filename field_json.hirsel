@@ -95,7 +95,16 @@ fn json_field[T: readable](x: T, depth: u64, mut out: std.json.Builder) -> Resul
         return Ok(())
     }
     for s in structure.scalar::[T, f16]() {
-        return json_float(mut out, float.widen16_to64(s.get(x)))
+        return json_float(mut out, float.widen(s.get(x)))
+    }
+    for s in structure.scalar::[T, bf16]() {
+        return json_float(mut out, float.widen(s.get(x)))
+    }
+    for s in structure.scalar::[T, f8e4m3]() {
+        return json_float(mut out, float.widen(s.get(x)))
+    }
+    for s in structure.scalar::[T, f8e5m2]() {
+        return json_float(mut out, float.widen(s.get(x)))
     }
     for s in structure.scalar::[T, f32]() {
         return json_float(mut out, float.widen(s.get(x)))

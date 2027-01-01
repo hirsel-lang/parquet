@@ -1248,7 +1248,7 @@ fn build_tier0c_dataset(comp: Compression) -> Result[Bytes, String] {
         } else if i % 15 == 4 {
             push_f32(mut w, 0.0f32)
         } else {
-            let fv: f32 = float.narrow(float.from_int(i % 41) - 20.0 + 0.25)
+            let fv: f32 = float.narrow(float.from_int(i % 41) - 20.0f64 + 0.25)
             push_f32(mut w, fv)
         }
 

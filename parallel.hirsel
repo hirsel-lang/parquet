@@ -1844,7 +1844,7 @@ pub fn push_f16_parallel(mut w: ParallelWriter, v: f16) {
             if kind != Float16 {
                 fail("push_f16 requires FLOAT16")
             }
-            col_push_32(mut w.cols[idx], nullable, float16_word(v))
+            col_push_32(mut w.cols[idx], nullable, float_word(v))
             advance_cursor_parallel(mut w, 4)
         },
     }
@@ -1949,7 +1949,7 @@ pub fn push_cells_parallel(mut w: ParallelWriter, cells: List[Cell]) {
             Signed(x) => push_i64_parallel(mut w, x),
             Unsigned(x) => push_u64_parallel(mut w, x),
             Real(x) => match w.columns[w.cursor].kind {
-                Float16 => push_f16_parallel(mut w, result.unwrap(field_float16(x, ""))),
+                Float16 => push_f16_parallel(mut w, result.unwrap(field_float(x, ""))),
                 Float => push_f32_parallel(mut w, float.narrow(x)),
                 parquet.Bool
                     | parquet.Int(..)

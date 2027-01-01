@@ -507,8 +507,8 @@ pub fn push_u64(mut w: Writer, v: u64) {
     advance_cursor(mut w, size)
 }
 
-fn float16_word(v: f16) -> u32 {
-    float.to_bits32(float.widen16(v))
+fn float_word[F: float](v: F) -> u32 {
+    float.to_bits32(float.widen(v))
 }
 
 pub fn push_f16(mut w: Writer, v: f16) {
@@ -518,7 +518,7 @@ pub fn push_f16(mut w: Writer, v: f16) {
     if kind != Float16 {
         fail("push_f16 requires FLOAT16")
     }
-    col_push_32(mut w.cols[idx], nullable, float16_word(v))
+    col_push_32(mut w.cols[idx], nullable, float_word(v))
     advance_cursor(mut w, 4)
 }
 
@@ -1333,7 +1333,7 @@ fn cell_charge(col: Column, c: Cell) -> Result[u64, Fault] {
         },
         (Micros, Signed(_)) | (Double, Real(_)) => 8u64,
         (Float16, Real(x)) => {
-            let _ = field_float16(x, col.name)?
+            let _: f16 = field_float(x, col.name)?
             4u64
         },
         (Float, Real(_)) => 4u64,

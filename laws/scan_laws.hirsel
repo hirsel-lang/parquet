@@ -986,7 +986,7 @@ fn top_file(shift: u64, kind: Kind) -> Result[Bytes, String] {
         push_i64(mut w, int.narrow(row))
         match top_key(shift, row) {
             None => push_null(mut w),
-            Some(x) if kind == Float16 => push_f16(mut w, float.narrow64_to16(x)),
+            Some(x) if kind == Float16 => push_f16(mut w, float.narrow(x)),
             Some(x) => push_f64(mut w, x),
         }
     }

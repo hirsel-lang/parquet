@@ -75,7 +75,7 @@ fn build_all_types_row_bytes(
         if i % 8 == 0 {
             push_null(mut w)
         } else {
-            let vf32: f32 = float.narrow(float.from_int(i % 97) + 0.25)
+            let vf32: f32 = float.narrow(float.from_int(i % 97) + 0.25f64)
             push_f32(mut w, vf32)
         }
         if i % 4 == 0 {
@@ -204,7 +204,7 @@ fn build_all_types_columns_slice(start: u64, end: u64) -> List[ColumnInput] {
             list.push(mut f32_vals, 0.0f32)
             list.push(mut f32_v, 0u8)
         } else {
-            let vf32: f32 = float.narrow(float.from_int(i % 97) + 0.25)
+            let vf32: f32 = float.narrow(float.from_int(i % 97) + 0.25f64)
             list.push(mut f32_vals, vf32)
             list.push(mut f32_v, 1u8)
         }
@@ -409,7 +409,7 @@ pub fn columnar_write_high_cardinality_plain_and_empty_bit_identical(
     for i in 0u64 .. total {
         let id = i * 7 + 1
         let vi32: i32 = int.truncate(i * 19) - 5000i32
-        let vf32: f32 = float.narrow(float.from_int(i) * 0.5 + 0.125)
+        let vf32: f32 = float.narrow(float.from_int(i) * 0.5f64 + 0.125)
         let vf64: f64 = float.from_int(i) * 1.25 + 0.5
         push_u64(mut w, id)
         push_i64(mut w, int.widen(vi32))

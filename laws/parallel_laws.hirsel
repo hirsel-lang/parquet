@@ -60,7 +60,7 @@ fn make_par_row(i: u64) -> ParRow {
         note,
         ts,
         score,
-        half: float.narrow64_to16(score),
+        half: float.narrow(score),
     )
 }
 

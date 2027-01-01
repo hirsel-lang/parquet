@@ -1594,7 +1594,7 @@ fn k5_write_batches_via_writer(
                     Signed(v) => push_i64(mut w, v),
                     Unsigned(v) => push_u64(mut w, v),
                     Real(v) => match k {
-                        Float16 => push_f16(mut w, float.narrow64_to16(v)),
+                        Float16 => push_f16(mut w, float.narrow(v)),
                         Float => push_f32(mut w, float.narrow(v)),
                         parquet.Bool
                             | parquet.Int(..)

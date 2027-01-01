@@ -3103,8 +3103,8 @@ fn append_dict_words(
             return Error(corrupt("FLOAT16 dictionary length"))
         }
         for i in 0u64 .. count {
-            let x = float.from_bits16(list.word_le(body, i * 2))
-            list.push(mut dict, int.widen(float16_word(x)))
+            let x: f16 = float.from_bits16(list.word_le(body, i * 2))
+            list.push(mut dict, int.widen(float_word(x)))
         }
         return Ok(())
     }
@@ -3524,12 +3524,12 @@ fn expand_float16(
         for i in 0u64 .. count {
             let lo: u16 = int.widen(page[offset + i])
             let hi: u16 = int.widen(page[offset + count + i])
-            list.put_word_le(mut out, float16_word(float.from_bits16(lo | (hi << 8))))
+            list.put_word_le(mut out, float_word::[f16](float.from_bits16(lo | (hi << 8))))
         }
     } else {
         for i in 0u64 .. count {
-            let x = float.from_bits16(list.word_le(page, offset + i * 2))
-            list.put_word_le(mut out, float16_word(x))
+            let x: f16 = float.from_bits16(list.word_le(page, offset + i * 2))
+            list.put_word_le(mut out, float_word(x))
         }
     }
     Ok(())

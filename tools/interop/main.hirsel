@@ -151,7 +151,7 @@ fn shipment(i: u64) -> Shipment {
     }
     Shipment(
         id: 0xffffffffffffffffu64 - i,
-        weight: float.narrow(0.5 + float.from_int(k)),
+        weight: float.narrow(0.5f64 + float.from_int(k)),
         label: "ship-\(i)",
         note: if i % 4 == 0 {
             None

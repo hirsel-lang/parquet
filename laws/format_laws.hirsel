@@ -1013,8 +1013,8 @@ pub fn floating_filters_equal_full_scan() -> Result[(), String] {
     ]
     let mut input: List[FloatFields] = list.new()
     for x in values {
-        let half = match x {
-            Some(v) => Some(float.narrow64_to16(v)),
+        let half: Option[f16] = match x {
+            Some(v) => Some(float.narrow(v)),
             None => None
         }
         let single = match x {

@@ -577,7 +577,7 @@ pub fn direct_typed_integer_writers_match_row_oracle_and_stats() -> Result[(), S
             list.push(mut f32_vals, float.from_bits32(0x00000000u32))
             list.push(mut f32_v, 1u8)
         } else {
-            list.push(mut f32_vals, float.narrow(float.from_int(i % 200) - 100.0))
+            list.push(mut f32_vals, float.narrow(float.from_int(i % 200) - 100.0f64))
             list.push(mut f32_v, 1u8)
         }
     }
@@ -829,8 +829,8 @@ pub fn float16_wire_roundtrip_all_patterns(tasks: Tasks) -> Result[(), String] {
     let mut w = writer(clone(columns), Uncompressed, n) ?=> |_| "writer"
     let palette: List[u16] = [0, 0x8000, 0x7e00, 0x3c00]
     for i in 0u64 .. n {
-        let v = float.from_bits16(int.narrow(i))
-        let d = float.from_bits16(palette[i % 4])
+        let v: f16 = float.from_bits16(int.narrow(i))
+        let d: f16 = float.from_bits16(palette[i % 4])
         list.push(mut plain, v)
         list.push(mut dict, d)
         push_f16(mut w, v)
@@ -916,7 +916,8 @@ pub fn float16_wire_roundtrip_all_patterns(tasks: Tasks) -> Result[(), String] {
         } else {
             bits
         }
-        if float.to_bits16(float.narrow64_to16(x)) != expected
+        let half: f16 = float.narrow(x)
+        if float.to_bits16(half) != expected
             || !same_cell(rows.columns[1][i], expected_dict[i % 4]) {
             return Error("FLOAT16 read at \(i)")
         }

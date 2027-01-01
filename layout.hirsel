@@ -138,7 +138,7 @@ fn display_for(
 }
 
 fn scalar_opcode(op: u8) -> bool {
-    op <= 13 || op == 22
+    op <= 13 || (op >= 22 && op <= 25)
 }
 
 fn scalar_kind(op: u8) -> (Kind, String) {
@@ -157,8 +157,19 @@ fn scalar_kind(op: u8) -> (Kind, String) {
         10 => (Int(64), "signed"),
         11 => (Float, "float"),
         12 => (Double, "float"),
-        22 => (Float16, "float"),
+        22 | 24 | 25 => (Float16, "float"),
+        23 => (Float, "float"),
         _ => fail("expected a scalar codec opcode"),
+    }
+}
+
+fn take_narrow(op: u8, raw: Bytes, mut pos: u64) -> Result[f32, Fault] {
+    match op {
+        22 => Ok(float.widen(std.codec.take_f16(raw, mut pos) ?=> |_| bad())),
+        23 => Ok(float.widen(std.codec.take_bf16(raw, mut pos) ?=> |_| bad())),
+        24 => Ok(float.widen(std.codec.take_f8e4m3(raw, mut pos) ?=> |_| bad())),
+        25 => Ok(float.widen(std.codec.take_f8e5m2(raw, mut pos) ?=> |_| bad())),
+        _ => Error(bad()),
     }
 }
 
@@ -182,7 +193,7 @@ fn atom(op: u8, raw: Bytes, mut pos: u64) -> Result[Cell, Fault] {
         11 => Real(float.widen(std.codec.take_f32(raw, mut pos) ?=> |_| bad())),
         12 => Real(std.codec.take_f64(raw, mut pos) ?=> |_| bad()),
         13 => Chars(std.codec.take_string(raw, mut pos) ?=> |_| bad()),
-        22 => Real(float.widen16_to64(std.codec.take_f16(raw, mut pos) ?=> |_| bad())),
+        22 | 23 | 24 | 25 => Real(float.widen(take_narrow(op, raw, mut pos)?)),
         _ => return Error(bad()),
     }
     Ok(take cell)
@@ -956,7 +967,7 @@ pub fn push_cells(mut w: Writer, cells: List[Cell]) {
             Signed(x) => push_i64(mut w, x),
             Unsigned(x) => push_u64(mut w, x),
             Real(x) => if next_kind(w) == Float16 {
-                push_f16(mut w, result.unwrap(field_float16(x, "")))
+                push_f16(mut w, result.unwrap(field_float(x, "")))
             } else if next_kind(w) == Float {
                 push_f32(mut w, float.narrow(x))
             } else {
@@ -1181,13 +1192,13 @@ fn fast_shred_columns(
                 col_push_32(mut cols[f.col], f.nullable, int.widen(v))
                 added_bytes += 4
             },
-            22 => {
-                let v = std.codec.take_f16(raw, mut pos) ?=> |_| Decode
+            22 | 23 | 24 | 25 => {
+                let v = take_narrow(f.op, raw, mut pos)?
                 if f.to_double {
-                    col_push_64(mut cols[f.col], f.nullable, float.to_bits64(float.widen16_to64(v)))
+                    col_push_64(mut cols[f.col], f.nullable, float.to_bits64(float.widen(v)))
                     added_bytes += 8
                 } else {
-                    col_push_32(mut cols[f.col], f.nullable, float16_word(v))
+                    col_push_32(mut cols[f.col], f.nullable, float.to_bits32(v))
                     added_bytes += 4
                 }
             },
