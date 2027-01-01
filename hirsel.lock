@@ -24,6 +24,13 @@ pkg_v1.Lock(
             ),
             edges: ["std@1"],
         )),
+        ("local/parquet_interop@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "tools/interop",
+            ),
+            edges: ["hirsel.ai/parquet@3", "std@1"],
+        )),
         ("local/parquet_scan@1", LockRow(
             kind: Member(
                 version: "1.0.0",

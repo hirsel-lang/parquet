@@ -1,5 +1,4 @@
-// Interoperability fixtures, through the packed library as a dependent sees
-// it. Writes Hirsel-made files for PyArrow and DuckDB to check, and reads the
+// Interoperability fixtures. Writes Hirsel-made files for PyArrow and DuckDB to check, and reads the
 // files they made (listed in foreign/list.txt) into dumps verify.py compares
 // with their own reading. Text and bytes in dumps are base64, integers decimal
 // strings and floats their IEEE bits, so a dump is exact.
@@ -249,6 +248,15 @@ fn kind_name(k: Option[parquet.Kind]) -> String {
     }
 }
 
+fn stored_name(f: parquet.Field) -> String {
+    let kind = kind_name(f.kind)
+    match f.unit {
+        Plain => take kind,
+        Days => "\(kind) days",
+        Decimal(scale) => "\(kind) scale \(scale)",
+    }
+}
+
 fn opt_cell[T](x: Option[T], f: scoped fn(T) -> parquet.Cell) -> parquet.Cell {
     match x {
         None => Missing,
@@ -268,7 +276,7 @@ fn dump(data: Bytes) -> Result[String, parquet.Fault] {
         }
         string.push(mut out, "[")
         push_b64(mut out, string.as_bytes(f.fields[i].name))
-        string.push(mut out, ",\"\(kind_name(f.fields[i].kind))\",\(f.fields[i].nullable)]")
+        string.push(mut out, ",\"\(stored_name(f.fields[i]))\",\(f.fields[i].nullable)]")
     }
     string.push(mut out, "],\"rows\":[")
     let all = parquet.plan(f, parquet.everything())?

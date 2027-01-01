@@ -1,5 +1,5 @@
 pkg_v1.Workspace(
-    members: ["tools/scan"],
+    members: ["tools/interop", "tools/scan"],
     root_package: Some(Package(
         name: "hirsel.ai/parquet",
         version: "3.0.0",

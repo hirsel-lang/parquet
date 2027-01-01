@@ -123,14 +123,10 @@ jobs:
         run: |
           mkdir interop-out
           python -I tools/interop/verify.py generate interop-out
-      - name: Write the Hirsel fixtures and dump the foreign files with the packed library
+      - name: Write the Hirsel fixtures and dump the foreign files
         run: |
-          cp -r tools/interop "$RUNNER_TEMP/interop"
-          cd "$RUNNER_TEMP/interop"
-          hirsel pack "$GITHUB_WORKSPACE" --package-store "${{ steps.store.outputs.path }}" --frozen -o parquet.hpkg
-          hirsel add parquet.hpkg --allow Tasks --package-store "${{ steps.store.outputs.path }}"
-          hirsel build . --package-store "${{ steps.store.outputs.path }}" --frozen --set build.root_limit=1073741824 --dir "$GITHUB_WORKSPACE/interop-out" -o emit
-          ./emit
+          hirsel build tools/interop --package-store "${{ steps.store.outputs.path }}" --frozen --set build.root_limit=1073741824 --dir "$GITHUB_WORKSPACE/interop-out" -o "$RUNNER_TEMP/emit"
+          "$RUNNER_TEMP/emit"
       - name: Check both directions against DuckDB and PyArrow
         run: python -I tools/interop/verify.py check interop-out
       - uses: actions/upload-artifact@v4

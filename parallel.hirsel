@@ -2300,6 +2300,7 @@ type ReadMeta: shareable + cross {
     col_kind_bits: Bytes,
     col_nullable: Bytes,
     col_physical: Bytes,
+    col_units: List[Unit],
     has_filter: bool,
     pred_bytes: Bytes,
     field_flat: bool,
@@ -2370,6 +2371,7 @@ fn build_read_meta_untyped(f: File, p: Plan, l: Limits) -> Result[ReadMeta, Faul
     let mut col_kind_bits: Bytes = list.with_capacity(decode_count)
     let mut col_nullable: Bytes = list.with_capacity(decode_count)
     let mut col_physical: Bytes = list.with_capacity(decode_count)
+    let mut col_units: List[Unit] = list.with_capacity(decode_count)
     let mut names: List[String] = list.with_capacity(decode_count)
     for i in p.decode {
         let kind = readable(f, i)?
@@ -2389,6 +2391,7 @@ fn build_read_meta_untyped(f: File, p: Plan, l: Limits) -> Result[ReadMeta, Faul
             },
         )
         list.push(mut col_physical, field.physical)
+        list.push(mut col_units, field.unit)
         list.push(mut names, clone(field.name))
     }
     let mut has_filter = false
@@ -2408,6 +2411,7 @@ fn build_read_meta_untyped(f: File, p: Plan, l: Limits) -> Result[ReadMeta, Faul
         col_kind_bits: take col_kind_bits,
         col_nullable: take col_nullable,
         col_physical: take col_physical,
+        col_units: take col_units,
         has_filter,
         pred_bytes: take pred_bytes,
         field_flat: false,
@@ -2453,6 +2457,7 @@ fn unpack_read_meta(m: ReadMeta) -> UnpackedReadMeta {
             Field(
                 name: take name,
                 kind: Some(k),
+                unit: m.col_units[i],
                 nullable: nul,
                 physical: m.col_physical[i],
                 why: string.new(),

@@ -150,6 +150,13 @@ fn bind_kind(field: Field, leaf: Leaf, mode: Evolution) -> Result[Kind, Fault] {
     let Some(kind) = field.kind else {
         return Error(Incompatible("\(leaf.path): \(field.why)"))
     }
+    if let Decimal(scale) = field.unit {
+        if scale != 0 {
+            return Error(Incompatible(
+                "\(leaf.path): Decimal with \(scale) fraction digits into \(kind_text(leaf.kind))",
+            ))
+        }
+    }
     if kind != leaf.kind {
         let shown = "\(leaf.path): \(kind_text(kind)) into \(kind_text(leaf.kind))"
         if widens(kind, leaf.kind) {

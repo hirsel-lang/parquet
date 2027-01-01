@@ -10,6 +10,7 @@ SUITE/data into SUITE/expected, for laws/data_laws.hirsel.
 
 import base64
 import datetime as dt
+import decimal
 import json
 import math
 import struct
@@ -400,7 +401,10 @@ FOREIGN_SCHEMA = pa.schema([
     pa.field("at", pa.timestamp("us", tz="UTC"), nullable=False),
     pa.field("big", pa.int64(), nullable=False),
     pa.field("word", pa.uint32()),
+    pa.field("day", pa.date32()),
+    pa.field("cost", pa.decimal128(15, 2)),
 ])
+UNTYPED = 2  # The last columns have no field in the typed Foreign record.
 ROWS = 1000
 GROUP = 300
 
@@ -423,18 +427,24 @@ def foreign_table():
         "big": [-(2**63) if i == 1 else (2**63 - 1 if i == 2 else i * -1000000007)
                 for i in range(ROWS)],
         "word": [None if i % 6 == 5 else (2**32 - 1 - i) for i in range(ROWS)],
+        "day": [None if i % 9 == 4 else EPOCH.date() + dt.timedelta(days=i * 31 - 9000)
+                for i in range(ROWS)],
+        "cost": [None if i % 8 == 6 else decimal.Decimal(i * 7919 - 3_000_000).scaleb(-2)
+                 for i in range(ROWS)],
     }
     return pa.table(columns, schema=FOREIGN_SCHEMA)
 
 
 def foreign_variants():
-    yield "arrow-no-stats", dict(compression="NONE", write_statistics=False, row_group_size=GROUP)
+    yield "arrow-no-stats", dict(
+        compression="NONE", write_statistics=False, row_group_size=GROUP, store_decimal_as_integer=True)
     for compression in ("NONE", "SNAPPY", "GZIP", "ZSTD"):
         for version in ("1.0", "2.0"):
             for dictionary in (True, False):
                 name = f"arrow-{compression.lower()}-v{version[0]}-{'dict' if dictionary else 'plain'}"
                 yield name, dict(compression=compression, data_page_version=version,
                                  use_dictionary=dictionary, row_group_size=GROUP,
+                                 store_decimal_as_integer=True,
                                  data_page_size=2048, write_statistics=True)
 
 
@@ -447,7 +457,8 @@ def generate(root):
         pq.write_table(table, out / f"{name}.parquet", **options)
         names.append(f"{name}.parquet")
     # PyArrow gives the chunks of an empty group no page and offset zero.
-    with pq.ParquetWriter(out / "arrow-empty-group.parquet", table.schema, use_dictionary=False) as writer:
+    with pq.ParquetWriter(out / "arrow-empty-group.parquet", table.schema, use_dictionary=False,
+                          store_decimal_as_integer=True) as writer:
         for part in (table[:GROUP], table[:0], table[GROUP:]):
             writer.write_table(part)
     names.append("arrow-empty-group.parquet")
@@ -487,12 +498,14 @@ def micros(value):
 def as_cells(row):
     out = dict(row)
     out["at"] = micros(row["at"])
+    out["day"] = None if row["day"] is None else (row["day"] - EPOCH.date()).days
+    out["cost"] = None if row["cost"] is None else int(row["cost"].scaleb(2))
     return [out[name] for name in FOREIGN_SCHEMA.names]
 
 
 KINDS = {"id": "uint64", "small": "int16", "tiny": "uint8", "ratio": "float", "score": "double",
          "name": "text", "blob": "blob", "flag": "bool", "at": "micros", "big": "int64",
-         "word": "uint32"}
+         "word": "uint32", "day": "int32 days", "cost": "int64 scale 2"}
 
 
 REQUIRED_IN_FOREIGN = ("id", "tiny", "score", "at", "big")
@@ -525,7 +538,7 @@ def check_foreign(root):
         assert dump["mode"] == ("checked" if loosened else "widen"), (name, dump["mode"])
         assert len(dump["typed"]) == ROWS, name
         for index, (got, want) in enumerate(zip(dump["typed"], rows, strict=True)):
-            for column, (g, w) in enumerate(zip(got, want, strict=True)):
+            for column, (g, w) in enumerate(zip(got, want[:-UNTYPED], strict=True)):
                 assert_value(undump(g), w, (name, "typed", index, FOREIGN_SCHEMA.names[column]))
         # id >= 500: ids are 0..999 in order, so the groups whose statistics
         # put them wholly below 500 are skipped and never fetched.
@@ -596,6 +609,7 @@ def check(root):
 FLAT_PHYSICAL = {"BOOLEAN", "INT32", "INT64", "FLOAT", "DOUBLE", "BYTE_ARRAY"}
 FLAT_CONVERTED = {"NONE", "UTF8", "JSON", "ENUM", "TIMESTAMP_MICROS",
                   *(f"{sign}INT_{bits}" for sign in ("", "U") for bits in (8, 16, 32, 64))}
+UNITS = {("INT32", "DATE"), ("INT32", "DECIMAL"), ("INT64", "DECIMAL")}
 # PyArrow 22 ends the column at the first empty page. data/empty_data_pages.md gives the values.
 DESCRIBED = {name: "int64\ti1\ti2\ti3\n"
              for name in ("empty_data_pages_v1.parquet", "empty_data_pages_v2.parquet")}
@@ -617,6 +631,10 @@ def cell_text(value):
             return "b" + value.hex()
         case dt.datetime():
             return f"i{micros(value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc))}"
+        case dt.date():
+            return f"i{(value - EPOCH.date()).days}"
+        case decimal.Decimal():
+            return f"i{int(value.scaleb(-value.as_tuple().exponent))}"
     raise AssertionError(type(value))
 
 
@@ -637,7 +655,8 @@ def corpus(suite):
                 column = parquet.metadata.schema.column(index)
                 if (column.max_repetition_level or "." in column.path
                         or column.physical_type not in FLAT_PHYSICAL
-                        or column.converted_type not in FLAT_CONVERTED):
+                        or column.converted_type not in FLAT_CONVERTED
+                        and (column.physical_type, column.converted_type) not in UNITS):
                     continue
                 try:
                     cells = parquet.read(columns=[column.path]).column(0).to_pylist()

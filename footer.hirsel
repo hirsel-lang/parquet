@@ -67,12 +67,18 @@ pub type Cell: send =
     | Chars(String)
     | Octets(Bytes)
 
+/// What the integers of a column count. `Days` are since 1970-01-01. `Decimal(scale)` counts
+/// units of 10^-scale, so 12.34 at scale 2 reads as 1234. `Plain` is every other column.
+pub type Unit: key = Plain | Days | Decimal(u8)
+
 /// A leaf column of a file. `kind` is None for a type this reader does not
-/// map (INT96, FIXED_LEN_BYTE_ARRAY, DECIMAL, DATE, non-UTC or non-microsecond
-/// timestamps); such a column can be listed but not read.
+/// map (INT96, FIXED_LEN_BYTE_ARRAY, DECIMAL stored as bytes, non-UTC or non-microsecond
+/// timestamps); such a column can be listed but not read. A DATE or DECIMAL column has the
+/// `Int` kind of its stored integers.
 pub type Field: send {
     name: String,
     kind: Option[Kind],
+    unit: Unit,
     nullable: bool,
     physical: u8,
     why: String,
@@ -234,6 +240,7 @@ type Element {
     repetition: u64,
     children: u64,
     converted: Option[u64],
+    scale: u64,
     logical: Logical,
 }
 
@@ -242,6 +249,8 @@ type Logical: key =
     | LString
     | LInteger(u8, bool)
     | LTimestamp(bool, u64)
+    | LDate
+    | LDecimal(u64)
     | LJson
     | LEnum
     | LOther
@@ -266,6 +275,26 @@ fn parse_logical(b: Bytes, mut at: u64) -> Result[Logical, Fault] {
             4 => {
                 skip(b, mut at, kind, false, 1)?
                 out = LEnum
+            },
+            5 => {
+                let mut inner = 0i64
+                let mut scale = 0u64
+                loop {
+                    let (field, t) = read_field(b, mut at, mut inner)?
+                    if t == T_STOP {
+                        break
+                    }
+                    if field == 1 && t == T_I32 {
+                        scale = read_count(b, mut at)?
+                    } else {
+                        skip(b, mut at, t, false, 2)?
+                    }
+                }
+                out = LDecimal(scale)
+            },
+            6 => {
+                skip(b, mut at, kind, false, 1)?
+                out = LDate
             },
             12 => {
                 skip(b, mut at, kind, false, 1)?
@@ -337,6 +366,7 @@ fn parse_element(b: Bytes, mut at: u64) -> Result[Element, Fault] {
         repetition: 0,
         children: 0,
         converted: None,
+        scale: 0,
         logical: NoLogical,
     )
     loop {
@@ -360,6 +390,9 @@ fn parse_element(b: Bytes, mut at: u64) -> Result[Element, Fault] {
             6 if kind == T_I32 => {
                 e.converted = Some(read_count(b, mut at)?)
             },
+            7 if kind == T_I32 => {
+                e.scale = read_count(b, mut at)?
+            },
             10 if kind == T_STRUCT => {
                 e.logical = parse_logical(b, mut at)?
             },
@@ -369,8 +402,59 @@ fn parse_element(b: Bytes, mut at: u64) -> Result[Element, Fault] {
     Ok(take e)
 }
 
+// What an INT32 or INT64 leaf counts. The older converted type has its scale in the element.
+fn leaf_unit(e: Element) -> Result[Unit, String] {
+    if e.physical != Some(1) && e.physical != Some(2) {
+        return Ok(Plain)
+    }
+    match e.logical {
+        LDate => date_unit(e),
+        LDecimal(scale) => decimal_unit(e, scale),
+        NoLogical => if e.converted == Some(5) {
+            decimal_unit(e, e.scale)
+        } else if e.converted == Some(6) {
+            date_unit(e)
+        } else {
+            Ok(Plain)
+        },
+        parquet.LString
+            | parquet.LInteger(..)
+            | parquet.LTimestamp(..)
+            | parquet.LJson
+            | parquet.LEnum
+            | parquet.LOther => Ok(Plain),
+    }
+}
+
+fn date_unit(e: Element) -> Result[Unit, String] {
+    if e.physical == Some(1) {
+        Ok(Days)
+    } else {
+        Error("date does not match its physical type")
+    }
+}
+
+fn decimal_unit(e: Element, scale: u64) -> Result[Unit, String] {
+    let digits = if e.physical == Some(1) {
+        9u64
+    } else {
+        18
+    }
+    if scale > digits {
+        return Error("decimal scale does not match its physical type")
+    }
+    Ok(Decimal(int.narrow(scale)))
+}
+
 // Maps a leaf's physical, converted and logical types to a Kind, or the reason it is unmapped.
 fn leaf_kind(e: Element) -> Result[Kind, String] {
+    if leaf_unit(e)? != Plain {
+        return if e.physical == Some(2) {
+            Ok(Int(64))
+        } else {
+            Ok(Int(32))
+        }
+    }
     let Some(physical) = e.physical else {
         return Error("group column")
     }
@@ -433,6 +517,8 @@ fn leaf_kind(e: Element) -> Result[Kind, String] {
                     }
                 },
                 parquet.LString
+                    | parquet.LDate
+                    | parquet.LDecimal(..)
                     | parquet.LJson
                     | parquet.LEnum
                     | parquet.LOther => Error("annotated integer type"),
@@ -461,6 +547,8 @@ fn leaf_kind(e: Element) -> Result[Kind, String] {
             },
             parquet.LInteger(..)
                 | parquet.LTimestamp(..)
+                | parquet.LDate
+                | parquet.LDecimal(..)
                 | parquet.LOther => Error("annotated BYTE_ARRAY"),
         },
         3 => Error("INT96"),
@@ -1026,6 +1114,7 @@ fn parse_footer(size: u64, footer_at: u64, meta: Bytes, l: Limits) -> Result[Fil
             Field(
                 name: clone(raw.elements[leaf.nodes[0]].name),
                 kind,
+                unit: result.unwrap_or(leaf_unit(e), Plain),
                 nullable: e.repetition == 1,
                 physical: int.narrow(option.unwrap(e.physical)),
                 why: take why,

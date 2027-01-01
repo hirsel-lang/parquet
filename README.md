@@ -132,10 +132,17 @@ inputs.
 The reader handles PLAIN, dictionary, RLE and bit-packed data in V1 and V2
 pages, compressed with nothing, Snappy, gzip or Zstandard. Page checksums are
 not verified. It refuses INT96, fixed-length byte arrays, the DELTA,
-BYTE_STREAM_SPLIT and ALP encodings, decimals, dates, non-UTC or non-microsecond
-timestamps, and nested repetition with `Unsupported` on selection. Flat
-siblings remain readable across an unselected nested subtree. Schema paths
-are limited to 64 components.
+BYTE_STREAM_SPLIT and ALP encodings, decimals stored as bytes, non-UTC or
+non-microsecond timestamps, and nested repetition with `Unsupported` on
+selection. Flat siblings remain readable across an unselected nested subtree.
+Schema paths are limited to 64 components.
+
+A DATE column and a DECIMAL column stored as INT32 or INT64 read as their
+stored integers, and so do their statistics and filter bounds. `Field.unit`
+says what they count: `Days` since 1970-01-01, or `Decimal(scale)` for units of
+10^-scale, where 12.34 at scale 2 is 1234. A typed read binds a date to any
+integer field that holds 32 signed bits. It refuses a decimal with fraction
+digits as `Incompatible`, because the field could not show the scale.
 
 The filter is a `Pred`: comparisons, `IsNull`, `NotNull`, `And` and `Or`.
 Both `Chars` and `Octets` compare with `Text` and `Blob` columns in unsigned
