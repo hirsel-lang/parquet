@@ -176,18 +176,20 @@ footer through `open_staged` and returns the file metadata and bytes read.
 To execute one query across immutable files, call
 `scan_files_parallel(tasks, workers, files, query, limits, context, open_file, load, fold, merge)`.
 
-- `context()` runs on the calling unit, once for itself and once for each row
-  group. Its result moves to the worker that takes the group and is the `ctx`
-  of the other callbacks. It holds whatever they need, such as a directory and
+- `context()` runs on the calling unit, once for each file and once for each row
+  group. Its result moves to the worker that takes the file or group and is the
+  `ctx` of the other callbacks. It holds whatever they need, such as a directory and
   the file names in the order you chose. It may hold a `Client`, so a fold can
   send its rows on instead of returning them to `merge`.
 - `open_file(ctx, i)` returns a handle on file `i`, counted from zero, and its
-  byte length. The calling unit opens each file to read its footer, and a worker opens it again for each row group it reads.
+  byte length. The workers first open every file to read its footer, so a file
+  that cannot be read or does not fit fails the scan before anything is merged.
+  Then a worker opens it again for each row group it reads.
 - `load(mut handle, offset, length, mut out)` appends exactly `length` bytes.
   The buffer has that much spare capacity. Short reads fail with
   `MissingRange` unless the callback reports its own error first. Every worker
   runs `open_file` and `load`, several at once.
-- The scanner checks projected names and logical kinds across files. It
+- The scanner checks projected names, logical kinds and units across files. It
   skips groups using their statistics. For the rest, a worker loads and decodes
   projected and predicate chunks a few pages at a time, the predicate columns
   first, and skips the other columns' pages when none of their rows pass.
@@ -196,6 +198,9 @@ To execute one query across immutable files, call
   `step(group)` with a few pages of rows at a time, in order, and leaves out
   stretches without a selected row. A group that has none still gets its fold.
   `rows_group_index(rows)` is the row group's index in its file.
+  `rows_stats(rows, col)` has the null count and the bounds that the footer
+  gives for a projected column, so a fold that needs no more can skip
+  `each_rows` and nothing is loaded.
 - Each `group` has all projected columns together, in projection order, for
   the same rows. `col_cell(group, col, row)` reads one owned cell at a
   physical row, counted from the first one of this `group`.
@@ -208,7 +213,8 @@ To execute one query across immutable files, call
 
 Each worker folds one group and has the next one waiting, and at most three
 groups per worker are started or waiting to merge. A waiting group costs only
-its plan and a finished one only its partial result. Set the root memory limit
+its plan and a finished one only its partial result. The plans of all files stay
+in memory for the whole scan. Set the root memory limit
 for a few decoded pages of every column per worker, those partials, your
 context and your own accumulator.
 `ScanStats` gives the admitted width, file count, groups decoded and skipped,
@@ -221,8 +227,7 @@ To find the first rows by one column, such as the ten earliest matches, call
 row you would still keep, or `None` while you have room. The scan starts with
 the row groups whose statistics allow the best keys. Each later group is
 skipped when its statistics cannot reach that key, and otherwise decodes only
-rows that can, ties included. Rows with a null or NaN key must rank last. All
-footers are read first and stay in memory.
+rows that can, ties included. Rows with a null or NaN key must rank last.
 
 See the [real file and range tests](laws/scan_laws.hirsel) and the
 [scan benchmark](tools/scan/README.md). To choose a projection,

@@ -2129,7 +2129,7 @@ fn unpack_cell_bin(b: Bytes, mut at: u64) -> Cell {
 }
 
 type ReadMeta: shareable + cross {
-    limits: List[u64],
+    limits: Limits,
     decode_count: u64,
     proj_count: u64,
     col_names: Bytes,
@@ -2166,36 +2166,6 @@ type GroupSpanRef: shareable + cross {
     idx_spans: List[u64],
     // Absent when a group borrows the caller's contiguous source.
     group_bytes: Option[Bytes],
-}
-
-fn pack_limits(l: Limits) -> List[u64] {
-    [
-        l.file_bytes,
-        l.footer_bytes,
-        l.columns,
-        l.row_groups,
-        l.group_rows,
-        l.chunk_bytes,
-        l.page_bytes,
-        l.group_bytes,
-        l.work_bytes,
-        l.output_bytes,
-    ]
-}
-
-fn unpack_limits(v: List[u64]) -> Limits {
-    Limits(
-        file_bytes: v[0],
-        footer_bytes: v[1],
-        columns: v[2],
-        row_groups: v[3],
-        group_rows: v[4],
-        chunk_bytes: v[5],
-        page_bytes: v[6],
-        group_bytes: v[7],
-        work_bytes: v[8],
-        output_bytes: v[9],
-    )
 }
 
 fn build_read_meta_untyped(f: File, p: Plan, l: Limits) -> Result[ReadMeta, Fault] {
@@ -2236,7 +2206,7 @@ fn build_read_meta_untyped(f: File, p: Plan, l: Limits) -> Result[ReadMeta, Faul
         None => None,
     }
     Ok(ReadMeta(
-        limits: pack_limits(l),
+        limits: l,
         decode_count,
         proj_count,
         col_names: take col_names,
@@ -2268,7 +2238,6 @@ type UnpackedReadMeta {
 }
 
 fn unpack_read_meta(m: ReadMeta) -> UnpackedReadMeta {
-    let limits = unpack_limits(m.limits)
     let n = m.decode_count
     let mut fields: List[Field] = list.with_capacity(n)
     let mut kinds: List[Kind] = list.with_capacity(n)
@@ -2320,7 +2289,7 @@ fn unpack_read_meta(m: ReadMeta) -> UnpackedReadMeta {
         }
     }
     UnpackedReadMeta(
-        limits: take limits,
+        limits: m.limits,
         fields: take fields,
         kinds: take kinds,
         nullable: take nullable,
@@ -4204,9 +4173,9 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
     let mut n = 0u64
     let mut out: List[A] = list.with_capacity(count)
     let held = shared.new(HeldGroups(data: shared.share(data_sh), ctx: take ctx, fold))
-    let _ = fold_ordered::[HeldJob[C, A], A](
-        tasks,
-        order.min(workers, count),
+    let pool = open_ordered::[HeldJob[C, A], A](tasks, order.min(workers, count), fold_held_group)?
+    let folded = fold_ordered(
+        pool,
         scoped fn(_bound: Option[Cell]) -> Result[Option[OrderedJob[HeldJob[C, A]]], Fault] {
             if n == count {
                 return Ok(None)
@@ -4223,12 +4192,13 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
                 ),
             )))
         },
-        fold_held_group,
         scoped fn(_i: u64, _j: u64, take a: A) -> Result[Option[Cell], Fault] {
             list.push(mut out, take a)
             Ok(None)
         },
-    )?
+    )
+    close_ordered(take pool)
+    folded?
     Ok(take out)
 }
 

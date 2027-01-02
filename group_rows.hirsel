@@ -23,6 +23,7 @@ pub opaque type GroupReader[H] {
     loaded: u64,
     index: u64,
     rows: u64,
+    stats: Shared[List[Stats]],
     limits: Limits,
     budget: u64,
     work: u64,
@@ -46,8 +47,10 @@ fn open_group_rows[H](
     load: LoadRange[H],
     meta: UnpackedReadMeta,
     grp: GroupSpanRef,
+    take stats: Shared[List[Stats]],
+    take filter: Option[CompiledPred],
     take zr: DecodeReuse,
-) -> Result[GroupReader[H], Fault] {
+) -> GroupReader[H] {
     let width = list.len(meta.fields)
     let slices = build_group_slices(grp, width)
     let mut single: List[List[ColTerm]] = list.with_capacity(width)
@@ -57,10 +60,7 @@ fn open_group_rows[H](
     }
     let mut residuals: List[CompiledPred] = list.new()
     let mut mask: Bytes = list.new()
-    if !grp.all_pass {
-        let Some(cp) = meta.pred else {
-            return Error(Decode)
-        }
+    if let Some(cp) = filter {
         collect_top_and(cp, mut single, mut residuals, mut in_residual)
         list.fill(mut mask, grp.rows, 1u8)
     }
@@ -96,12 +96,13 @@ fn open_group_rows[H](
         list.push(mut fields, clone(meta.fields[k]))
         list.push(mut col_indices, k)
     }
-    Ok(GroupReader(
+    GroupReader(
         handle: take handle,
         load,
         loaded: 0,
         index: grp.group_idx,
         rows: grp.rows,
+        stats: take stats,
         limits: meta.limits,
         budget: meta.limits.group_bytes,
         work: grp.work,
@@ -116,7 +117,7 @@ fn open_group_rows[H](
         fields: take fields,
         col_indices: take col_indices,
         zr: take zr,
-    ))
+    )
 }
 
 // Returns the bytes a group loaded and the buffers its next one can use.
@@ -454,4 +455,10 @@ pub fn each_rows[H](
 /// The index in its file of the row group that `g` reads.
 pub fn rows_group_index[H](g: GroupReader[H]) -> u64 {
     g.index
+}
+
+/// What the file says about projected column `col` in this row group, without decoding it.
+/// Every value lies within the bounds, which for text may be shortened.
+pub fn rows_stats[H](g: GroupReader[H], col: u64) -> Stats {
+    clone(g.stats[col])
 }

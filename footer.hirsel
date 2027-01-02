@@ -26,7 +26,7 @@ pub type Fault =
 /// one stored column chunk, `page_bytes` one decompressed page, `group_rows`
 /// the rows of a row group and `group_bytes` the decompressed bytes one
 /// `read_group` decodes across its columns.
-pub type Limits: send {
+pub type Limits: plain + cross {
     file_bytes: u64,
     footer_bytes: u64,
     columns: u64,
@@ -85,7 +85,7 @@ pub type Field: send {
 }
 
 /// Row-group statistics for one column. Absent bounds are unknown.
-pub type Stats: send {
+pub type Stats: shareable + cross {
     nulls: Option[u64],
     nans: Option[u64],
     min: Option[Cell],
