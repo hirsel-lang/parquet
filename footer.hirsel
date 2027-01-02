@@ -260,10 +260,11 @@ fn parse_logical(b: Bytes, mut at: u64) -> Result[Logical, Fault] {
     let mut id = 0i64
     let mut out: Logical = NoLogical
     loop {
+        let from = at
         let mut plain = no_scalars()
         let kind = read_scalars(b, mut at, mut id, mut plain)?
-        if kind_of(plain, 15) != T_STOP
-            || (out == LFloat16 && (kind != T_STOP || plain.kinds != 0)) {
+        // Nothing but the end of the union may follow FLOAT16.
+        if kind_of(plain, 15) != T_STOP || (out == LFloat16 && (kind != T_STOP || at - from != 1)) {
             return Error(corrupt("invalid FLOAT16 logical type"))
         }
         if kind == T_STOP {
