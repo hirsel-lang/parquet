@@ -1005,6 +1005,12 @@ fn lane_lift() -> Inline[u32, 208] noalloc {
     t
 }
 
+// The last of `dlen` entries that an id of `width` bits can name. Ids have at most 25 bits, so the
+// difference of it and one behind it has its top bit set, and so has that of none at all and any.
+fn last_id(width: u64, dlen: u64) -> u32 noalloc {
+    int.wrapping_sub(int.narrow(order.min(1u64 << width, dlen)), 1)
+}
+
 // Appends the first `count` of the values packed from `b[at]` on, `width` bits each.
 fn unpack_literals(
     b: Bytes,
@@ -1033,7 +1039,8 @@ fn unpack_literals(
         }
         let lift: Simd[u32, 8] = inline.lanes(LANE_LIFT, width * 8)
         let mask: Simd[u32, 8] = simd.splat((1u32 << int.narrow(width)) - 1)
-        let mut high: Simd[u32, 8] = simd.splat(0)
+        let last: Simd[u32, 8] = simd.splat(last_id(width, dlen))
+        let mut over: Simd[u32, 8] = simd.splat(0)
         if width > 16 {
             let pick0: Simd[u8, 16] = inline.lanes(LANE_BYTES, width * 32)
             let pick1: Simd[u8, 16] = inline.lanes(LANE_BYTES, width * 32 + 16)
@@ -1045,7 +1052,7 @@ fn unpack_literals(
                     8,
                 ] = simd.cast(simd.join(simd.swizzle(half0, pick0), simd.swizzle(half1, pick1)))
                 let v = (simd.wrapping_mul(spread, lift) >> 7) & mask
-                high = simd.max(high, v)
+                over = over | simd.wrapping_sub(last, v)
                 list.set_lanes(mut out, base + i * 8, v)
             }
         } else {
@@ -1054,12 +1061,11 @@ fn unpack_literals(
                 let group: Simd[u8, 16] = list.lanes(b, at + i * width)
                 let spread: Simd[u32, 8] = simd.cast(simd.swizzle(group, pick))
                 let v = (simd.wrapping_mul(spread, lift) >> 7) & mask
-                high = simd.max(high, v)
+                over = over | simd.wrapping_sub(last, v)
                 list.set_lanes(mut out, base + i * 8, v)
             }
         }
-        if dlen < (1u64 << width)
-            && simd.bitmask(simd.lt(high, simd.splat(int.narrow(dlen)))) != 0xff {
+        if simd.bitmask(over) != 0 {
             return Error(corrupt("dictionary index"))
         }
     }
@@ -1282,8 +1288,9 @@ fn whole_runs(
     let pick1: Simd[u8, 16] = inline.lanes(LANE_BYTES, width * 32 + 16)
     let value_bytes = (width + 7) / 8
     let value_mask = (1u64 << (8 * value_bytes)) - 1
-    let mut high: Simd[u32, 8] = simd.splat(0)
-    let mut top = 0u64
+    let limit = order.min(1u64 << width, dlen)
+    let last: Simd[u32, 8] = simd.splat(last_id(width, dlen))
+    let mut over: Simd[u32, 8] = simd.splat(0)
     let end = list.len(b)
     let mut at = ids.at
     while at + 8 <= end {
@@ -1297,7 +1304,9 @@ fn whole_runs(
                 break
             }
             let value = (word >> (8 * (from - at))) & value_mask
-            top = order.max(top, value)
+            if value >= limit {
+                return Error(corrupt("dictionary index"))
+            }
             assert(list.fill_within(mut out, units, int.truncate(value)))
             at = from + value_bytes
             continue
@@ -1314,7 +1323,7 @@ fn whole_runs(
                     8,
                 ] = simd.cast(simd.join(simd.swizzle(half0, pick0), simd.swizzle(half1, pick1)))
                 let v = (simd.wrapping_mul(spread, lift) >> 7) & mask
-                high = simd.max(high, v)
+                over = over | simd.wrapping_sub(last, v)
                 assert(list.put_lanes_within(mut out, v, 8))
             }
         } else {
@@ -1322,21 +1331,14 @@ fn whole_runs(
                 let group: Simd[u8, 16] = list.lanes(b, from + i * width)
                 let spread: Simd[u32, 8] = simd.cast(simd.swizzle(group, pick))
                 let v = (simd.wrapping_mul(spread, lift) >> 7) & mask
-                high = simd.max(high, v)
+                over = over | simd.wrapping_sub(last, v)
                 assert(list.put_lanes_within(mut out, v, 8))
             }
         }
         at = from + units * width
     }
     let to = list.len(out)
-    if top >> width != 0 {
-        return Error(corrupt("RLE value exceeds its bit width"))
-    }
-    if top >= dlen && to > base
-        || (
-            dlen < (1u64 << width)
-                && simd.bitmask(simd.lt(high, simd.splat(int.narrow(dlen)))) != 0xff
-        ) {
+    if simd.bitmask(over) != 0 {
         return Error(corrupt("dictionary index"))
     }
     ids.at = at
@@ -1394,7 +1396,8 @@ fn count_runs(
     }
     let lift: Simd[u32, 8] = inline.lanes(LANE_LIFT, width * 8)
     let mask: Simd[u32, 8] = simd.splat((1u32 << int.narrow(width)) - 1)
-    let entries: Simd[u32, 8] = simd.splat(int.narrow(dlen))
+    let limit = order.min(1u64 << width, dlen)
+    let last: Simd[u32, 8] = simd.splat(last_id(width, dlen))
     let pick0: Simd[u8, 16] = inline.lanes(LANE_BYTES, width * 32)
     let pick1: Simd[u8, 16] = inline.lanes(LANE_BYTES, width * 32 + 16)
     let value_bytes = (width + 7) / 8
@@ -1413,7 +1416,7 @@ fn count_runs(
                 break
             }
             let value = (word >> (8 * (from - at))) & value_mask
-            if value >= dlen || value >> width != 0 {
+            if value >= limit {
                 return Error(corrupt("dictionary index"))
             }
             counts[value] += units
@@ -1432,7 +1435,7 @@ fn count_runs(
                 8,
             ] = simd.cast(simd.join(simd.swizzle(half0, pick0), simd.swizzle(half1, pick1)))
             let v = (simd.wrapping_mul(spread, lift) >> 7) & mask
-            if simd.bitmask(simd.lt(v, entries)) != 0xff {
+            if simd.bitmask(simd.wrapping_sub(last, v)) != 0 {
                 return Error(corrupt("dictionary index"))
             }
             inline.set_lanes(mut eight, 0, v)
@@ -1514,7 +1517,8 @@ fn match_runs(
     }
     let lift: Simd[u32, 8] = inline.lanes(LANE_LIFT, width * 8)
     let mask: Simd[u32, 8] = simd.splat((1u32 << int.narrow(width)) - 1)
-    let entries: Simd[u32, 8] = simd.splat(int.narrow(dlen))
+    let limit = order.min(1u64 << width, dlen)
+    let last: Simd[u32, 8] = simd.splat(last_id(width, dlen))
     let pick0: Simd[u8, 16] = inline.lanes(LANE_BYTES, width * 32)
     let pick1: Simd[u8, 16] = inline.lanes(LANE_BYTES, width * 32 + 16)
     let value_bytes = (width + 7) / 8
@@ -1547,7 +1551,7 @@ fn match_runs(
                 break
             }
             let value = (word >> (8 * (from - at))) & value_mask
-            if value >= dlen || value >> width != 0 {
+            if value >= limit {
                 return Error(corrupt("dictionary index"))
             }
             if matches[value] == 0 {
@@ -1570,7 +1574,7 @@ fn match_runs(
             || !materialize && rows > TESTED_ROWS {
             break
         }
-        let mut high: Simd[u32, 8] = simd.splat(0)
+        let mut over: Simd[u32, 8] = simd.splat(0)
         for i in 0 .. units {
             let half0: Simd[u8, 16] = list.lanes(b, from + i * width)
             let half1: Simd[u8, 16] = list.lanes(b, from + i * width + apart)
@@ -1579,10 +1583,10 @@ fn match_runs(
                 8,
             ] = simd.cast(simd.join(simd.swizzle(half0, pick0), simd.swizzle(half1, pick1)))
             let v = (simd.wrapping_mul(spread, lift) >> 7) & mask
-            high = simd.max(high, v)
+            over = over | simd.wrapping_sub(last, v)
             list.set_lanes(mut out, to + i * 8, v)
         }
-        if simd.bitmask(simd.lt(high, entries)) != 0xff {
+        if simd.bitmask(over) != 0 {
             return Error(corrupt("dictionary index"))
         }
         if units < FEW_GROUPS {
