@@ -1525,6 +1525,154 @@ fn count_ids(
     Ok(())
 }
 
+// Literals are tested in `match_runs` a group at a time below this many.
+const FEW_GROUPS: u64 = 8
+
+// Literals that `match_runs` has room for when it does not keep the ids.
+const TESTED_ROWS: u64 = 512
+
+// Deselects the rows from `decoded` on whose value does not match, for as long as a whole run fits
+// in `most` rows and the bytes it is read from are all there. Returns how many rows they have. To
+// `materialize` the ids it appends one for each, which is any at all for a row it deselects.
+fn match_runs(
+    b: Bytes,
+    mut ids: IdCursor,
+    most: u64,
+    dlen: u64,
+    decoded: u64,
+    matches: Bytes,
+    mut row_bits: List[u64],
+    mut kept: u64,
+    materialize: bool,
+    mut out: List[u32],
+) -> Result[u64, Fault] {
+    let width = ids.width
+    if width == 0 || width > 25 {
+        return Ok(0)
+    }
+    // Where the second half of a group of eight is read from, which one load has up to 16 bits.
+    let apart = if width > 16 {
+        width / 2
+    } else {
+        0
+    }
+    let lift: Simd[u32, 8] = inline.lanes(LANE_LIFT, width * 8)
+    let mask: Simd[u32, 8] = simd.splat((1u32 << int.narrow(width)) - 1)
+    let entries: Simd[u32, 8] = simd.splat(int.narrow(dlen))
+    let pick0: Simd[u8, 16] = inline.lanes(LANE_BYTES, width * 32)
+    let pick1: Simd[u8, 16] = inline.lanes(LANE_BYTES, width * 32 + 16)
+    let value_bytes = (width + 7) / 8
+    let value_mask = (1u64 << (8 * value_bytes)) - 1
+    let base = list.len(out)
+    list.fill(
+        mut out,
+        if materialize {
+            most + RUN_LANES
+        } else {
+            TESTED_ROWS
+        },
+        0,
+    )
+    let end = list.len(b)
+    let mut at = ids.at
+    let mut done = 0u64
+    while at + 8 <= end {
+        let word: u64 = list.word_le(b, at)
+        let mut header = word & 127
+        let mut from = at + 1
+        if word & 0x80 != 0 {
+            if word & 0x8000 != 0 {
+                break
+            }
+            header |= (word >> 1) & 0x3f80
+            from += 1
+        }
+        let units = header >> 1
+        if units == 0 {
+            break
+        }
+        let to = if materialize {
+            base + done
+        } else {
+            base
+        }
+        if header & 1 == 0 {
+            if units > most - done {
+                break
+            }
+            let value = (word >> (8 * (from - at))) & value_mask
+            if value >= dlen || value >> width != 0 {
+                return Error(corrupt("dictionary index"))
+            }
+            if matches[value] == 0 {
+                drop_rows(mut row_bits, mut kept, decoded + done, units)
+            } else if materialize {
+                let lanes: Simd[u32, 8] = simd.splat(int.truncate(value))
+                let mut k = 0u64
+                while k < units {
+                    list.set_lanes(mut out, to + k, lanes)
+                    k += 8
+                }
+            }
+            done += units
+            at = from + value_bytes
+            continue
+        }
+        let rows = units * 8
+        if rows > most - done
+            || units * width + apart + 16 > end - from
+            || !materialize && rows > TESTED_ROWS {
+            break
+        }
+        let mut high: Simd[u32, 8] = simd.splat(0)
+        for i in 0 .. units {
+            let half0: Simd[u8, 16] = list.lanes(b, from + i * width)
+            let half1: Simd[u8, 16] = list.lanes(b, from + i * width + apart)
+            let spread: Simd[
+                u32,
+                8,
+            ] = simd.cast(simd.join(simd.swizzle(half0, pick0), simd.swizzle(half1, pick1)))
+            let v = (simd.wrapping_mul(spread, lift) >> 7) & mask
+            high = simd.max(high, v)
+            list.set_lanes(mut out, to + i * 8, v)
+        }
+        if simd.bitmask(simd.lt(high, entries)) != 0xff {
+            return Error(corrupt("dictionary index"))
+        }
+        if units < FEW_GROUPS {
+            for i in 0 .. units {
+                let mut drop = 0xffu64
+                for k in 0u64 .. 8 {
+                    drop ^= int.widen(matches[int.widen(out[to + i * 8 + k])]) << k
+                }
+                drop_eight(mut row_bits, mut kept, decoded + done + i * 8, drop)
+            }
+        } else {
+            keep_matching_ids(
+                list.slice(out, to, to + rows),
+                matches,
+                false,
+                decoded + done,
+                mut row_bits,
+                mut kept,
+            )
+        }
+        done += rows
+        at = from + units * width
+    }
+    list.truncate(
+        mut out,
+        if materialize {
+            base + done
+        } else {
+            base
+        },
+    )
+    ids.at = at
+    ids.left -= done
+    Ok(done)
+}
+
 // Deselects the rows from `decoded` on whose value does not match. A filter column is mostly long
 // runs of one value, so each is tested once, and written out only to `materialize` the ids.
 fn filter_runs(
@@ -1542,6 +1690,23 @@ fn filter_runs(
     let end = decoded + count
     let mut row = decoded
     while row < end {
+        if ids.held == 0 {
+            row += match_runs(
+                b,
+                mut ids,
+                order.min(end - row, RUN_ROWS),
+                dlen,
+                row,
+                matches,
+                mut row_bits,
+                mut kept,
+                materialize,
+                mut out,
+            )?
+            if row == end {
+                break
+            }
+        }
         let n = next_ids(b, mut ids, end - row, dlen)?
         if ids.repeated {
             if matches[int.widen(ids.value)] == 0 {

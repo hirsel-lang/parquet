@@ -246,10 +246,10 @@ fn counted_entries(b: Bytes, width: u64, want: List[u32], top: u64) -> Result[()
     Ok(())
 }
 
-// The second packed run is there for the first: eight ids are only counted at once where enough
+// The second packed run is there for the first: eight ids are only read at once where enough
 // bytes follow them.
 @test
-pub fn ids_of_every_width_count_by_entry() -> Result[(), String] {
+pub fn ids_of_every_width_count_and_filter() -> Result[(), String] {
     for width in 1u64 .. 33 {
         let top = order.min((1u64 << width) - 1, 140000)
         let mut values: List[u32] = []
@@ -262,6 +262,7 @@ pub fn ids_of_every_width_count_by_entry() -> Result[(), String] {
         ] = [Repeat(most, 70), Packed(clone(values)), Repeat(1, 9), Packed(take values)]
         let (b, ids) = spec_encode(runs, width)
         counted_entries(b, width, ids, top)?
+        filtered_ids(b, int.narrow(width), ids, top)?
     }
     Ok(())
 }
@@ -290,6 +291,7 @@ fn within_entries(b: Bytes, width: u32, want: List[u32]) -> Result[(), String] {
     }
     if top < 4096 {
         counted_entries(b, int.widen(width), want, top)?
+        filtered_ids(b, width, want, top)?
     }
     let mut empty: Bytes = list.filled(1 + (int.widen(width) + 7) / 8, 0u8)
     list.append(mut empty, b)
@@ -301,15 +303,36 @@ fn within_entries(b: Bytes, width: u32, want: List[u32]) -> Result[(), String] {
     Ok(())
 }
 
+fn filter_ids(
+    b: Bytes,
+    width: u32,
+    want: List[u32],
+    matches: Bytes,
+    mut bits: List[u64],
+    mut kept: u64,
+    keep: bool,
+) -> Result[List[u32], Fault] {
+    let mut ids = id_cursor(0, int.widen(width), list.len(want))?
+    let mut got: List[u32] = [9]
+    consume_hybrid(
+        b,
+        mut ids,
+        list.len(want),
+        list.len(matches),
+        [],
+        3,
+        matches,
+        false,
+        mut bits,
+        mut kept,
+        keep,
+        mut got,
+    )?
+    Ok(take got)
+}
+
 // A row stays selected if it was and its value matches; ids are only kept when asked for.
-fn filtered_ids(b: Bytes, width: u32, want: List[u32]) -> Result[(), String] {
-    let mut top = 0u64
-    for v in want {
-        top = order.max(top, int.widen(v))
-    }
-    if top >= 4096 {
-        return Ok(())
-    }
+fn filtered_ids(b: Bytes, width: u32, want: List[u32], top: u64) -> Result[(), String] {
     let mut matches: Bytes = list.filled(top + 1, 0u8)
     for v in want {
         let id: u64 = int.widen(v)
@@ -333,25 +356,25 @@ fn filtered_ids(b: Bytes, width: u32, want: List[u32]) -> Result[(), String] {
         for r in 0u64 .. list.len(want) {
             left[r + 3] = selected[r + 3] & matches[int.widen(want[r])]
         }
-        let mut ids = id_cursor(0, int.widen(width), list.len(want)) ?=> |_| "a valid width"
-        let mut got: List[u32] = [9]
-        consume_hybrid(
-            b,
-            mut ids,
-            list.len(want),
-            top + 1,
-            [],
-            3,
-            matches,
-            false,
-            mut bits,
-            mut kept,
-            keep,
-            mut got,
-        )
+        if top > 0 {
+            let short = list.slice(matches, 0, top)
+            let mut unread = clone(bits)
+            let mut others = kept
+            if result.is_ok(filter_ids(b, width, want, short, mut unread, mut others, keep)) {
+                return Error("id \(top) filtered with \(top) entries")
+            }
+        }
+        let mut got = filter_ids(b, width, want, matches, mut bits, mut kept, keep)
             ?=> |_| "a filtered stream refused"
         let mut out: List[u32] = [9]
-        if keep {
+        if keep && list.len(got) == list.len(want) + 1 {
+            for r in 0u64 .. list.len(want) {
+                // A row the filter drops may have any id there is.
+                let id: u64 = int.widen(got[r + 1])
+                if left[r + 3] == 0 && id <= top {
+                    got[r + 1] = want[r]
+                }
+            }
             list.append(mut out, want)
         }
         if bits != packed_rows(left)
@@ -377,7 +400,6 @@ pub fn hybrid_streams_read_by_the_format_grammar() -> Result[(), String] {
             let (foreign, values) = spec_encode(m.runs, int.widen(m.width))
             agree(foreign, m.width, values, "a foreign stream")?
             within_entries(foreign, m.width, values)?
-            filtered_ids(foreign, m.width, values)?
             let mut ours: Bytes = list.new()
             hybrid(mut ours, values, m.width)
             agree(ours, m.width, values, "this encoder's stream")?

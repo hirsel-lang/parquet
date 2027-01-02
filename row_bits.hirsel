@@ -106,15 +106,36 @@ fn keep_words(
 }
 
 fn drop_rows(mut bits: List[u64], mut kept: u64, at: u64, rows: u64) noalloc {
+    let end = at + rows
+    let mut gone = 0u64
     let mut r = at
-    while r < at + rows {
-        let live = first_word(bits, r, at + rows)
-        if live != 0 {
-            bits[r >> 6] = bits[r >> 6] ^ live
-            kept -= int.widen(int.count_ones(live))
+    while r < end {
+        let word = r >> 6
+        let mut mask = int.U64_MAX << (r & 63)
+        if end >> 6 == word {
+            mask &= (1u64 << (end & 63)) - 1
         }
-        r = (r | 63) + 1
+        let live = bits[word]
+        bits[word] = live & ~mask
+        gone += int.widen(int.count_ones(live & mask))
+        r = (word + 1) << 6
     }
+    kept -= gone
+}
+
+// Drops those of the eight rows from `at` on whose bit in `drop` is set.
+fn drop_eight(mut bits: List[u64], mut kept: u64, at: u64, drop: u64) noalloc {
+    let word = at >> 6
+    let shift = at & 63
+    let live = bits[word]
+    bits[word] = live & ~(drop << shift)
+    let mut gone = int.count_ones(live & (drop << shift))
+    if shift > 56 {
+        let next = bits[word + 1]
+        bits[word + 1] = next & ~(drop >> (64 - shift))
+        gone += int.count_ones(next & (drop >> (64 - shift)))
+    }
+    kept -= int.widen(gone)
 }
 
 // Keeps the rows, counted from `at`, for which `test` holds. Only selected ones are tested.
