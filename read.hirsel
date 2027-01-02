@@ -631,58 +631,6 @@ fn buf_is_null(col: ColBuf, r: u64) -> bool {
     }
 }
 
-fn compare_signed_target(x: i64, target: Cell) -> Option[i8] {
-    match target {
-        Signed(y) => Some(order_i64(x, y)),
-        Unsigned(y) => if x < 0 {
-            Some(-1)
-        } else {
-            Some(order_u64(int.truncate(x), y))
-        },
-        parquet.Missing
-            | parquet.Flag(..)
-            | parquet.Real(..)
-            | parquet.Chars(..)
-            | parquet.Octets(..) => None,
-    }
-}
-
-fn compare_unsigned_target(x: u64, target: Cell) -> Option[i8] {
-    match target {
-        Unsigned(y) => Some(order_u64(x, y)),
-        Signed(y) => if y < 0 {
-            Some(1)
-        } else {
-            Some(order_u64(x, int.truncate(y)))
-        },
-        parquet.Missing
-            | parquet.Flag(..)
-            | parquet.Real(..)
-            | parquet.Chars(..)
-            | parquet.Octets(..) => None,
-    }
-}
-
-fn compare_real_target(x: f64, target: Cell) -> Option[i8] {
-    match target {
-        Real(y) => if std.float.is_nan(x) || std.float.is_nan(y) {
-            None
-        } else if x < y {
-            Some(-1)
-        } else if x > y {
-            Some(1)
-        } else {
-            Some(0)
-        },
-        parquet.Missing
-            | parquet.Flag(..)
-            | parquet.Signed(..)
-            | parquet.Unsigned(..)
-            | parquet.Chars(..)
-            | parquet.Octets(..) => None,
-    }
-}
-
 fn compare_bytes_target(x: Bytes, target: Cell) -> Option[i8] {
     match target {
         Chars(y) => Some(order_bytes(x, string.as_bytes(y))),
@@ -2952,12 +2900,12 @@ fn eval_col_terms_and_into(
     match col {
         // A dictionary answers all terms at once.
         BufDict32(dict, ids, kind) => {
-            let (matches, _) = build_dict_match_word(dict, true, kind, terms)
+            let (matches, _) = match_entries(dict, true, kind, terms)
             let null_ok = terms_allow_null(terms)
             keep_matching_ids(rows_of(ids, from, to), matches, null_ok, at, mut bits, mut kept)
         },
         BufDict64(dict, ids, kind) => {
-            let (matches, _) = build_dict_match_word(dict, false, kind, terms)
+            let (matches, _) = match_entries(dict, false, kind, terms)
             let null_ok = terms_allow_null(terms)
             keep_matching_ids(rows_of(ids, from, to), matches, null_ok, at, mut bits, mut kept)
         },

@@ -870,7 +870,7 @@ fn piece_tier(r: u64) -> u64 {
 fn piece_query(trial: u64) -> Query {
     let filter = match trial {
         0 => None,
-        1 => Some(And([Ge("id", Signed(99999)), Lt("id", Signed(230001))])),
+        1 => Some(And([Ge("id", Signed(99999)), Lt("id", Signed(230001)), Ge("code", Signed(37))])),
         2 => Some(Eq("note", Chars("note 7"))),
         3 => Some(IsNull("note")),
         4 => Some(Or([Eq("code", Signed(42)), Eq("note", Chars("note 9"))])),
@@ -887,7 +887,7 @@ fn piece_query(trial: u64) -> Query {
 fn piece_selects(trial: u64, r: u64) -> bool {
     match trial {
         0 => true,
-        1 => r >= 99999 && r < 230001,
+        1 => r >= 99999 && r < 230001 && option.unwrap_or(piece_code(r), 0) >= 37,
         2 => piece_note(r) == Some("note 7"),
         3 => piece_note(r) == None,
         4 => piece_code(r) == Some(42) || piece_note(r) == Some("note 9"),

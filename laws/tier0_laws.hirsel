@@ -1720,14 +1720,8 @@ pub fn key_sets_answer_like_the_list_of_their_members() -> Result[(), String] {
             if bounds_have_key(set, Signed(a), Signed(b)) != has_between {
                 return Error("\(a) to \(b) from \(low)")
             }
-            if a < 0 && has_unsigned_key(set, int.truncate(a)) {
-                return Error("the unsigned twin of \(a) from \(low)")
-            }
             if a >= 0 {
                 let from: u64 = int.truncate(a)
-                if has_unsigned_key(set, from) != has_a || has_unsigned_key(set, from + (1 << 63)) {
-                    return Error("unsigned \(a) from \(low)")
-                }
                 if bounds_have_key(set, Unsigned(from), Unsigned(1 << 63)) != has_above {
                     return Error("unsigned \(a) and up from \(low)")
                 }

@@ -2628,107 +2628,6 @@ fn v1_stats_prunes(
     !page_stats_may_match(field, h.values, st, terms)
 }
 
-fn eval_terms_u32(w: u32, kind: Kind, terms: List[ColTerm]) -> bool {
-    for t in terms {
-        match t {
-            TermIsNull => return false,
-            TermNotNull => (),
-            TermIn(set) => {
-                let found = match kind {
-                    Int(_) => has_key(set, signed32(w)),
-                    Uint(_) => has_unsigned_key(set, int.widen(w)),
-                    Micros | Bool | Float16 | Float | Double | Text | Blob => false,
-                }
-                if !found {
-                    return false
-                }
-            },
-            TermAny(ways) => if !any_way(
-                ways,
-                scoped fn(each: List[ColTerm]) -> bool {
-                    eval_terms_u32(w, kind, each)
-                },
-            ) {
-                return false
-            },
-            TermCmp(op, target) => {
-                let cmp = match kind {
-                    Int(_) => compare_signed_target(signed32(w), target),
-                    Uint(_) => compare_unsigned_target(int.widen(w), target),
-                    Float
-                        | Float16 => compare_real_target(float.widen(float.from_bits32(w)), target),
-                    parquet.Bool
-                        | parquet.Double
-                        | parquet.Text
-                        | parquet.Blob
-                        | parquet.Micros => None,
-                }
-                let Some(o) = cmp else {
-                    return false
-                }
-                if !op_matches(op, o) {
-                    return false
-                }
-            },
-        }
-    }
-    true
-}
-
-fn eval_terms_word(w: u64, width32: bool, kind: Kind, terms: List[ColTerm]) -> bool {
-    if width32 {
-        eval_terms_u32(int.truncate(w), kind, terms)
-    } else {
-        eval_terms_u64(w, kind, terms)
-    }
-}
-
-fn eval_terms_u64(w: u64, kind: Kind, terms: List[ColTerm]) -> bool {
-    for t in terms {
-        match t {
-            TermIsNull => return false,
-            TermNotNull => (),
-            TermIn(set) => {
-                let found = match kind {
-                    Int(_) | Micros => has_key(set, int.truncate(w)),
-                    Uint(_) => has_unsigned_key(set, w),
-                    Bool | Float16 | Float | Double | Text | Blob => false,
-                }
-                if !found {
-                    return false
-                }
-            },
-            TermAny(ways) => if !any_way(
-                ways,
-                scoped fn(each: List[ColTerm]) -> bool {
-                    eval_terms_u64(w, kind, each)
-                },
-            ) {
-                return false
-            },
-            TermCmp(op, target) => {
-                let cmp = match kind {
-                    Int(_) | Micros => compare_signed_target(int.truncate(w), target),
-                    Uint(_) => compare_unsigned_target(w, target),
-                    Double => compare_real_target(float.from_bits64(w), target),
-                    parquet.Bool
-                        | parquet.Float16
-                        | parquet.Float
-                        | parquet.Text
-                        | parquet.Blob => None,
-                }
-                let Some(o) = cmp else {
-                    return false
-                }
-                if !op_matches(op, o) {
-                    return false
-                }
-            },
-        }
-    }
-    true
-}
-
 fn eval_terms_bool(b: u8, terms: List[ColTerm]) -> bool {
     for t in terms {
         match t {
@@ -2800,24 +2699,41 @@ fn eval_terms_bytes(raw: Bytes, terms: List[ColTerm]) -> bool {
     true
 }
 
-fn build_dict_match_word[T: integer](
+// A byte for each of the `count` plain numbers in `body`, 1 if `terms` keep it, and whether they
+// keep any.
+fn match_numbers(
+    body: Bytes,
+    count: u64,
+    width32: bool,
+    kind: Kind,
+    terms: List[ColTerm],
+) -> (Bytes, bool) {
+    let mut bits = all_rows(count)
+    let mut kept = count
+    keep_numbers(body, [], width32, kind, terms, count, 0, mut bits, mut kept)
+    let mut out: Bytes = list.filled(count, 0u8)
+    for i in 0 .. list.len(bits) {
+        let w = bits[i]
+        if w != 0 {
+            for k in 0 .. order.min(64, count - i * 64) {
+                out[i * 64 + k] = int.truncate((w >> k) & 1)
+            }
+        }
+    }
+    (take out, kept > 0)
+}
+
+fn match_entries[T: integer](
     dict: List[T],
     width32: bool,
     kind: Kind,
     terms: List[ColTerm],
 ) -> (Bytes, bool) {
-    let n = list.len(dict)
-    let mut out: Bytes = list.with_capacity(n)
-    let mut any = false
-    for k in 0u64 .. n {
-        if eval_terms_word(int.narrow(dict[k]), width32, kind, terms) {
-            list.push(mut out, 1u8)
-            any = true
-        } else {
-            list.push(mut out, 0u8)
-        }
+    let mut plain: Bytes = list.with_capacity(list.len(dict) * 8)
+    for entry in dict {
+        list.put_word_le(mut plain, entry)
     }
-    (take out, any)
+    match_numbers(plain, list.len(dict), width32, kind, terms)
 }
 
 fn build_dict_match_bool(dict: Bytes, terms: List[ColTerm]) -> (Bytes, bool) {
@@ -3045,16 +2961,6 @@ fn append_dict_words(
     name: String,
     mut dict: List[u64],
 ) -> Result[(), Fault] {
-    if kind == Float16 {
-        if list.len(body) != count * 2 {
-            return Error(corrupt("FLOAT16 dictionary length"))
-        }
-        for i in 0u64 .. count {
-            let x = float.from_bits16(list.word_le(body, i * 2))
-            list.push(mut dict, int.widen(float16_word(x)))
-        }
-        return Ok(())
-    }
     let base = list.len(dict)
     let whole = count / 4 * 4
     list.fill(mut dict, count, 0)
@@ -3762,22 +3668,29 @@ fn decode_chunk_raw(
                     }
                     dict = spare_u64(mut zr, order.min(kept, init_rows))
                     list.reserve(mut dict, order.min(kept, init_rows))
-                } else if width32 {
-                    dict = spare_u64(mut zr, h.values)
-                    list.reserve(mut dict, h.values)
-                    append_dict_words(body, h.values, true, kind, field.name, mut dict)?
                 } else {
+                    if half {
+                        expand_float16(body, 0, h.values, false, mut expanded)?
+                    }
+                    let numbers = if half {
+                        list.slice(expanded, 0, list.len(expanded))
+                    } else {
+                        body
+                    }
                     dict = spare_u64(mut zr, h.values)
                     list.reserve(mut dict, h.values)
-                    append_dict_words(body, h.values, false, kind, field.name, mut dict)?
+                    append_dict_words(numbers, h.values, width32, kind, field.name, mut dict)?
+                    if has_preds {
+                        let (
+                            take matches,
+                            any,
+                        ) = match_numbers(numbers, h.values, width32, kind, col_preds)
+                        dict_match = take matches
+                        any_dict_match = any
+                    }
                 }
                 // The entries have their own list now, and pages of ids need far less room.
                 let_go(mut zr, replace(mut page_buf, list.new()))
-                if has_preds {
-                    let (take dm, any) = build_dict_match_word(dict, width32, kind, col_preds)
-                    dict_match = take dm
-                    any_dict_match = any
-                }
                 if materialize_col && !part.splits {
                     out_ids = spare_u32(mut zr, rows)
                     list.reserve(mut out_ids, init_rows)

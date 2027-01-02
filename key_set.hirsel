@@ -16,11 +16,6 @@ fn has_key(set: KeySet, x: i64) -> bool noalloc {
     at < key_span(set) && (set.words[at >> 6] >> (at & 63)) & 1 == 1
 }
 
-// A number of an unsigned column. Those past the signed range are in no set.
-fn has_unsigned_key(set: KeySet, x: u64) -> bool noalloc {
-    x >> 63 == 0 && has_key(set, int.truncate(x))
-}
-
 // Whether a number from `lo` to `hi` is in the set.
 fn has_key_between(set: KeySet, lo: i64, hi: i64) -> bool noalloc {
     let span = key_span(set)
