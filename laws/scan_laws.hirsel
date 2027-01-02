@@ -58,8 +58,7 @@ pub fn scan_files_matches_apache_corpus(tasks: Tasks, suite: Dir) -> Result[(), 
     let q = Query(columns: Some(["string_col", "id"]), groups: None, filter: None)
     let ids: List[i64] = [4, 5, 6, 7, 2, 3, 0, 1, 0, 1, 6, 7]
     for w in [1u64, 3u64] {
-        let mut got: List[(i64, u8)] = list.new()
-        let mut seen = 0u64
+        let mut parts: List[(ScanPlace, List[(i64, u8)])] = []
         let stats = scan_files_parallel(
             tasks,
             w,
@@ -72,22 +71,23 @@ pub fn scan_files_matches_apache_corpus(tasks: Tasks, suite: Dir) -> Result[(), 
             open_apache_file,
             load_file_range,
             scan_apache_rows,
-            scoped fn(file: u64, group: u64, take rows: List[(i64, u8)]) -> Result[(), Fault] {
-                if file != seen || group != 0 {
-                    return Error(Shape("wrong file order"))
-                }
-                seen += 1
-                list.append(mut got, rows)
+            scoped fn(place: ScanPlace, take rows: List[(i64, u8)]) -> Result[(), Fault] {
+                list.push(mut parts, (place, take rows))
                 Ok(())
             },
         )
             ?=> |f| "scan failed: \(reason(f))"
-        if stats.files != 3
-            || stats.groups != 3
-            || stats.skipped != 0
-            || seen != 3
-            || stats.workers != w {
+        if stats.files != 3 || stats.groups != 3 || stats.skipped != 0 || stats.workers != w {
             return Error("unexpected group count for w=\(w)")
+        }
+        sort_parts(mut parts)
+        let mut got: List[(i64, u8)] = []
+        for file in 0u64 .. list.len(parts) {
+            let (place, rows) = parts[file]
+            if place != ScanPlace(file, group: 0, row: 0) {
+                return Error("wrong place for file \(file)")
+            }
+            list.append(mut got, rows)
         }
         if list.len(got) != list.len(ids) || stats.bytes_read >= 1851 + 1698 + 1736 {
             return Error("projection read the full files or dropped rows")
@@ -100,6 +100,15 @@ pub fn scan_files_matches_apache_corpus(tasks: Tasks, suite: Dir) -> Result[(), 
         }
     }
     Ok(())
+}
+
+fn sort_parts[A](mut parts: List[(ScanPlace, A)]) {
+    list.sort(
+        mut parts,
+        scoped fn(a: (ScanPlace, A), b: (ScanPlace, A)) -> Order {
+            order.compare(a.0, b.0)
+        },
+    )
 }
 
 // One bit for each nonzero byte, as `row_bits` wants them.
@@ -356,7 +365,7 @@ pub fn scan_files_skips_middle_groups_and_whole_files(tasks: Tasks) -> Result[()
     source.other_barred = shared.new([(4, payload)])
     let oracle: List[(u64, u64, i64)] = [(0, 0, 1111), (0, 5, 9999), (2, 0, 1111), (2, 5, 9999)]
     for w in [0u64, 1u64, 2u64, 3u64, 6u64] {
-        let mut got: List[(u64, u64, i64)] = list.new()
+        let mut parts: List[(ScanPlace, i64)] = []
         let stats = scan_files_parallel(
             tasks,
             w,
@@ -369,14 +378,19 @@ pub fn scan_files_skips_middle_groups_and_whole_files(tasks: Tasks) -> Result[()
             open_scan_source,
             load_scan_source,
             scan_edge_value,
-            scoped fn(i: u64, j: u64, take v: i64) -> Result[(), Fault] {
-                list.push(mut got, (i, j, v))
+            scoped fn(place: ScanPlace, take v: i64) -> Result[(), Fault] {
+                list.push(mut parts, (place, v))
                 Ok(())
             },
         )
             ?=> |e| "edge scan w=\(w): \(reason(e))"
+        sort_parts(mut parts)
+        let mut got: List[(u64, u64, i64)] = []
+        for (place, v) in parts {
+            list.push(mut got, (place.file, place.group, v))
+        }
         if got != oracle || stats.groups != 4 || stats.skipped != 14 || stats.files != 3 {
-            return Error("wrong projection, label or group order for w=\(w)")
+            return Error("wrong projection or label for w=\(w)")
         }
         if stats.bytes_read != expected {
             return Error("expected \(expected) bytes, read \(stats.bytes_read)")
@@ -426,11 +440,12 @@ pub fn scan_files_limits_read_ahead_and_releases_workers_on_error(
             let window = if w == 1 {
                 1u64
             } else {
-                w * WINDOW_PER_WORKER
+                w * JOBS_PER_WORKER
             }
             let mut source = scan_source(data, 0)
             let mut merged = 0u64
             let mut contexts = 0u64
+            let mut seen = list.filled(count, false)
             let mut l = limits()
             match trial {
                 NoInputs => {
@@ -473,10 +488,12 @@ pub fn scan_files_limits_read_ahead_and_releases_workers_on_error(
                 open_scan_source,
                 load_scan_source,
                 scan_sum,
-                scoped fn(i: u64, j: u64, take sum: i64) -> Result[(), Fault] {
-                    if i != merged || j != 0 || sum != 11165 {
-                        return Error(Shape("bad ordered sum"))
+                scoped fn(place: ScanPlace, take sum: i64) -> Result[(), Fault] {
+                    let i = place.file
+                    if seen[i] || place != ScanPlace(file: i, group: 0, row: 0) || sum != 11165 {
+                        return Error(Shape("bad sum or place"))
                     }
+                    seen[i] = true
                     merged += 1
                     if trial == RejectMerge {
                         return Error(Shape("consumer stopped"))
@@ -490,7 +507,7 @@ pub fn scan_files_limits_read_ahead_and_releases_workers_on_error(
                         return Error("unexpected scan failure after cleanup")
                     }
                     if merged != count || stats.files != count || stats.groups != count {
-                        return Error("lost or duplicated a file across ring reuse")
+                        return Error("lost a file")
                     }
                     let width = if trial == NoInputs {
                         0u64
@@ -589,7 +606,7 @@ pub fn folds_transfer_large_shared_results_and_retain_them_after_close(
             return Error("incorrect owned result")
         }
     }
-    let mut parts: List[Shared[Bytes]] = list.new()
+    let mut parts: List[(ScanPlace, Shared[Bytes])] = []
     let source = scan_source(shared.new(take source), 1048576)
     let stats = scan_files_parallel(
         tasks,
@@ -603,11 +620,8 @@ pub fn folds_transfer_large_shared_results_and_retain_them_after_close(
         open_scan_source,
         load_scan_source,
         scan_shared_payload,
-        scoped fn(file: u64, group: u64, take part: Shared[Bytes]) -> Result[(), Fault] {
-            if file * 6 + group != list.len(parts) {
-                return Error(Shape("wrong shared result order"))
-            }
-            list.push(mut parts, take part)
+        scoped fn(place: ScanPlace, take part: Shared[Bytes]) -> Result[(), Fault] {
+            list.push(mut parts, (place, take part))
             Ok(())
         },
     )
@@ -615,9 +629,11 @@ pub fn folds_transfer_large_shared_results_and_retain_them_after_close(
     if stats.workers != 4 || stats.groups != 12 || list.len(parts) != 12 {
         return Error("wrong admitted width or group count")
     }
+    sort_parts(mut parts)
     for i in 0u64 .. 12 {
-        let part = parts[i]
-        if list.len(part) != 1048576
+        let (place, part) = parts[i]
+        if place != ScanPlace(file: i / 6, group: i % 6, row: 0)
+            || list.len(part) != 1048576
             || part[0] != int.narrow(i % 6)
             || part[1048575] != int.narrow(i % 6) {
             return Error("incorrect Shared result after pool close")
@@ -695,6 +711,7 @@ pub fn scan_files_keeps_disjoint_reads_and_reports_a_short_middle_range(
                 l.group_bytes = largest
             }
             let mut merged = 0u64
+            let mut seen = [false, false, false]
             let mut source = clone(wide)
             if trial == ShortLoad {
                 source.short_file = 0
@@ -712,10 +729,12 @@ pub fn scan_files_keeps_disjoint_reads_and_reports_a_short_middle_range(
                 open_scan_source,
                 load_scan_source,
                 scan_wide_projection,
-                scoped fn(file: u64, group: u64, take ok: bool) -> Result[(), Fault] {
-                    if !ok || file != 0 || group != merged {
-                        return Error(Shape("wrong projection or merge order"))
+                scoped fn(place: ScanPlace, take ok: bool) -> Result[(), Fault] {
+                    let j = place.group
+                    if !ok || place != ScanPlace(file: 0, group: j, row: 0) || seen[j] {
+                        return Error(Shape("wrong projection or place"))
                     }
+                    seen[j] = true
                     merged += 1
                     Ok(())
                 },
@@ -731,8 +750,8 @@ pub fn scan_files_keeps_disjoint_reads_and_reports_a_short_middle_range(
                 let Error(MissingRange(at, len)) = result else {
                     return Error("short range accepted or misreported")
                 }
-                if at != bad.offset || len != bad.length || merged != 1 {
-                    return Error("wrong range or committed prefix")
+                if at != bad.offset || len != bad.length || seen[1] || (width == 1 && merged != 1) {
+                    return Error("wrong range or merged after a fault")
                 }
             } else {
                 let Ok(stats) = result else {
@@ -815,7 +834,7 @@ pub fn scan_files_load_only_the_pages_they_need(tasks: Tasks) -> Result[(), Stri
             open_scan_source,
             load_scan_source,
             scan_row_numbers,
-            scoped fn(_i: u64, _j: u64, take part: u64) -> Result[(), Fault] {
+            scoped fn(_place: ScanPlace, take part: u64) -> Result[(), Fault] {
                 sum += part
                 Ok(())
             },
@@ -1105,8 +1124,7 @@ pub fn group_pieces_hold_the_selected_rows_in_order(tasks: Tasks) -> Result[(), 
     for n in 0u64 .. 12 {
         let (trial, workers) = (n / 2, 1 + n % 2 * 2)
         let source = scan_source(data, trial)
-        let mut next = 0u64
-        let mut parts = 0u64
+        let mut parts: List[(ScanPlace, Option[(u64, u64)])] = []
         let stats = scan_files(
             tasks,
             workers,
@@ -1120,28 +1138,31 @@ pub fn group_pieces_hold_the_selected_rows_in_order(tasks: Tasks) -> Result[(), 
             scan_pieces,
             1,
             scoped fn(
-                _i: u64,
-                _j: u64,
+                place: ScanPlace,
                 take checked: Option[(u64, u64)],
             ) -> Result[Option[Cell], Fault] {
-                parts += 1
-                let Some((first, end)) = checked else {
-                    return Ok(None)
-                }
-                next = next_selected(trial, next)
-                if next != first {
-                    return Error(Shape("row \(next) lost or read twice in query \(trial)"))
-                }
-                next = end
+                list.push(mut parts, (place, checked))
                 Ok(None)
             },
         )
             ?=> |f| "scan failed: \(reason(f))"
+        sort_parts(mut parts)
+        let mut next = 0u64
+        for (place, checked) in parts {
+            let Some((first, end)) = checked else {
+                continue
+            }
+            next = next_selected(trial, next)
+            if next != first || first != next_selected(trial, place.row) {
+                return Error("row \(next) lost or read twice in query \(trial)")
+            }
+            next = end
+        }
         if next_selected(trial, next) != PIECE_ROWS {
             return Error("query \(trial) lost row \(next)")
         }
-        if stats.groups != 1 || (parts > 1) != (workers > 1) {
-            return Error("query \(trial) read \(stats.groups) groups in \(parts) parts")
+        if stats.groups != 1 || (list.len(parts) > 1) != (workers > 1) {
+            return Error("query \(trial) read \(stats.groups) groups in \(list.len(parts)) parts")
         }
     }
     Ok(())
@@ -1272,8 +1293,7 @@ pub fn values_count_the_selected_rows(tasks: Tasks) -> Result[(), String] {
                 scan_piece_values,
                 1,
                 scoped fn(
-                    _i: u64,
-                    _j: u64,
+                    _place: ScanPlace,
                     take part: (Shared[List[u64]], bool),
                 ) -> Result[Option[Cell], Fault] {
                     let (counts, counted) = take part
@@ -1486,8 +1506,8 @@ fn scan_top(
         open_scan_source,
         load_scan_source,
         scan_top_rows,
-        scoped fn(file: u64, _group: u64, take part: List[TopRow]) -> Result[Option[Cell], Fault] {
-            let base: i64 = int.narrow(file * 1000)
+        scoped fn(place: ScanPlace, take part: List[TopRow]) -> Result[Option[Cell], Fault] {
+            let base: i64 = int.narrow(place.file * 1000)
             // Alone, a worker knows the last bound and sends no row behind it.
             if workers == 1 && list.len(kept) == k {
                 let last = TopRow(key: kept[k - 1].key, row: int.I64_MAX)
@@ -1583,11 +1603,7 @@ pub fn top_scans_refuse_a_key_outside_the_projection(tasks: Tasks) -> Result[(),
         open_scan_source,
         load_scan_source,
         scan_top_rows,
-        scoped fn(
-            _file: u64,
-            _group: u64,
-            take _part: List[TopRow],
-        ) -> Result[Option[Cell], Fault] {
+        scoped fn(_place: ScanPlace, take _part: List[TopRow]) -> Result[Option[Cell], Fault] {
             Ok(None)
         },
     )

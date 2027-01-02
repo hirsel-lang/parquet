@@ -3,7 +3,7 @@
 This executable measures `parquet.scan_files_parallel` against generated,
 in-memory Parquet files. Use the same input count when comparing worker
 counts. Range reads, footer parsing, projection, worker startup and shutdown,
-decompression, filtering, grouped aggregates and ordered merging are timed.
+decompression, filtering, grouped aggregates and merging are timed.
 Generating the input and comparing answers happen outside each
 sample. A warm-up scan runs first. This workload excludes disk and network
 latency.

@@ -214,12 +214,14 @@ To execute one query across immutable files, call
   `col_var_at(group, col, row)` borrows text or binary bytes, resolving any
   dictionary ID. Nulls and excluded rows give `Missing` or empty bytes.
   `group_row_kept` and `col_cell` tell them apart from empty values.
-- `merge(file, group, take partial)` runs on the coordinator in file order
-  and original row-group order, and the parts of a group in row order. A failure leaves earlier merges visible.
-  Returning an error from `merge` stops further merges and closes the pool.
+- `merge(place, take partial)` runs on the coordinator as soon as a fold has
+  finished, so the results come in any order. `place` has the `file`, the `group` and
+  the first `row` of the fold. Places compare in the order of the rows. Sort by them when the
+  order matters, as it does for a list of rows or a sum of floats. Returning an error
+  from `merge` stops further merges and closes the pool.
 
-Each worker folds one group or part and has the next one waiting, and at most
-three per worker are started or waiting to merge. A waiting one costs only
+Each worker folds one group or part and has the next one waiting, so at most
+two per worker are started and not merged. A waiting one costs only
 its plan and a finished one only its partial result. The plans of all files stay
 in memory for the whole scan. Set the root memory limit
 for a few decoded pages of every column per worker, those partials, your

@@ -233,8 +233,9 @@ fn run_scan_step[H, C: cross, A: cross](
 /// `fold` runs for each row group whose statistics do not rule it out, and reads its rows with
 /// `each_rows`. A group that holds much of what the scan has left comes in several parts, each
 /// with a fold of its own, so that every worker has a share of it. Merge runs on the calling
-/// unit and gets one result per fold in the order of files, row groups and rows. An error
-/// leaves the already merged prefix visible and stops further merges.
+/// unit and gets one result per fold as the folds finish, with the place of its rows. So a slow
+/// fold holds up no other, and a merge that depends on the order has to sort by place. An
+/// error stops further merges.
 pub fn scan_files_parallel[H, C: cross, A: cross](
     tasks: Tasks,
     workers: u64,
@@ -245,7 +246,7 @@ pub fn scan_files_parallel[H, C: cross, A: cross](
     open_file: fn(C, u64) -> Result[(H, u64), Fault],
     load: fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault],
     fold: fn(mut GroupReader[H], mut C) -> Result[A, Fault],
-    merge: scoped fn(u64, u64, take A) -> Result[(), Fault],
+    merge: scoped fn(ScanPlace, take A) -> Result[(), Fault],
 ) -> Result[ScanStats, Fault] {
     scan_files(
         tasks,
@@ -257,11 +258,19 @@ pub fn scan_files_parallel[H, C: cross, A: cross](
         load,
         fold,
         PART_BYTES,
-        scoped fn(file: u64, group: u64, take a: A) -> Result[Option[Cell], Fault] {
-            merge(file, group, take a)?
+        scoped fn(place: ScanPlace, take a: A) -> Result[Option[Cell], Fault] {
+            merge(place, take a)?
             Ok(None)
         },
     )
+}
+
+/// Where the rows of a fold start: at row `row` of row group `group` in file `file`. Places
+/// compare in the order of the rows.
+pub type ScanPlace: plain + cross + key + ordered {
+    file: u64,
+    group: u64,
+    row: u64,
 }
 
 /// The column that ranks the rows of `scan_files_top`, lowest or highest value first.
@@ -333,8 +342,6 @@ fn can_win(s: Stats, best: Option[Cell], rows: u64, bound: Cell, low: bool) -> b
 /// later reads only rows whose key is at least as good, ties included, and a group whose
 /// statistics rule that out is skipped. Rows with a null or NaN key must rank last,
 /// because no bound lets them through. `by` has to be one of the query's columns.
-///
-/// Merges come in the order the groups are visited.
 pub fn scan_files_top[H, C: cross, A: cross](
     tasks: Tasks,
     workers: u64,
@@ -346,7 +353,7 @@ pub fn scan_files_top[H, C: cross, A: cross](
     open_file: fn(C, u64) -> Result[(H, u64), Fault],
     load: fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault],
     fold: fn(mut GroupReader[H], mut C) -> Result[A, Fault],
-    merge: scoped fn(u64, u64, take A) -> Result[Option[Cell], Fault],
+    merge: scoped fn(ScanPlace, take A) -> Result[Option[Cell], Fault],
 ) -> Result[ScanStats, Fault] {
     scan_files(
         tasks,
@@ -374,13 +381,13 @@ fn scan_files[H, C: cross, A: cross](
     load: LoadRange[H],
     fold: fn(mut GroupReader[H], mut C) -> Result[A, Fault],
     part_bytes: u64,
-    merge: scoped fn(u64, u64, take A) -> Result[Option[Cell], Fault],
+    merge: scoped fn(ScanPlace, take A) -> Result[Option[Cell], Fault],
 ) -> Result[ScanStats, Fault] {
     let mut stats = ScanStats(files: 0, groups: 0, skipped: 0, bytes_read: 0, workers: 0)
     if files == 0 {
         return Ok(stats)
     }
-    let mut pool = open_ordered::[ScanJob[H, C, A], C, ScanPart[A]](tasks, workers, run_scan_step)?
+    let mut pool = open_jobs::[ScanJob[H, C, A], C, ScanPart[A]](tasks, workers, run_scan_step)?
     stats.workers = pool.workers
     let scanned = scan_on(
         mut pool,
@@ -394,7 +401,7 @@ fn scan_files[H, C: cross, A: cross](
         part_bytes,
         merge,
     )
-    close_ordered(take pool)
+    close_jobs(take pool)
     scanned?
     Ok(stats)
 }
@@ -422,7 +429,7 @@ fn stored_bytes(grp: GroupSpanRef) -> u64 {
 }
 
 fn scan_on[H, C: cross, A: cross](
-    mut pool: OrderedPool[ScanJob[H, C, A], C, ScanPart[A]],
+    mut pool: JobPool[ScanJob[H, C, A], C, ScanPart[A]],
     mut stats: ScanStats,
     files: u64,
     wanted: Shared[ScanRequest],
@@ -431,37 +438,46 @@ fn scan_on[H, C: cross, A: cross](
     load: LoadRange[H],
     fold: fn(mut GroupReader[H], mut C) -> Result[A, Fault],
     part_bytes: u64,
-    merge: scoped fn(u64, u64, take A) -> Result[Option[Cell], Fault],
+    merge: scoped fn(ScanPlace, take A) -> Result[Option[Cell], Fault],
 ) -> Result[(), Fault] {
-    let mut opened: List[ScanFile] = list.with_capacity(files)
+    let mut footers: List[Option[ScanFile]] = list.with_capacity(files)
+    for _ in 0u64 .. files {
+        list.push(mut footers, None)
+    }
     let mut asked = 0u64
-    fold_ordered(
+    fold_jobs(
         mut pool,
         context,
-        scoped fn(_bound: Option[Cell]) -> Result[Option[OrderedJob[ScanJob[H, C, A]]], Fault] {
+        scoped fn(_bound: Option[Cell]) -> Result[Option[(u64, ScanJob[H, C, A])], Fault] {
             if asked == files {
                 return Ok(None)
             }
             let file = asked
             asked += 1
             let step: ScanStep[H, C, A] = ReadFooter(shared.share(wanted))
-            let job = ScanJob(file, open_file, load, step: take step)
-            Ok(Some(OrderedJob(file, group: 0, job: take job)))
+            Ok(Some((file, ScanJob(file, open_file, load, step: take step))))
         },
-        scoped fn(_file: u64, _group: u64, take part: ScanPart[A]) -> Result[Option[Cell], Fault] {
+        scoped fn(file: u64, take part: ScanPart[A]) -> Result[Option[Cell], Fault] {
             let FooterRead(take f) = take part else {
                 return Error(Decode)
             }
-            if !list.is_empty(opened) {
-                check_scan_columns(opened[0].meta, f.meta)?
-            }
-            stats.files += 1
-            stats.skipped += f.skipped
-            stats.bytes_read += f.metadata_bytes
-            list.push(mut opened, take f)
+            footers[file] = Some(take f)
             Ok(None)
         },
     )?
+    let mut opened: List[ScanFile] = list.with_capacity(files)
+    for take footer in footers {
+        let Some(take f) = footer else {
+            return Error(Decode)
+        }
+        if !list.is_empty(opened) {
+            check_scan_columns(opened[0].meta, f.meta)?
+        }
+        stats.files += 1
+        stats.skipped += f.skipped
+        stats.bytes_read += f.metadata_bytes
+        list.push(mut opened, take f)
+    }
     let key = opened[0].key
     let low = match wanted.by {
         Some(Highest(_)) => false,
@@ -492,10 +508,10 @@ fn scan_on[H, C: cross, A: cross](
     let mut from = 0u64
     let mut stored = 0u64
     let mut loaded = 0u64
-    fold_ordered(
+    fold_jobs(
         mut pool,
         context,
-        scoped fn(bound: Option[Cell]) -> Result[Option[OrderedJob[ScanJob[H, C, A]]], Fault] {
+        scoped fn(bound: Option[Cell]) -> Result[Option[(ScanPlace, ScanJob[H, C, A])], Fault] {
             while next < list.len(ranked) {
                 let RankedGroup(file, group, best) = ranked[next]
                 let rest = group.grp.rows - from
@@ -555,47 +571,38 @@ fn scan_on[H, C: cross, A: cross](
                     C,
                     A,
                 ] = FoldRows(shared.share(meta), clone(group), start, to, take term, fold)
-                return Ok(Some(OrderedJob(
-                    file,
-                    group: group.grp.group_idx,
-                    job: ScanJob(file, open_file, load, step: take step),
-                )))
+                let place = ScanPlace(file, group: group.grp.group_idx, row: start)
+                return Ok(Some((place, ScanJob(file, open_file, load, step: take step))))
             }
             Ok(None)
         },
-        scoped fn(file: u64, group: u64, take part: ScanPart[A]) -> Result[Option[Cell], Fault] {
+        scoped fn(place: ScanPlace, take part: ScanPart[A]) -> Result[Option[Cell], Fault] {
             let RowsFolded(read, take a) = take part else {
                 return Error(Decode)
             }
             loaded += read
-            Ok(ranking_key(merge(file, group, take a)?))
+            Ok(ranking_key(merge(place, take a)?))
         },
     )?
     stats.bytes_read += loaded
     Ok(())
 }
 
-type OrderedJob[J: cross] {
-    file: u64,
-    group: u64,
-    job: J,
-}
-
-// What a worker of `fold_ordered` gets, keeps and returns. Its first job brings the context of
+// What a worker of `fold_jobs` gets, keeps and returns. Its first job brings the context of
 // all its jobs.
-type Ordered[
+type Work[
     J: cross,
     C: cross,
     A: cross,
-]: cross = Todo(J, Option[C], RunOrdered[J, C, A]) | Held(C) | Done(A)
+]: cross = Todo(J, Option[C], RunJob[J, C, A]) | Held(C) | Done(A)
 
-type RunOrdered[J, C, A] = fn(take J, mut C, mut DecodeReuse) -> Result[A, Fault]
+type RunJob[J, C, A] = fn(take J, mut C, mut DecodeReuse) -> Result[A, Fault]
 
-fn run_ordered[J: cross, C: cross, A: cross](
-    take item: Ordered[J, C, A],
-    mut kept: Option[Ordered[J, C, A]],
+fn run_job[J: cross, C: cross, A: cross](
+    take item: Work[J, C, A],
+    mut kept: Option[Work[J, C, A]],
     mut zr: DecodeReuse,
-) -> Result[Ordered[J, C, A], Fault] {
+) -> Result[Work[J, C, A], Fault] {
     let Todo(take job, take brought, run) = take item else {
         return Error(Decode)
     }
@@ -608,26 +615,26 @@ fn run_ordered[J: cross, C: cross, A: cross](
     Error(Decode)
 }
 
-// Workers that run one job after another and give the results back in the order of the jobs.
+// Workers that run one job after another.
 // Without a pool the calling unit runs them itself with the context in `own`. `ready` tells
 // which workers have theirs.
-type OrderedPool[J: cross, C: cross, A: cross] {
-    pool: Option[FoldPool[(), Ordered[J, C, A]]],
+type JobPool[J: cross, C: cross, A: cross] {
+    pool: Option[FoldPool[(), Work[J, C, A]]],
     workers: u64,
-    run: RunOrdered[J, C, A],
+    run: RunJob[J, C, A],
     ready: List[bool],
     own: Option[C],
 }
 
-fn open_ordered[J: cross, C: cross, A: cross](
+fn open_jobs[J: cross, C: cross, A: cross](
     tasks: Tasks,
     workers: u64,
-    run: RunOrdered[J, C, A],
-) -> Result[OrderedPool[J, C, A], Fault] {
+    run: RunJob[J, C, A],
+) -> Result[JobPool[J, C, A], Fault] {
     if workers > 1 {
-        let pool = open_fold_pool_parallel::[(), Ordered[J, C, A]](tasks, workers)?
+        let pool = open_fold_pool_parallel::[(), Work[J, C, A]](tasks, workers)?
         if pool.workers > 1 {
-            return Ok(OrderedPool(
+            return Ok(JobPool(
                 workers: pool.workers,
                 ready: list.filled(list.len(pool.txs), false),
                 pool: Some(take pool),
@@ -637,32 +644,33 @@ fn open_ordered[J: cross, C: cross, A: cross](
         }
         close_fold_pool_parallel(take pool)
     }
-    Ok(OrderedPool(workers: 1, pool: None, run, ready: [], own: None))
+    Ok(JobPool(workers: 1, pool: None, run, ready: [], own: None))
 }
 
-fn close_ordered[J: cross, C: cross, A: cross](take pool: OrderedPool[J, C, A]) {
-    let OrderedPool(pool: take pool, ..) = take pool
+fn close_jobs[J: cross, C: cross, A: cross](take pool: JobPool[J, C, A]) {
+    let JobPool(pool: take pool, ..) = take pool
     if let Some(take inner) = pool {
         close_fold_pool_parallel(take inner)
     }
 }
 
 // Runs every job of `next` with the context of its worker, which comes from `context`.
+// `emit` gets each result as soon as it is there, with the label that `next` gave its job.
 // After an error the pool can only be closed.
 // `emit` may return a key that bounds the rows still wanted. `next` gets the latest one.
-fn fold_ordered[J: cross, C: cross, A: cross](
-    mut pool: OrderedPool[J, C, A],
+fn fold_jobs[L: plain, J: cross, C: cross, A: cross](
+    mut pool: JobPool[J, C, A],
     context: scoped fn() -> C,
-    next: scoped fn(Option[Cell]) -> Result[Option[OrderedJob[J]], Fault],
-    emit: scoped fn(u64, u64, take A) -> Result[Option[Cell], Fault],
+    next: scoped fn(Option[Cell]) -> Result[Option[(L, J)], Fault],
+    emit: scoped fn(L, take A) -> Result[Option[Cell], Fault],
 ) -> Result[(), Fault] {
     if let Some(inner) = pool.pool {
-        return parallel_ordered::[J, C, A](inner, context, mut pool.ready, next, pool.run, emit)
+        return parallel_jobs::[L, J, C, A](inner, context, mut pool.ready, next, pool.run, emit)
     }
     let mut zr = new_decode_reuse()
     let mut bound: Option[Cell] = None
     loop {
-        let Some(OrderedJob(file, group, take job)) = next(bound)? else {
+        let Some((label, take job)) = next(bound)? else {
             return Ok(())
         }
         if option.is_none(pool.own) {
@@ -670,56 +678,48 @@ fn fold_ordered[J: cross, C: cross, A: cross](
         }
         let run = pool.run
         if let Some(mut ctx) = pool.own {
-            bound = emit(file, group, run(take job, mut ctx, mut zr)?)?
+            bound = emit(label, run(take job, mut ctx, mut zr)?)?
         }
     }
 }
 
-// A worker folds one part and has the next one waiting, so it never idles until the
-// calling unit answers.
-const GROUPS_PER_WORKER: u64 = 2
+// A worker folds one part and has the next one waiting, so it goes on while the calling unit
+// merges.
+const JOBS_PER_WORKER: u64 = 2
 
-// Groups started or waiting for an earlier one, for each worker. Results still come out in
-// order, and the extra ones keep the other workers busy behind a slow group.
-const WINDOW_PER_WORKER: u64 = 3
-
-fn parallel_ordered[J: cross, C: cross, A: cross](
-    pool: FoldPool[(), Ordered[J, C, A]],
+fn parallel_jobs[L: plain, J: cross, C: cross, A: cross](
+    pool: FoldPool[(), Work[J, C, A]],
     context: scoped fn() -> C,
     mut ready: List[bool],
-    next: scoped fn(Option[Cell]) -> Result[Option[OrderedJob[J]], Fault],
-    run: RunOrdered[J, C, A],
-    emit: scoped fn(u64, u64, take A) -> Result[Option[Cell], Fault],
+    next: scoped fn(Option[Cell]) -> Result[Option[(L, J)], Fault],
+    run: RunJob[J, C, A],
+    emit: scoped fn(L, take A) -> Result[Option[Cell], Fault],
 ) -> Result[(), Fault] {
     let Some(rx) = pool.rx else {
         return Error(Decode)
     }
     let step: fn(
-        take Ordered[J, C, A],
-        mut Option[Ordered[J, C, A]],
+        take Work[J, C, A],
+        mut Option[Work[J, C, A]],
         mut DecodeReuse,
-    ) -> Result[Ordered[J, C, A], Fault] = run_ordered
-    let width = pool.workers * WINDOW_PER_WORKER
-    let mut slots: List[Option[Result[A, Fault]]] = list.with_capacity(width)
-    for _ in 0u64 .. width {
-        list.push(mut slots, None)
-    }
-    let mut labels: List[(u64, u64)] = list.filled(width, (0u64, 0u64))
+    ) -> Result[Work[J, C, A], Fault] = run_job
     let mut waiting: List[u64] = list.filled(list.len(pool.txs), 0u64)
-    let mut head = 0u64
-    let mut queued = 0u64
+    let mut labels: List[L] = []
+    let mut running = 0u64
     let mut ended = false
     let mut bound: Option[Cell] = None
-    let mut stage_fault: Option[Fault] = None
+    // The fault of the first job that failed. Jobs start in order, so once the running ones have
+    // finished, no earlier one can fail.
+    let mut failed: Option[(u64, Fault)] = None
     loop {
-        while queued < width && !ended {
+        while !ended {
             let mut w = pool.idle[0]
             for other in pool.idle {
                 if waiting[other] < waiting[w] {
                     w = other
                 }
             }
-            if waiting[w] == GROUPS_PER_WORKER {
+            if waiting[w] == JOBS_PER_WORKER {
                 break
             }
             match next(bound) {
@@ -727,80 +727,71 @@ fn parallel_ordered[J: cross, C: cross, A: cross](
                     ended = true
                 },
                 Error(take e) => {
-                    stage_fault = Some(take e)
+                    failed = Some((list.len(labels), take e))
                     ended = true
                 },
-                Ok(Some(OrderedJob(file, group, take job))) => {
-                    let slot = (head + queued) % width
-                    labels[slot] = (file, group)
+                Ok(Some((label, take job))) => {
                     let fresh = if ready[w] {
                         None
                     } else {
                         Some(context())
                     }
                     ready[w] = true
-                    let item: Ordered[J, C, A] = Todo(take job, take fresh, run)
-                    let req: FoldPoolReq[(), Ordered[J, C, A]] = FoldWhole(slot, take item, step)
-                    let st = send_fold_pool_req::[(), Ordered[J, C, A]](pool.txs, w, take req)
+                    let item: Work[J, C, A] = Todo(take job, take fresh, run)
+                    let req: FoldPoolReq[
+                        (),
+                        Work[J, C, A],
+                    ] = FoldWhole(list.len(labels), take item, step)
+                    let st = send_fold_pool_req::[(), Work[J, C, A]](pool.txs, w, take req)
                     if st == 1 {
-                        return Error(drain_fold_pool_down::[(), Ordered[J, C, A]](rx, w))
+                        return Error(drain_fold_pool_down::[(), Work[J, C, A]](rx, w))
                     }
                     if st != 0 {
                         return Error(Shape("worker channel missing"))
                     }
                     waiting[w] += 1
-                    queued += 1
+                    list.push(mut labels, label)
+                    running += 1
                 },
             }
         }
-        if queued == 0 {
+        if running == 0 {
             break
         }
-        // Hear from every finished worker before a merge, so none waits for it.
-        let ready = option.is_some(slots[head])
-        let heard = if ready {
-            match conn.try_receive(rx) {
-                Ok(take m) => Some(take m),
-                Error(Capacity(k)) => return Error(inbox_err_fault(Capacity(k))),
-                Error(Empty | Closed) => None,
-            }
-        } else {
-            match conn.receive(rx) {
-                Ok(take m) => Some(take m),
-                Error(e) => return Error(inbox_err_fault(e)),
-            }
+        let heard = match conn.receive(rx) {
+            Ok(take m) => take m,
+            Error(e) => return Error(inbox_err_fault(e)),
         }
         match take heard {
-            Some(FoldWholeOk(w, slot, Done(take a))) => {
+            FoldWholeOk(w, job, Done(take a)) => {
                 waiting[w] -= 1
-                slots[slot] = Some(Ok(take a))
-            },
-            Some(FoldPoolErr(w, slot, take fm)) => {
-                waiting[w] -= 1
-                slots[slot] = Some(Error(unpack_fault(fm)))
-                ended = true
-            },
-            Some(FoldPoolDown(_, take opt)) => return Error(worker_down_fault(take opt)),
-            Some(
-                parquet.FoldWholeOk(..)
-                    | parquet.FoldPoolReady(..)
-                    | parquet.FoldInflated(..)
-                    | parquet.FoldPoolPart(..)
-                    | parquet.FoldPoolMorselOk(..)
-                    | parquet.FoldPoolStage1Ok(..),
-            ) => return Error(Decode),
-            None => {
-                let Some(take result) = replace(mut slots[head], None) else {
-                    return Error(Decode)
+                running -= 1
+                if option.is_none(failed) {
+                    bound = emit(labels[job], take a)?
                 }
-                let (file, group) = labels[head]
-                bound = emit(file, group, result?)?
-                queued -= 1
-                head = (head + 1) % width
             },
+            FoldPoolErr(w, job, take fm) => {
+                waiting[w] -= 1
+                running -= 1
+                ended = true
+                let first = match failed {
+                    Some((other, _)) => job < other,
+                    None => true,
+                }
+                if first {
+                    failed = Some((job, unpack_fault(fm)))
+                }
+            },
+            FoldPoolDown(_, take opt) => return Error(worker_down_fault(take opt)),
+            parquet.FoldWholeOk(..)
+                | parquet.FoldPoolReady(..)
+                | parquet.FoldInflated(..)
+                | parquet.FoldPoolPart(..)
+                | parquet.FoldPoolMorselOk(..)
+                | parquet.FoldPoolStage1Ok(..) => return Error(Decode),
         }
     }
-    if let Some(take e) = take stage_fault {
+    if let Some((_, take e)) = take failed {
         return Error(take e)
     }
     Ok(())

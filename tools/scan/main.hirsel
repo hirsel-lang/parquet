@@ -310,7 +310,6 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), S
     for k in 0u64 .. samples + 1 {
         let mut got = empty()
         let mut merge_ns = 0u64
-        let mut previous: Option[(u64, u64)] = None
         let start = host.mono_ns(clock)
         let stats = parquet.scan_files_parallel(
             tasks,
@@ -324,14 +323,8 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, tasks: Tasks) -> Result[(), S
             open_source,
             load_source,
             aggregate,
-            scoped fn(file: u64, group: u64, take part: Totals) -> Result[(), parquet.Fault] {
+            scoped fn(_place: parquet.ScanPlace, take part: Totals) -> Result[(), parquet.Fault] {
                 let t = host.mono_ns(clock)
-                if let Some((i, j)) = previous {
-                    if file < i || (file == i && group <= j) {
-                        return Error(Shape("out of order result"))
-                    }
-                }
-                previous = Some((file, group))
                 got.rows += part.rows
                 got.ints += part.ints
                 got.scores += part.scores

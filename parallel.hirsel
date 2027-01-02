@@ -4163,42 +4163,50 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
         return Ok(list.new())
     }
     let meta = shared.new(build_read_meta_untyped(f, p, l)?)
-    let mut n = 0u64
-    let mut out: List[A] = list.with_capacity(count)
+    let mut results: List[Option[A]] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        list.push(mut results, None)
+    }
+    let mut next = 0u64
     let held = shared.new(HeldGroups(data: shared.share(data_sh), ctx: take ctx, fold))
-    let mut pool = open_ordered::[HeldJob[C, A], (), A](
+    let mut pool = open_jobs::[HeldJob[C, A], (), A](
         tasks,
         order.min(workers, count),
         fold_held_group,
     )?
-    let folded = fold_ordered(
+    let folded = fold_jobs(
         mut pool,
         scoped fn() -> () {
             ()
         },
-        scoped fn(_bound: Option[Cell]) -> Result[Option[OrderedJob[HeldJob[C, A]]], Fault] {
-            if n == count {
+        scoped fn(_bound: Option[Cell]) -> Result[Option[(u64, HeldJob[C, A])], Fault] {
+            if next == count {
                 return Ok(None)
             }
+            let n = next
             let grp = stage_group(n)?
-            n += 1
-            Ok(Some(OrderedJob(
-                file: 0,
-                group: grp.group_idx,
-                job: HeldJob(
-                    held: shared.share(held),
-                    meta: shared.share(meta),
-                    grp: shared.new(take grp),
-                ),
-            )))
+            next += 1
+            let job = HeldJob(
+                held: shared.share(held),
+                meta: shared.share(meta),
+                grp: shared.new(take grp),
+            )
+            Ok(Some((n, take job)))
         },
-        scoped fn(_i: u64, _j: u64, take a: A) -> Result[Option[Cell], Fault] {
-            list.push(mut out, take a)
+        scoped fn(n: u64, take a: A) -> Result[Option[Cell], Fault] {
+            results[n] = Some(take a)
             Ok(None)
         },
     )
-    close_ordered(take pool)
+    close_jobs(take pool)
     folded?
+    let mut out: List[A] = list.with_capacity(count)
+    for take result in results {
+        let Some(take a) = result else {
+            return Error(Decode)
+        }
+        list.push(mut out, take a)
+    }
     Ok(take out)
 }
 
