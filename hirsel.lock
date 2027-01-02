@@ -19,8 +19,8 @@ pkg_v1.Lock(
         ("hirsel.ai/snappy@1", LockRow(
             kind: Published(
                 version: "1.0.0",
-                root: "sha256:2d23d726ef42be866162679e79ea6f7244f5d75dc711f9b784e5ee70f1d66213",
-                source: Git(url: "https://github.com/hirsel-lang/formats", rev: "888bb877da834df7bb03b301d6ce219ba80aef29", dir: Some("packages/snappy")),
+                root: "sha256:b9017210fa8a37c910041d31e82d135b93ff13497eaffaa68d635a8a8e35f33c",
+                source: Git(url: "https://github.com/hirsel-lang/formats", rev: "2a347e335ade50a1fb1910f867d28602fa96bca5", dir: Some("packages/snappy")),
             ),
             edges: ["std@1"],
         )),
