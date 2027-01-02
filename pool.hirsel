@@ -2499,7 +2499,7 @@ type FoldPoolReq[
         Shared[C],
         fn(ColumnGroup, C) -> A,
     )
-    | FoldWhole(u64, A, fn(take A, mut DecodeReuse) -> Result[A, Fault])
+    | FoldWhole(u64, A, fn(take A, mut Option[A], mut DecodeReuse) -> Result[A, Fault])
     | FoldInflate(u64, Shared[Bytes], Shared[List[FrameSpan]], u64, u64)
     | FoldPoolColMorsel(
         u64,
@@ -2799,10 +2799,11 @@ fn answer_fold_req[C: shareable + cross, A: cross](
     take req: FoldPoolReq[C, A],
     worker_id: u64,
     tx: Client[FoldPoolRes[C, A]],
+    mut kept: Option[A],
     mut zr: DecodeReuse,
 ) -> FoldPoolRes[C, A] {
     match take req {
-        FoldWhole(slot, take a, run) => match run(take a, mut zr) {
+        FoldWhole(slot, take a, run) => match run(take a, mut kept, mut zr) {
             Ok(take a) => FoldWholeOk(worker_id, slot, take a),
             Error(take e) => FoldPoolErr(worker_id, slot, pack_fault(e)),
         },
@@ -3002,12 +3003,14 @@ fn fold_pool_worker[C: shareable + cross, A: cross](take init: FoldPoolInit[C, A
         return
     }
     let mut zr = worker_decode_reuse(workers)
+    // What a whole fold leaves for the next one on this worker.
+    let mut kept: Option[A] = None
     loop {
         let req = match conn.receive(rx) {
             Ok(take r) => take r,
             Error(_) => break,
         }
-        let res = answer_fold_req::[C, A](take req, worker_id, tx, mut zr)
+        let res = answer_fold_req::[C, A](take req, worker_id, tx, mut kept, mut zr)
         if let Error(_) = conn.send(tx, take res) {
             break
         }

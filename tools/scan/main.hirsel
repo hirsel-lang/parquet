@@ -208,7 +208,7 @@ fn load_source(mut file: File, at: u64, length: u64, mut buf: Bytes) -> Result[(
     Ok(())
 }
 
-fn aggregate(mut rows: parquet.GroupReader[File], s: Source) -> Result[Totals, parquet.Fault] {
+fn aggregate(mut rows: parquet.GroupReader[File], mut s: Source) -> Result[Totals, parquet.Fault] {
     let mut out = empty()
     parquet.each_rows(
         mut rows,

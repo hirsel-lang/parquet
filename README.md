@@ -176,11 +176,11 @@ footer through `open_staged` and returns the file metadata and bytes read.
 To execute one query across immutable files, call
 `scan_files_parallel(tasks, workers, files, query, limits, context, open_file, load, fold, merge)`.
 
-- `context()` runs on the calling unit, once for each file and once for each row
-  group. Its result moves to the worker that takes the file or group and is the
-  `ctx` of the other callbacks. It holds whatever they need, such as a directory and
-  the file names in the order you chose. It may hold a `Client`, so a fold can
-  send its rows on instead of returning them to `merge`.
+- `context()` runs on the calling unit, at most once for each worker. Its result is
+  the `ctx` of the other callbacks, and the worker keeps it for the whole scan. It
+  holds whatever they need, such as a directory and the file names in the order you
+  chose. It may hold a `Client`, so a fold can send its rows on instead of returning
+  them to `merge`, and lists that each fold fills again.
 - `open_file(ctx, i)` returns a handle on file `i`, counted from zero, and its
   byte length. The workers first open every file to read its footer, so a file
   that cannot be read or does not fit fails the scan before anything is merged.
@@ -193,7 +193,7 @@ To execute one query across immutable files, call
   skips groups using their statistics. For the rest, a worker loads and decodes
   projected and predicate chunks a few pages at a time, the predicate columns
   first, and skips the other columns' pages when none of their rows pass.
-- `fold(mut rows, ctx)` runs once for each of those row groups and returns its
+- `fold(mut rows, mut ctx)` runs once for each of those row groups and returns its
   partial result. It calls `each_rows(mut rows, step)`, which calls
   `step(group)` with a few pages of rows at a time, in order, and leaves out
   stretches without a selected row. A group that has none still gets its fold.

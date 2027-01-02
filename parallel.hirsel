@@ -4138,6 +4138,7 @@ type HeldJob[C: shareable + cross, A: cross]: cross {
 
 fn fold_held_group[C: shareable + cross, A: cross](
     take job: HeldJob[C, A],
+    mut _room: (),
     mut zr: DecodeReuse,
 ) -> Result[A, Fault] {
     let HeldJob(held, meta: packed, grp) = take job
@@ -4165,9 +4166,16 @@ fn fold_column_groups_run_parallel[C: shareable + cross, A: cross](
     let mut n = 0u64
     let mut out: List[A] = list.with_capacity(count)
     let held = shared.new(HeldGroups(data: shared.share(data_sh), ctx: take ctx, fold))
-    let pool = open_ordered::[HeldJob[C, A], A](tasks, order.min(workers, count), fold_held_group)?
+    let mut pool = open_ordered::[HeldJob[C, A], (), A](
+        tasks,
+        order.min(workers, count),
+        fold_held_group,
+    )?
     let folded = fold_ordered(
-        pool,
+        mut pool,
+        scoped fn() -> () {
+            ()
+        },
         scoped fn(_bound: Option[Cell]) -> Result[Option[OrderedJob[HeldJob[C, A]]], Fault] {
             if n == count {
                 return Ok(None)

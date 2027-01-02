@@ -31,7 +31,7 @@ fn open_apache_file(suite: Dir, i: u64) -> Result[(HostFile, u64), Fault] {
 
 fn scan_apache_rows(
     mut rows_of: GroupReader[HostFile],
-    _suite: Dir,
+    mut _suite: Dir,
 ) -> Result[List[(i64, u8)], Fault] {
     let mut rows: List[(i64, u8)] = list.new()
     each_rows(
@@ -262,7 +262,7 @@ fn scan_edges(group_size: u64, hits: bool, width: u8) -> Result[Bytes, String] {
     Ok(finish(take w))
 }
 
-fn scan_edge_value(mut rows: GroupReader[ScanHandle], _ctx: ScanSource) -> Result[i64, Fault] {
+fn scan_edge_value(mut rows: GroupReader[ScanHandle], mut _ctx: ScanSource) -> Result[i64, Fault] {
     let mut out: Option[i64] = None
     each_rows(
         mut rows,
@@ -394,7 +394,7 @@ type ScanTrial: key =
     | DecodeLimit
     | Complete
 
-fn scan_sum(mut rows: GroupReader[ScanHandle], _ctx: ScanSource) -> Result[i64, Fault] {
+fn scan_sum(mut rows: GroupReader[ScanHandle], mut _ctx: ScanSource) -> Result[i64, Fault] {
     let mut sum = 0i64
     each_rows(
         mut rows,
@@ -430,6 +430,7 @@ pub fn scan_files_limits_read_ahead_and_releases_workers_on_error(
             }
             let mut source = scan_source(data, 0)
             let mut merged = 0u64
+            let mut contexts = 0u64
             let mut l = limits()
             match trial {
                 NoInputs => {
@@ -466,6 +467,7 @@ pub fn scan_files_limits_read_ahead_and_releases_workers_on_error(
                 q,
                 l,
                 scoped fn() -> ScanSource {
+                    contexts += 1
                     clone(source)
                 },
                 open_scan_source,
@@ -494,6 +496,9 @@ pub fn scan_files_limits_read_ahead_and_releases_workers_on_error(
                         0u64
                     } else {
                         w
+                    }
+                    if contexts > w {
+                        return Error("a worker got a second context")
                     }
                     if stats.workers != width {
                         return Error("worker budget not restored")
@@ -551,7 +556,7 @@ fn scan_payload(g: ColumnGroup, n: u64) -> Bytes {
 
 fn scan_shared_payload(
     mut rows: GroupReader[ScanHandle],
-    source: ScanSource,
+    mut source: ScanSource,
 ) -> Result[Shared[Bytes], Fault] {
     Ok(shared.new(list.filled(source.arg, int.narrow(rows_group_index(rows)))))
 }
@@ -625,7 +630,7 @@ pub fn folds_transfer_large_shared_results_and_retain_them_after_close(
 // unrequested neighbours, so no two selected chunks can share a read.
 fn scan_wide_projection(
     mut rows: GroupReader[ScanHandle],
-    source: ScanSource,
+    mut source: ScanSource,
 ) -> Result[bool, Fault] {
     let mut seen = 0u64
     let mut right = true
@@ -745,7 +750,7 @@ pub fn scan_files_keeps_disjoint_reads_and_reports_a_short_middle_range(
     Ok(())
 }
 
-fn scan_row_numbers(mut rows: GroupReader[ScanHandle], _ctx: ScanSource) -> Result[u64, Fault] {
+fn scan_row_numbers(mut rows: GroupReader[ScanHandle], mut _ctx: ScanSource) -> Result[u64, Fault] {
     let mut sum = 0u64
     each_rows(
         mut rows,
@@ -1005,7 +1010,7 @@ fn misread_copy(g: ColumnGroup, rows: List[u64]) -> Result[Option[String], Fault
 }
 
 // Reads a group of the piece file and returns the rows after the last one it checked.
-fn scan_pieces(mut rows: GroupReader[ScanHandle], source: ScanSource) -> Result[u64, Fault] {
+fn scan_pieces(mut rows: GroupReader[ScanHandle], mut source: ScanSource) -> Result[u64, Fault] {
     let trial = source.arg
     let mut next = 0u64
     each_rows(
@@ -1203,7 +1208,7 @@ fn keep_top(mut rows: List[TopRow], k: u64, low: bool) {
 
 fn scan_top_rows(
     mut rows: GroupReader[ScanHandle],
-    _source: ScanSource,
+    mut _source: ScanSource,
 ) -> Result[List[TopRow], Fault] {
     let mut out: List[TopRow] = []
     let stats = [rows_stats(rows, 0), rows_stats(rows, 1)]

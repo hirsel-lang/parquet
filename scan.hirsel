@@ -98,11 +98,10 @@ type ScanStep[
         Shared[ReadMeta],
         ScanGroup,
         Option[CompiledPred],
-        fn(mut GroupReader[H], C) -> Result[A, Fault],
+        fn(mut GroupReader[H], mut C) -> Result[A, Fault],
     )
 
 type ScanJob[H, C: cross, A: cross]: cross {
-    ctx: C,
     file: u64,
     open_file: fn(C, u64) -> Result[(H, u64), Fault],
     load: LoadRange[H],
@@ -175,9 +174,10 @@ fn check_scan_columns(first: ReadMeta, m: ReadMeta) -> Result[(), Fault] {
 // Every job has a handle of its own, so groups share no file position.
 fn run_scan_step[H, C: cross, A: cross](
     take job: ScanJob[H, C, A],
+    mut ctx: C,
     mut zr: DecodeReuse,
 ) -> Result[ScanPart[A], Fault] {
-    let ScanJob(ctx: take ctx, file, open_file, load, step: take step) = take job
+    let ScanJob(file, open_file, load, step: take step) = take job
     let (take handle, size) = open_file(ctx, file)?
     match take step {
         ReadFooter(wanted) => {
@@ -209,7 +209,7 @@ fn run_scan_step[H, C: cross, A: cross](
                 take filter,
                 replace(mut zr, new_decode_reuse()),
             )
-            let folded = fold(mut group, ctx)
+            let folded = fold(mut group, mut ctx)
             let (loaded, take kept) = close_group_rows(take group)
             zr = take kept
             Ok(GroupFolded(loaded, folded?))
@@ -217,9 +217,9 @@ fn run_scan_step[H, C: cross, A: cross](
     }
 }
 
-/// Scan immutable files in ordinal order with one query. The calling unit calls `context`
-/// once for each file and once for each row group, and moves the result to the worker that
-/// takes it, so a context may hold what units cannot share, such as a `Client`.
+/// Scan immutable files in ordinal order with one query. Each worker has one context for all
+/// its files and row groups, which the calling unit makes with `context`. So a context may hold
+/// what units cannot share, such as a `Client`, and working memory for `fold` to use again.
 /// `open_file(ctx, i)`
 /// returns a handle on file `i` and its byte length, and `load` appends exactly
 /// the requested bytes into a buffer with exactly that much spare capacity.
@@ -240,7 +240,7 @@ pub fn scan_files_parallel[H, C: cross, A: cross](
     context: scoped fn() -> C,
     open_file: fn(C, u64) -> Result[(H, u64), Fault],
     load: fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault],
-    fold: fn(mut GroupReader[H], C) -> Result[A, Fault],
+    fold: fn(mut GroupReader[H], mut C) -> Result[A, Fault],
     merge: scoped fn(u64, u64, take A) -> Result[(), Fault],
 ) -> Result[ScanStats, Fault] {
     scan_files(
@@ -340,7 +340,7 @@ pub fn scan_files_top[H, C: cross, A: cross](
     context: scoped fn() -> C,
     open_file: fn(C, u64) -> Result[(H, u64), Fault],
     load: fn(mut H, u64, u64, mut Bytes) -> Result[(), Fault],
-    fold: fn(mut GroupReader[H], C) -> Result[A, Fault],
+    fold: fn(mut GroupReader[H], mut C) -> Result[A, Fault],
     merge: scoped fn(u64, u64, take A) -> Result[Option[Cell], Fault],
 ) -> Result[ScanStats, Fault] {
     scan_files(
@@ -365,17 +365,17 @@ fn scan_files[H, C: cross, A: cross](
     context: scoped fn() -> C,
     open_file: fn(C, u64) -> Result[(H, u64), Fault],
     load: LoadRange[H],
-    fold: fn(mut GroupReader[H], C) -> Result[A, Fault],
+    fold: fn(mut GroupReader[H], mut C) -> Result[A, Fault],
     merge: scoped fn(u64, u64, take A) -> Result[Option[Cell], Fault],
 ) -> Result[ScanStats, Fault] {
     let mut stats = ScanStats(files: 0, groups: 0, skipped: 0, bytes_read: 0, workers: 0)
     if files == 0 {
         return Ok(stats)
     }
-    let pool = open_ordered::[ScanJob[H, C, A], ScanPart[A]](tasks, workers, run_scan_step)?
+    let mut pool = open_ordered::[ScanJob[H, C, A], C, ScanPart[A]](tasks, workers, run_scan_step)?
     stats.workers = pool.workers
     let scanned = scan_on(
-        pool,
+        mut pool,
         mut stats,
         files,
         shared.new(take wanted),
@@ -391,20 +391,21 @@ fn scan_files[H, C: cross, A: cross](
 }
 
 fn scan_on[H, C: cross, A: cross](
-    pool: OrderedPool[ScanJob[H, C, A], ScanPart[A]],
+    mut pool: OrderedPool[ScanJob[H, C, A], C, ScanPart[A]],
     mut stats: ScanStats,
     files: u64,
     wanted: Shared[ScanRequest],
     context: scoped fn() -> C,
     open_file: fn(C, u64) -> Result[(H, u64), Fault],
     load: LoadRange[H],
-    fold: fn(mut GroupReader[H], C) -> Result[A, Fault],
+    fold: fn(mut GroupReader[H], mut C) -> Result[A, Fault],
     merge: scoped fn(u64, u64, take A) -> Result[Option[Cell], Fault],
 ) -> Result[(), Fault] {
     let mut opened: List[ScanFile] = list.with_capacity(files)
     let mut asked = 0u64
     fold_ordered(
-        pool,
+        mut pool,
+        context,
         scoped fn(_bound: Option[Cell]) -> Result[Option[OrderedJob[ScanJob[H, C, A]]], Fault] {
             if asked == files {
                 return Ok(None)
@@ -412,7 +413,7 @@ fn scan_on[H, C: cross, A: cross](
             let file = asked
             asked += 1
             let step: ScanStep[H, C, A] = ReadFooter(shared.share(wanted))
-            let job = ScanJob(ctx: context(), file, open_file, load, step: take step)
+            let job = ScanJob(file, open_file, load, step: take step)
             Ok(Some(OrderedJob(file, group: 0, job: take job)))
         },
         scoped fn(_file: u64, _group: u64, take part: ScanPart[A]) -> Result[Option[Cell], Fault] {
@@ -454,7 +455,8 @@ fn scan_on[H, C: cross, A: cross](
     let mut next = 0u64
     let mut loaded = 0u64
     fold_ordered(
-        pool,
+        mut pool,
+        context,
         scoped fn(bound: Option[Cell]) -> Result[Option[OrderedJob[ScanJob[H, C, A]]], Fault] {
             while next < list.len(ranked) {
                 let RankedGroup(file, group, best) = ranked[next]
@@ -488,7 +490,7 @@ fn scan_on[H, C: cross, A: cross](
                 return Ok(Some(OrderedJob(
                     file,
                     group: group.grp.group_idx,
-                    job: ScanJob(ctx: context(), file, open_file, load, step: take step),
+                    job: ScanJob(file, open_file, load, step: take step),
                 )))
             }
             Ok(None)
@@ -511,61 +513,83 @@ type OrderedJob[J: cross] {
     job: J,
 }
 
-// What a worker of `fold_ordered` gets and what it returns.
+// What a worker of `fold_ordered` gets, keeps and returns. Its first job brings the context of
+// all its jobs.
 type Ordered[
     J: cross,
+    C: cross,
     A: cross,
-]: cross = Todo(J, fn(take J, mut DecodeReuse) -> Result[A, Fault]) | Done(A)
+]: cross = Todo(J, Option[C], RunOrdered[J, C, A]) | Held(C) | Done(A)
 
-fn run_ordered[J: cross, A: cross](
-    take item: Ordered[J, A],
+type RunOrdered[J, C, A] = fn(take J, mut C, mut DecodeReuse) -> Result[A, Fault]
+
+fn run_ordered[J: cross, C: cross, A: cross](
+    take item: Ordered[J, C, A],
+    mut kept: Option[Ordered[J, C, A]],
     mut zr: DecodeReuse,
-) -> Result[Ordered[J, A], Fault] {
-    match take item {
-        Todo(take job, run) => Ok(Done(run(take job, mut zr)?)),
-        Done(take a) => Ok(Done(take a)),
+) -> Result[Ordered[J, C, A], Fault] {
+    let Todo(take job, take brought, run) = take item else {
+        return Error(Decode)
     }
+    if let Some(take ctx) = brought {
+        kept = Some(Held(take ctx))
+    }
+    if let Some(Held(mut ctx)) = kept {
+        return Ok(Done(run(take job, mut ctx, mut zr)?))
+    }
+    Error(Decode)
 }
 
 // Workers that run one job after another and give the results back in the order of the jobs.
-// Without a pool the calling unit runs them itself.
-type OrderedPool[J: cross, A: cross] {
-    pool: Option[FoldPool[(), Ordered[J, A]]],
+// Without a pool the calling unit runs them itself with the context in `own`. `ready` tells
+// which workers have theirs.
+type OrderedPool[J: cross, C: cross, A: cross] {
+    pool: Option[FoldPool[(), Ordered[J, C, A]]],
     workers: u64,
-    run: fn(take J, mut DecodeReuse) -> Result[A, Fault],
+    run: RunOrdered[J, C, A],
+    ready: List[bool],
+    own: Option[C],
 }
 
-fn open_ordered[J: cross, A: cross](
+fn open_ordered[J: cross, C: cross, A: cross](
     tasks: Tasks,
     workers: u64,
-    run: fn(take J, mut DecodeReuse) -> Result[A, Fault],
-) -> Result[OrderedPool[J, A], Fault] {
+    run: RunOrdered[J, C, A],
+) -> Result[OrderedPool[J, C, A], Fault] {
     if workers > 1 {
-        let pool = open_fold_pool_parallel::[(), Ordered[J, A]](tasks, workers)?
+        let pool = open_fold_pool_parallel::[(), Ordered[J, C, A]](tasks, workers)?
         if pool.workers > 1 {
-            return Ok(OrderedPool(workers: pool.workers, pool: Some(take pool), run))
+            return Ok(OrderedPool(
+                workers: pool.workers,
+                ready: list.filled(list.len(pool.txs), false),
+                pool: Some(take pool),
+                run,
+                own: None,
+            ))
         }
         close_fold_pool_parallel(take pool)
     }
-    Ok(OrderedPool(workers: 1, pool: None, run))
+    Ok(OrderedPool(workers: 1, pool: None, run, ready: [], own: None))
 }
 
-fn close_ordered[J: cross, A: cross](take pool: OrderedPool[J, A]) {
+fn close_ordered[J: cross, C: cross, A: cross](take pool: OrderedPool[J, C, A]) {
     let OrderedPool(pool: take pool, ..) = take pool
     if let Some(take inner) = pool {
         close_fold_pool_parallel(take inner)
     }
 }
 
-// Runs every job of `next`. After an error the pool can only be closed.
+// Runs every job of `next` with the context of its worker, which comes from `context`.
+// After an error the pool can only be closed.
 // `emit` may return a key that bounds the rows still wanted. `next` gets the latest one.
-fn fold_ordered[J: cross, A: cross](
-    pool: OrderedPool[J, A],
+fn fold_ordered[J: cross, C: cross, A: cross](
+    mut pool: OrderedPool[J, C, A],
+    context: scoped fn() -> C,
     next: scoped fn(Option[Cell]) -> Result[Option[OrderedJob[J]], Fault],
     emit: scoped fn(u64, u64, take A) -> Result[Option[Cell], Fault],
 ) -> Result[(), Fault] {
     if let Some(inner) = pool.pool {
-        return parallel_ordered::[J, A](inner, next, pool.run, emit)
+        return parallel_ordered::[J, C, A](inner, context, mut pool.ready, next, pool.run, emit)
     }
     let mut zr = new_decode_reuse()
     let mut bound: Option[Cell] = None
@@ -573,8 +597,13 @@ fn fold_ordered[J: cross, A: cross](
         let Some(OrderedJob(file, group, take job)) = next(bound)? else {
             return Ok(())
         }
+        if option.is_none(pool.own) {
+            pool.own = Some(context())
+        }
         let run = pool.run
-        bound = emit(file, group, run(take job, mut zr)?)?
+        if let Some(mut ctx) = pool.own {
+            bound = emit(file, group, run(take job, mut ctx, mut zr)?)?
+        }
     }
 }
 
@@ -586,16 +615,22 @@ const GROUPS_PER_WORKER: u64 = 2
 // order, and the extra ones keep the other workers busy behind a slow group.
 const WINDOW_PER_WORKER: u64 = 3
 
-fn parallel_ordered[J: cross, A: cross](
-    pool: FoldPool[(), Ordered[J, A]],
+fn parallel_ordered[J: cross, C: cross, A: cross](
+    pool: FoldPool[(), Ordered[J, C, A]],
+    context: scoped fn() -> C,
+    mut ready: List[bool],
     next: scoped fn(Option[Cell]) -> Result[Option[OrderedJob[J]], Fault],
-    run: fn(take J, mut DecodeReuse) -> Result[A, Fault],
+    run: RunOrdered[J, C, A],
     emit: scoped fn(u64, u64, take A) -> Result[Option[Cell], Fault],
 ) -> Result[(), Fault] {
     let Some(rx) = pool.rx else {
         return Error(Decode)
     }
-    let step: fn(take Ordered[J, A], mut DecodeReuse) -> Result[Ordered[J, A], Fault] = run_ordered
+    let step: fn(
+        take Ordered[J, C, A],
+        mut Option[Ordered[J, C, A]],
+        mut DecodeReuse,
+    ) -> Result[Ordered[J, C, A], Fault] = run_ordered
     let width = pool.workers * WINDOW_PER_WORKER
     let mut slots: List[Option[Result[A, Fault]]] = list.with_capacity(width)
     for _ in 0u64 .. width {
@@ -630,11 +665,17 @@ fn parallel_ordered[J: cross, A: cross](
                 Ok(Some(OrderedJob(file, group, take job))) => {
                     let slot = (head + queued) % width
                     labels[slot] = (file, group)
-                    let item: Ordered[J, A] = Todo(take job, run)
-                    let req: FoldPoolReq[(), Ordered[J, A]] = FoldWhole(slot, take item, step)
-                    let st = send_fold_pool_req::[(), Ordered[J, A]](pool.txs, w, take req)
+                    let fresh = if ready[w] {
+                        None
+                    } else {
+                        Some(context())
+                    }
+                    ready[w] = true
+                    let item: Ordered[J, C, A] = Todo(take job, take fresh, run)
+                    let req: FoldPoolReq[(), Ordered[J, C, A]] = FoldWhole(slot, take item, step)
+                    let st = send_fold_pool_req::[(), Ordered[J, C, A]](pool.txs, w, take req)
                     if st == 1 {
-                        return Error(drain_fold_pool_down::[(), Ordered[J, A]](rx, w))
+                        return Error(drain_fold_pool_down::[(), Ordered[J, C, A]](rx, w))
                     }
                     if st != 0 {
                         return Error(Shape("worker channel missing"))
