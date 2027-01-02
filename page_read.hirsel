@@ -20,7 +20,8 @@ type Header {
 }
 
 fn parse_page_header(b: Bytes, mut at: u64) -> Result[Header, Fault] {
-    let mut prev = 0i64
+    let mut s = no_scalars()
+    let mut id = 0i64
     let mut h = Header(
         kind: OtherPage,
         plain: 0,
@@ -35,106 +36,53 @@ fn parse_page_header(b: Bytes, mut at: u64) -> Result[Header, Fault] {
         raw_stats: None,
         ready: None,
     )
-    let mut seen_type = false
     loop {
-        let (id, kind) = read_field(b, mut at, mut prev)?
+        let kind = read_scalars(b, mut at, mut id, mut s)?
         if kind == T_STOP {
             break
         }
-        match id {
-            1 if kind == T_I32 => {
-                seen_type = true
-                h.kind = match read_count(b, mut at)? {
-                    0 => DataV1,
-                    2 => Dict,
-                    3 => DataV2,
-                    _ => OtherPage,
-                }
-            },
-            2 if kind == T_I32 => {
-                h.plain = read_count(b, mut at)?
-            },
-            3 if kind == T_I32 => {
-                h.stored = read_count(b, mut at)?
-            },
-            5 if kind == T_STRUCT => {
-                let mut p = 0i64
-                loop {
-                    let (field, t) = read_field(b, mut at, mut p)?
-                    if t == T_STOP {
-                        break
-                    }
-                    match field {
-                        1 if t == T_I32 => {
-                            h.values = read_count(b, mut at)?
-                        },
-                        2 if t == T_I32 => {
-                            h.encoding = read_count(b, mut at)?
-                        },
-                        3 if t == T_I32 => {
-                            h.def_encoding = read_count(b, mut at)?
-                        },
-                        5 if t == T_STRUCT => {
-                            h.raw_stats = Some(parse_stats(b, mut at)?)
-                        },
-                        _ => skip(b, mut at, t, false, 2)?,
-                    }
-                }
-            },
-            7 if kind == T_STRUCT => {
-                let mut p = 0i64
-                loop {
-                    let (field, t) = read_field(b, mut at, mut p)?
-                    if t == T_STOP {
-                        break
-                    }
-                    match field {
-                        1 if t == T_I32 => {
-                            h.values = read_count(b, mut at)?
-                        },
-                        2 if t == T_I32 => {
-                            h.encoding = read_count(b, mut at)?
-                        },
-                        _ => skip(b, mut at, t, false, 2)?,
-                    }
-                }
-            },
-            8 if kind == T_STRUCT => {
-                let mut p = 0i64
-                loop {
-                    let (field, t) = read_field(b, mut at, mut p)?
-                    if t == T_STOP {
-                        break
-                    }
-                    match field {
-                        1 if t == T_I32 => {
-                            h.values = read_count(b, mut at)?
-                        },
-                        2 if t == T_I32 => {
-                            h.nulls = Some(read_count(b, mut at)?)
-                        },
-                        4 if t == T_I32 => {
-                            h.encoding = read_count(b, mut at)?
-                        },
-                        5 if t == T_I32 => {
-                            h.def_bytes = read_count(b, mut at)?
-                        },
-                        6 if t == T_I32 => {
-                            h.rep_bytes = read_count(b, mut at)?
-                        },
-                        7 if t == T_TRUE || t == T_FALSE => {
-                            h.compressed = field_bool(t)?
-                        },
-                        _ => skip(b, mut at, t, false, 2)?,
-                    }
-                }
-            },
-            _ => skip(b, mut at, kind, false, 1)?,
+        if kind != T_STRUCT || (id != 5 && id != 7 && id != 8) {
+            skip(b, mut at, kind, false, 1)?
+            continue
         }
+        let mut page = no_scalars()
+        let mut field = 0i64
+        loop {
+            let nested = read_scalars(b, mut at, mut field, mut page)?
+            if nested == T_STOP {
+                break
+            }
+            if id == 5 && field == 5 && nested == T_STRUCT {
+                h.raw_stats = Some(parse_stats(b, mut at)?)
+            } else {
+                skip(b, mut at, nested, false, 2)?
+            }
+        }
+        h.values = option.unwrap_or(count_of(page, 1, T_I32)?, h.values)
+        if id != 8 {
+            h.encoding = option.unwrap_or(count_of(page, 2, T_I32)?, h.encoding)
+            if id == 5 {
+                h.def_encoding = option.unwrap_or(count_of(page, 3, T_I32)?, h.def_encoding)
+            }
+            continue
+        }
+        h.nulls = count_of(page, 2, T_I32)?
+        h.encoding = option.unwrap_or(count_of(page, 4, T_I32)?, h.encoding)
+        h.def_bytes = option.unwrap_or(count_of(page, 5, T_I32)?, 0)
+        h.rep_bytes = option.unwrap_or(count_of(page, 6, T_I32)?, 0)
+        h.compressed = option.unwrap_or(bool_of(page, 7), true)
     }
-    if !seen_type {
+    let Some(type_id) = count_of(s, 1, T_I32)? else {
         return Error(corrupt("page header without a type"))
     }
+    h.kind = match type_id {
+        0 => DataV1,
+        2 => Dict,
+        3 => DataV2,
+        _ => OtherPage,
+    }
+    h.plain = option.unwrap_or(count_of(s, 2, T_I32)?, 0)
+    h.stored = option.unwrap_or(count_of(s, 3, T_I32)?, 0)
     Ok(take h)
 }
 

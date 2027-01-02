@@ -37,12 +37,20 @@ fn read_varint(b: Bytes, mut at: u64) -> Result[u64, Fault] {
         return Error(Truncated)
     }
     let first = b[at]
-    at += 1
     if first < 0x80 {
+        at += 1
         return Ok(int.widen(first))
     }
-    let mut value: u64 = int.widen(first & 0x7f)
-    let mut shift = 7u64
+    if n - at >= 8 {
+        let w: u64 = list.word_le(b, at)
+        let ends = (w ^ int.U64_MAX) & 0x8080808080808080
+        if ends != 0 {
+            at += int.widen(int.trailing_zeros(ends) + 1) / 8
+            return Ok(varint_bits(w & (ends ^ (ends - 1))))
+        }
+    }
+    let mut value = 0u64
+    let mut shift = 0u64
     loop {
         if at >= n {
             return Error(Truncated)
@@ -60,6 +68,13 @@ fn read_varint(b: Bytes, mut at: u64) -> Result[u64, Fault] {
     }
 }
 
+// Joins the low seven bits of each byte.
+fn varint_bits(w: u64) -> u64 noalloc {
+    let pairs = (w & 0x007f007f007f007f) | ((w & 0x7f007f007f007f00) >> 1)
+    let fours = (pairs & 0x00003fff00003fff) | ((pairs & 0x3fff00003fff0000) >> 2)
+    (fours & 0x0fffffff) | ((fours & 0x0fffffff00000000) >> 4)
+}
+
 fn read_zigzag(b: Bytes, mut at: u64) -> Result[i64, Fault] {
     let n = read_varint(b, mut at)?
     let half: i64 = int.truncate(n >> 1)
@@ -68,14 +83,6 @@ fn read_zigzag(b: Bytes, mut at: u64) -> Result[i64, Fault] {
     } else {
         Ok(-1 - half)
     }
-}
-
-fn read_i32(b: Bytes, mut at: u64) -> Result[i64, Fault] {
-    let v = read_zigzag(b, mut at)?
-    if v < -2147483648 || v > 2147483647 {
-        return Error(corrupt("i32 out of range"))
-    }
-    Ok(v)
 }
 
 // A nonnegative i32 or i64 field as u64.
@@ -111,33 +118,118 @@ fn read_text(b: Bytes, mut at: u64) -> Result[String, Fault] {
     }
 }
 
-// Reads a field header and returns (id, type); type 0 ends the struct.
-fn read_field(b: Bytes, mut at: u64, mut prev: i64) -> Result[(i64, u8), Fault] {
-    if at >= list.len(b) {
-        return Error(Truncated)
-    }
-    let head = b[at]
-    at += 1
-    let kind = head & 0x0f
-    if kind == T_STOP {
-        return Ok((0, T_STOP))
-    }
-    let delta = head >> 4
-    let id = if delta == 0 {
-        let v = read_zigzag(b, mut at)?
-        if v < -32768 || v > 32767 {
-            return Error(corrupt("field id out of range"))
+// The fields 0 to 15 of a struct that hold no other values: for a number its varint or byte,
+// for a binary the position of its length. `kinds` has four bits for the type of each field.
+type Scalars: plain {
+    kinds: u64,
+    words: Inline[u64, 16],
+}
+
+fn no_scalars() -> Scalars noalloc {
+    Scalars(kinds: 0, words: [0; 16])
+}
+
+// Reads fields into `s` up to the end of the struct or up to a field that holds other values,
+// and returns its type. `id` is the field read last and starts at zero.
+fn read_scalars(b: Bytes, mut at: u64, mut id: i64, mut s: Scalars) -> Result[u8, Fault] {
+    let n = list.len(b)
+    let mut p = at
+    let mut field = id
+    loop {
+        if p >= n {
+            return Error(Truncated)
         }
-        v
+        let head = b[p]
+        p += 1
+        let kind = head & 0x0f
+        if kind != T_STOP {
+            if head < 0x10 {
+                field = read_zigzag(b, mut p)?
+            } else {
+                field += int.widen(head >> 4)
+            }
+            if field < -32768 || field > 32767 {
+                return Error(corrupt("field id out of range"))
+            }
+        }
+        if kind == T_STOP || kind > T_BINARY {
+            at = p
+            id = field
+            return Ok(kind)
+        }
+        let mut word = p
+        if kind >= T_I16 && kind <= T_I64 {
+            word = read_varint(b, mut p)?
+        } else if kind == T_BINARY {
+            let _ = read_binary(b, mut p)?
+        } else if kind == T_BYTE {
+            word = int.widen(byte_at(b, mut p)?)
+        } else if kind == T_DOUBLE {
+            if n - p < 8 {
+                return Error(Truncated)
+            }
+            p += 8
+        }
+        if field >= 0 && field < 16 {
+            let slot: u64 = int.truncate(field)
+            let shift = slot * 4
+            s.words[slot] = word
+            s.kinds = (s.kinds & ((15u64 << shift) ^ int.U64_MAX)) | (int.widen(kind) << shift)
+        }
+    }
+}
+
+// Reads a whole struct and skips the fields that hold other values.
+fn read_flat(b: Bytes, mut at: u64) -> Result[Scalars, Fault] {
+    let mut s = no_scalars()
+    let mut id = 0i64
+    loop {
+        let kind = read_scalars(b, mut at, mut id, mut s)?
+        if kind == T_STOP {
+            return Ok(s)
+        }
+        skip(b, mut at, kind, false, 1)?
+    }
+}
+
+fn kind_of(s: Scalars, id: u64) -> u8 noalloc {
+    int.narrow(s.kinds >> (id * 4) & 15)
+}
+
+// A nonnegative number, or None when field `id` is absent or has another type.
+fn count_of(s: Scalars, id: u64, kind: u8) -> Result[Option[u64], Fault] {
+    if kind_of(s, id) != kind {
+        return Ok(None)
+    }
+    if s.words[id] & 1 != 0 {
+        return Error(corrupt("negative size"))
+    }
+    Ok(Some(s.words[id] >> 1))
+}
+
+fn binary_of(b: Bytes, s: Scalars, id: u64) -> Result[Option[Span], Fault] {
+    if kind_of(s, id) != T_BINARY {
+        return Ok(None)
+    }
+    let mut at = s.words[id]
+    Ok(Some(read_binary(b, mut at)?))
+}
+
+fn text_of(b: Bytes, s: Scalars, id: u64) -> Result[Option[String], Fault] {
+    if kind_of(s, id) != T_BINARY {
+        return Ok(None)
+    }
+    let mut at = s.words[id]
+    Ok(Some(read_text(b, mut at)?))
+}
+
+fn bool_of(s: Scalars, id: u64) -> Option[bool] {
+    let kind = kind_of(s, id)
+    if kind == T_TRUE || kind == T_FALSE {
+        Some(kind == T_TRUE)
     } else {
-        let v = prev + int.widen(delta)
-        if v > 32767 {
-            return Error(corrupt("field id out of range"))
-        }
-        v
+        None
     }
-    prev = id
-    Ok((id, kind))
 }
 
 // Reads a list or set header and returns (count, element type). Each element
@@ -155,16 +247,6 @@ fn read_list(b: Bytes, mut at: u64) -> Result[(u64, u8), Fault] {
         return Error(Truncated)
     }
     Ok((count, kind))
-}
-
-fn field_bool(kind: u8) -> Result[bool, Fault] {
-    if kind == T_TRUE {
-        Ok(true)
-    } else if kind == T_FALSE {
-        Ok(false)
-    } else {
-        Error(corrupt("expected a boolean field"))
-    }
 }
 
 fn expect(kind: u8, want: u8) -> Result[(), Fault] {
@@ -239,13 +321,14 @@ fn skip(b: Bytes, mut at: u64, kind: u8, element: bool, depth: u64) -> Result[()
             }
         },
         12 => {
-            let mut prev = 0i64
+            let mut inner = no_scalars()
+            let mut id = 0i64
             loop {
-                let (_, inner) = read_field(b, mut at, mut prev)?
-                if inner == T_STOP {
+                let nested = read_scalars(b, mut at, mut id, mut inner)?
+                if nested == T_STOP {
                     break
                 }
-                skip(b, mut at, inner, false, depth + 1)?
+                skip(b, mut at, nested, false, depth + 1)?
             }
         },
         _ => return Error(corrupt("unknown Thrift type")),

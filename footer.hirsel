@@ -257,165 +257,110 @@ type Logical: key =
     | LOther
 
 fn parse_logical(b: Bytes, mut at: u64) -> Result[Logical, Fault] {
-    let mut prev = 0i64
+    let mut id = 0i64
     let mut out: Logical = NoLogical
     loop {
-        let (id, kind) = read_field(b, mut at, mut prev)?
-        if kind == T_STOP {
-            break
+        let mut plain = no_scalars()
+        let kind = read_scalars(b, mut at, mut id, mut plain)?
+        if kind_of(plain, 15) != T_STOP
+            || (out == LFloat16 && (kind != T_STOP || plain.kinds != 0)) {
+            return Error(corrupt("invalid FLOAT16 logical type"))
         }
-        if (id == 15 && (kind != T_STRUCT || out != NoLogical)) || out == LFloat16 {
+        if kind == T_STOP {
+            return Ok(out)
+        }
+        if id == 15 && (kind != T_STRUCT || out != NoLogical) {
             return Error(corrupt("invalid FLOAT16 logical type"))
         }
         if kind != T_STRUCT {
             skip(b, mut at, kind, false, 1)?
             continue
         }
-        match id {
-            1 => {
-                skip(b, mut at, kind, false, 1)?
-                out = LString
-            },
-            4 => {
-                skip(b, mut at, kind, false, 1)?
-                out = LEnum
-            },
-            5 => {
-                let mut inner = 0i64
-                let mut scale = 0u64
-                loop {
-                    let (field, t) = read_field(b, mut at, mut inner)?
-                    if t == T_STOP {
-                        break
-                    }
-                    if field == 1 && t == T_I32 {
-                        scale = read_count(b, mut at)?
-                    } else {
-                        skip(b, mut at, t, false, 2)?
-                    }
-                }
-                out = LDecimal(scale)
-            },
-            6 => {
-                skip(b, mut at, kind, false, 1)?
-                out = LDate
-            },
-            15 => {
-                skip(b, mut at, kind, false, 1)?
-                out = LFloat16
-            },
-            12 => {
-                skip(b, mut at, kind, false, 1)?
-                out = LJson
-            },
-            8 => {
-                let mut inner = 0i64
-                let mut utc = false
-                let mut unit = 0u64
-                loop {
-                    let (field, t) = read_field(b, mut at, mut inner)?
-                    if t == T_STOP {
-                        break
-                    }
-                    if field == 1 && (t == T_TRUE || t == T_FALSE) {
-                        utc = field_bool(t)?
-                    } else if field == 2 && t == T_STRUCT {
-                        let mut u = 0i64
-                        loop {
-                            let (which, ut) = read_field(b, mut at, mut u)?
-                            if ut == T_STOP {
-                                break
-                            }
-                            if which < 0 {
-                                return Error(corrupt("negative logical time unit"))
-                            }
-                            unit = int.narrow(which)
-                            skip(b, mut at, ut, false, 2)?
-                        }
-                    } else {
-                        skip(b, mut at, t, false, 2)?
-                    }
-                }
-                out = LTimestamp(utc, unit)
-            },
-            10 => {
-                let mut inner = 0i64
-                let mut bits = 0u8
-                let mut signed = true
-                loop {
-                    let (field, t) = read_field(b, mut at, mut inner)?
-                    if t == T_STOP {
-                        break
-                    }
-                    if field == 1 && t == T_BYTE {
-                        bits = byte_at(b, mut at)?
-                    } else if field == 2 && (t == T_TRUE || t == T_FALSE) {
-                        signed = field_bool(t)?
-                    } else {
-                        skip(b, mut at, t, false, 2)?
-                    }
-                }
-                out = LInteger(bits, signed)
-            },
-            _ => {
-                skip(b, mut at, kind, false, 1)?
-                out = LOther
-            },
+        if id == 8 {
+            out = parse_timestamp(b, mut at)?
+            continue
+        }
+        let inner = read_flat(b, mut at)?
+        out = match id {
+            1 => LString,
+            4 => LEnum,
+            5 => LDecimal(option.unwrap_or(count_of(inner, 1, T_I32)?, 0)),
+            6 => LDate,
+            10 => LInteger(
+                if kind_of(inner, 1) == T_BYTE {
+                    int.narrow(inner.words[1])
+                } else {
+                    0
+                },
+                option.unwrap_or(bool_of(inner, 2), true),
+            ),
+            12 => LJson,
+            15 => LFloat16,
+            _ => LOther,
         }
     }
-    Ok(out)
+}
+
+fn parse_timestamp(b: Bytes, mut at: u64) -> Result[Logical, Fault] {
+    let mut s = no_scalars()
+    let mut id = 0i64
+    let mut unit = 0u64
+    loop {
+        let kind = read_scalars(b, mut at, mut id, mut s)?
+        if kind == T_STOP {
+            return Ok(LTimestamp(option.unwrap_or(bool_of(s, 1), false), unit))
+        }
+        if id != 2 || kind != T_STRUCT {
+            skip(b, mut at, kind, false, 2)?
+            continue
+        }
+        // The unit is the field of this union that is there.
+        let mut which = 0i64
+        let mut none = no_scalars()
+        loop {
+            let inner = read_scalars(b, mut at, mut which, mut none)?
+            if inner == T_STOP {
+                break
+            }
+            if which < 0 {
+                return Error(corrupt("negative logical time unit"))
+            }
+            unit = int.narrow(which)
+            skip(b, mut at, inner, false, 2)?
+        }
+    }
 }
 
 fn parse_element(b: Bytes, mut at: u64) -> Result[Element, Fault] {
-    let mut prev = 0i64
-    let mut type_length = 0u64
-    let mut e = Element(
-        name: string.new(),
-        physical: None,
-        repetition: 0,
-        children: 0,
-        converted: None,
-        scale: 0,
-        logical: NoLogical,
-    )
+    let mut s = no_scalars()
+    let mut id = 0i64
+    let mut logical: Logical = NoLogical
     loop {
-        let (id, kind) = read_field(b, mut at, mut prev)?
+        let kind = read_scalars(b, mut at, mut id, mut s)?
         if kind == T_STOP {
             break
         }
-        match id {
-            1 if kind == T_I32 => {
-                e.physical = Some(read_count(b, mut at)?)
-            },
-            2 if kind == T_I32 => {
-                type_length = read_count(b, mut at)?
-            },
-            3 if kind == T_I32 => {
-                e.repetition = read_count(b, mut at)?
-            },
-            4 if kind == T_BINARY => {
-                e.name = read_text(b, mut at)?
-            },
-            5 if kind == T_I32 => {
-                e.children = read_count(b, mut at)?
-            },
-            6 if kind == T_I32 => {
-                e.converted = Some(read_count(b, mut at)?)
-            },
-            7 if kind == T_I32 => {
-                e.scale = read_count(b, mut at)?
-            },
-            10 if kind == T_STRUCT => {
-                e.logical = parse_logical(b, mut at)?
-            },
-            _ => skip(b, mut at, kind, false, 1)?,
+        if id == 10 && kind == T_STRUCT {
+            logical = parse_logical(b, mut at)?
+        } else {
+            skip(b, mut at, kind, false, 1)?
         }
     }
-    if e.logical == LFloat16
-        && (e.physical != Some(7) || type_length != 2 || option.is_some(e.converted)) {
+    let physical = count_of(s, 1, T_I32)?
+    let converted = count_of(s, 6, T_I32)?
+    if logical == LFloat16
+        && (physical != Some(7) || count_of(s, 2, T_I32)? != Some(2) || option.is_some(converted)) {
         return Error(corrupt("FLOAT16 requires FIXED_LEN_BYTE_ARRAY(2)"))
     }
-    Ok(take e)
+    Ok(Element(
+        name: option.unwrap_or(text_of(b, s, 4)?, ""),
+        physical,
+        repetition: option.unwrap_or(count_of(s, 3, T_I32)?, 0),
+        children: option.unwrap_or(count_of(s, 5, T_I32)?, 0),
+        converted,
+        scale: option.unwrap_or(count_of(s, 7, T_I32)?, 0),
+        logical,
+    ))
 }
 
 // What an INT32 or INT64 leaf counts. The older converted type has its scale in the element.
@@ -587,43 +532,15 @@ type RawStats {
 }
 
 fn parse_stats(b: Bytes, mut at: u64) -> Result[RawStats, Fault] {
-    let mut prev = 0i64
-    let mut s = RawStats(
-        nans: None,
-        nulls: None,
-        min: None,
-        max: None,
-        legacy_min: None,
-        legacy_max: None,
-    )
-    loop {
-        let (id, kind) = read_field(b, mut at, mut prev)?
-        if kind == T_STOP {
-            break
-        }
-        match id {
-            1 if kind == T_BINARY => {
-                s.legacy_max = Some(read_binary(b, mut at)?)
-            },
-            2 if kind == T_BINARY => {
-                s.legacy_min = Some(read_binary(b, mut at)?)
-            },
-            3 if kind == T_I64 => {
-                s.nulls = Some(read_count(b, mut at)?)
-            },
-            5 if kind == T_BINARY => {
-                s.max = Some(read_binary(b, mut at)?)
-            },
-            6 if kind == T_BINARY => {
-                s.min = Some(read_binary(b, mut at)?)
-            },
-            9 if kind == T_I64 => {
-                s.nans = Some(read_count(b, mut at)?)
-            },
-            _ => skip(b, mut at, kind, false, 1)?,
-        }
-    }
-    Ok(take s)
+    let s = read_flat(b, mut at)?
+    Ok(RawStats(
+        nulls: count_of(s, 3, T_I64)?,
+        nans: count_of(s, 9, T_I64)?,
+        min: binary_of(b, s, 6)?,
+        max: binary_of(b, s, 5)?,
+        legacy_min: binary_of(b, s, 2)?,
+        legacy_max: binary_of(b, s, 1)?,
+    ))
 }
 
 type RawChunk {
@@ -643,105 +560,67 @@ type RawChunk {
     column_index_length: Option[u64],
 }
 
-fn parse_meta(b: Bytes, mut at: u64, mut c: RawChunk) -> Result[(), Fault] {
-    let mut prev = 0i64
+fn parse_chunk(b: Bytes, mut at: u64) -> Result[RawChunk, Fault] {
+    let mut s = no_scalars()
+    let mut id = 0i64
+    let mut meta: Option[Scalars] = None
+    let mut path_at = 0u64
+    let mut path_len = 0u64
+    let mut stats: Option[RawStats] = None
     loop {
-        let (id, kind) = read_field(b, mut at, mut prev)?
+        let kind = read_scalars(b, mut at, mut id, mut s)?
         if kind == T_STOP {
             break
         }
-        match id {
-            1 if kind == T_I32 => {
-                c.physical = read_count(b, mut at)?
-            },
-            3 if kind == T_LIST => {
+        if id != 3 || kind != T_STRUCT {
+            skip(b, mut at, kind, false, 1)?
+            continue
+        }
+        let mut m = no_scalars()
+        let mut inner = 0i64
+        loop {
+            let nested = read_scalars(b, mut at, mut inner, mut m)?
+            if nested == T_STOP {
+                break
+            }
+            if inner == 3 && nested == T_LIST {
                 let (count, element) = read_list(b, mut at)?
                 expect(element, T_BINARY)?
                 if count > 64 {
                     return Error(Over("schema depth"))
                 }
-                c.path_at = at
-                c.path_len = count
+                path_at = at
+                path_len = count
                 for _ in 0u64 .. count {
                     let _ = read_binary(b, mut at)?
                 }
-            },
-            4 if kind == T_I32 => {
-                c.codec = read_count(b, mut at)?
-            },
-            5 if kind == T_I64 => {
-                c.values = read_count(b, mut at)?
-            },
-            7 if kind == T_I64 => {
-                c.stored = read_count(b, mut at)?
-            },
-            9 if kind == T_I64 => {
-                c.data_at = Some(read_count(b, mut at)?)
-            },
-            11 if kind == T_I64 => {
-                c.dict_at = Some(read_count(b, mut at)?)
-            },
-            12 if kind == T_STRUCT => {
-                c.stats = Some(parse_stats(b, mut at)?)
-            },
-            _ => skip(b, mut at, kind, false, 1)?,
+            } else if inner == 12 && nested == T_STRUCT {
+                stats = Some(parse_stats(b, mut at)?)
+            } else {
+                skip(b, mut at, nested, false, 1)?
+            }
         }
+        meta = Some(m)
     }
-    Ok(())
-}
-
-fn parse_chunk(b: Bytes, mut at: u64) -> Result[RawChunk, Fault] {
-    let mut prev = 0i64
-    let mut c = RawChunk(
-        external: false,
-        physical: 0xffff,
-        path_at: 0,
-        path_len: 0,
-        codec: 0,
-        values: 0,
-        stored: 0,
-        data_at: None,
-        dict_at: None,
-        stats: None,
-        offset_index_offset: None,
-        offset_index_length: None,
-        column_index_offset: None,
-        column_index_length: None,
-    )
-    let mut has_meta = false
-    loop {
-        let (id, kind) = read_field(b, mut at, mut prev)?
-        if kind == T_STOP {
-            break
-        }
-        match id {
-            1 if kind == T_BINARY => {
-                let _ = read_binary(b, mut at)?
-                c.external = true
-            },
-            3 if kind == T_STRUCT => {
-                parse_meta(b, mut at, mut c)?
-                has_meta = true
-            },
-            4 if kind == T_I64 => {
-                c.offset_index_offset = Some(read_count(b, mut at)?)
-            },
-            5 if kind == T_I32 => {
-                c.offset_index_length = Some(read_count(b, mut at)?)
-            },
-            6 if kind == T_I64 => {
-                c.column_index_offset = Some(read_count(b, mut at)?)
-            },
-            7 if kind == T_I32 => {
-                c.column_index_length = Some(read_count(b, mut at)?)
-            },
-            _ => skip(b, mut at, kind, false, 1)?,
-        }
-    }
-    if !has_meta {
+    let Some(m) = meta else {
         return Error(corrupt("column chunk without metadata"))
     }
-    Ok(take c)
+    Ok(RawChunk(
+        external: kind_of(s, 1) == T_BINARY,
+        physical: option.unwrap_or(count_of(m, 1, T_I32)?, 0xffff),
+        path_at,
+        path_len,
+        codec: option.unwrap_or(count_of(m, 4, T_I32)?, 0),
+        values: option.unwrap_or(count_of(m, 5, T_I64)?, 0),
+        stored: option.unwrap_or(count_of(m, 7, T_I64)?, 0),
+        data_at: count_of(m, 9, T_I64)?,
+        dict_at: count_of(m, 11, T_I64)?,
+        stats: take stats,
+        offset_index_offset: count_of(s, 4, T_I64)?,
+        offset_index_length: count_of(s, 5, T_I32)?,
+        column_index_offset: count_of(s, 6, T_I64)?,
+        column_index_length: count_of(s, 7, T_I32)?,
+    ))
 }
 
 type RawGroup {
@@ -750,31 +629,28 @@ type RawGroup {
 }
 
 fn parse_group(b: Bytes, mut at: u64, l: Limits) -> Result[RawGroup, Fault] {
-    let mut prev = 0i64
-    let mut g = RawGroup(rows: 0, chunks: list.new())
+    let mut s = no_scalars()
+    let mut id = 0i64
+    let mut chunks: List[RawChunk] = list.new()
     loop {
-        let (id, kind) = read_field(b, mut at, mut prev)?
+        let kind = read_scalars(b, mut at, mut id, mut s)?
         if kind == T_STOP {
             break
         }
-        match id {
-            1 if kind == T_LIST => {
-                let (count, element) = read_list(b, mut at)?
-                expect(element, T_STRUCT)?
-                if count > l.columns - list.len(g.chunks) {
-                    return Error(Over("columns"))
-                }
-                for _ in 0u64 .. count {
-                    list.push(mut g.chunks, parse_chunk(b, mut at)?)
-                }
-            },
-            3 if kind == T_I64 => {
-                g.rows = read_count(b, mut at)?
-            },
-            _ => skip(b, mut at, kind, false, 1)?,
+        if id != 1 || kind != T_LIST {
+            skip(b, mut at, kind, false, 1)?
+            continue
+        }
+        let (count, element) = read_list(b, mut at)?
+        expect(element, T_STRUCT)?
+        if count > l.columns - list.len(chunks) {
+            return Error(Over("columns"))
+        }
+        for _ in 0u64 .. count {
+            list.push(mut chunks, parse_chunk(b, mut at)?)
         }
     }
-    Ok(take g)
+    Ok(RawGroup(rows: option.unwrap_or(count_of(s, 3, T_I64)?, 0), chunks: take chunks))
 }
 
 type RawFile {
@@ -788,102 +664,91 @@ type RawFile {
 
 fn parse_file(b: Bytes, l: Limits) -> Result[RawFile, Fault] {
     let mut at = 0u64
-    let mut prev = 0i64
-    let mut f = RawFile(
-        rows: 0,
-        elements: list.new(),
-        groups: list.new(),
-        notes: list.new(),
-        created_by: None,
-        orders: None,
-    )
+    let mut s = no_scalars()
+    let mut id = 0i64
+    let mut elements: List[Element] = list.new()
+    let mut groups: List[RawGroup] = list.new()
+    let mut notes: List[(String, String)] = list.new()
+    let mut orders: Option[Bytes] = None
     loop {
-        let (id, kind) = read_field(b, mut at, mut prev)?
+        let kind = read_scalars(b, mut at, mut id, mut s)?
         if kind == T_STOP {
             break
         }
+        if kind != T_LIST || (id != 2 && id != 4 && id != 5 && id != 7) {
+            skip(b, mut at, kind, false, 1)?
+            continue
+        }
+        let (count, element) = read_list(b, mut at)?
+        expect(element, T_STRUCT)?
         match id {
-            2 if kind == T_LIST => {
-                let (count, element) = read_list(b, mut at)?
-                expect(element, T_STRUCT)?
-                let cur = list.len(f.elements)
+            2 => {
+                let cur = list.len(elements)
                 if count != 0 && (cur > l.columns || count - 1 > l.columns - cur) {
                     return Error(Over("columns"))
                 }
                 for _ in 0u64 .. count {
-                    list.push(mut f.elements, parse_element(b, mut at)?)
+                    list.push(mut elements, parse_element(b, mut at)?)
                 }
             },
-            3 if kind == T_I64 => {
-                f.rows = read_count(b, mut at)?
-            },
-            4 if kind == T_LIST => {
-                let (count, element) = read_list(b, mut at)?
-                expect(element, T_STRUCT)?
-                if count > l.row_groups - list.len(f.groups) {
+            4 => {
+                if count > l.row_groups - list.len(groups) {
                     return Error(Over("row_groups"))
                 }
                 for _ in 0u64 .. count {
-                    list.push(mut f.groups, parse_group(b, mut at, l)?)
+                    list.push(mut groups, parse_group(b, mut at, l)?)
                 }
             },
-            5 if kind == T_LIST => {
-                let (count, element) = read_list(b, mut at)?
-                expect(element, T_STRUCT)?
-                for _ in 0u64 .. count {
-                    let mut kv = 0i64
-                    let mut key = string.new()
-                    let mut value = string.new()
-                    loop {
-                        let (which, t) = read_field(b, mut at, mut kv)?
-                        if t == T_STOP {
-                            break
-                        }
-                        if which == 1 && t == T_BINARY {
-                            key = read_text(b, mut at)?
-                        } else if which == 2 && t == T_BINARY {
-                            value = read_text(b, mut at)?
-                        } else {
-                            skip(b, mut at, t, false, 2)?
-                        }
-                    }
-                    list.push(mut f.notes, (take key, take value))
-                }
+            5 => for _ in 0u64 .. count {
+                let note = read_flat(b, mut at)?
+                list.push(
+                    mut notes,
+                    (
+                        option.unwrap_or(text_of(b, note, 1)?, ""),
+                        option.unwrap_or(text_of(b, note, 2)?, ""),
+                    ),
+                )
             },
-            6 if kind == T_BINARY => {
-                f.created_by = Some(read_text(b, mut at)?)
-            },
-            7 if kind == T_LIST => {
-                let (count, element) = read_list(b, mut at)?
-                expect(element, T_STRUCT)?
+            _ => {
                 if count > l.columns {
                     return Error(Over("columns"))
                 }
-                let mut orders: Bytes = list.with_capacity(count)
+                let mut ids: Bytes = list.with_capacity(count)
                 for _ in 0u64 .. count {
-                    let mut o = 0i64
-                    let mut order_id = 0u8
-                    loop {
-                        let (which, t) = read_field(b, mut at, mut o)?
-                        if t == T_STOP {
-                            break
-                        }
-                        if (which == 1 || which == 2) && t == T_STRUCT {
-                            order_id = int.narrow(which)
-                        }
-                        skip(b, mut at, t, false, 2)?
-                    }
-                    list.push(mut orders, order_id)
+                    list.push(mut ids, parse_order(b, mut at)?)
                 }
-                f.orders = Some(take orders)
+                orders = Some(take ids)
             },
-            _ => skip(b, mut at, kind, false, 1)?,
         }
     }
     if at != list.len(b) {
         return Error(corrupt("bytes after the footer struct"))
     }
-    Ok(take f)
+    Ok(RawFile(
+        rows: option.unwrap_or(count_of(s, 3, T_I64)?, 0),
+        elements: take elements,
+        groups: take groups,
+        notes: take notes,
+        created_by: text_of(b, s, 6)?,
+        orders: take orders,
+    ))
+}
+
+// Which order the statistics of a column follow, or 0 for one this reader does not know.
+fn parse_order(b: Bytes, mut at: u64) -> Result[u8, Fault] {
+    let mut plain = no_scalars()
+    let mut id = 0i64
+    let mut known = 0u8
+    loop {
+        let kind = read_scalars(b, mut at, mut id, mut plain)?
+        if kind == T_STOP {
+            return Ok(known)
+        }
+        if (id == 1 || id == 2) && kind == T_STRUCT {
+            known = int.narrow(id)
+        }
+        skip(b, mut at, kind, false, 2)?
+    }
 }
 
 fn signed32(w: u32) -> i64 {
@@ -1299,10 +1164,11 @@ type PageLoc {
 
 fn parse_offset_index(b: Bytes) -> Option[List[PageLoc]] {
     let mut at = 0u64
-    let mut prev = 0i64
+    let mut plain = no_scalars()
+    let mut id = 0i64
     let mut locs: List[PageLoc] = list.new()
     loop {
-        let Ok((id, kind)) = read_field(b, mut at, mut prev) else {
+        let Ok(kind) = read_scalars(b, mut at, mut id, mut plain) else {
             return None
         }
         if kind == T_STOP {
@@ -1320,50 +1186,18 @@ fn parse_offset_index(b: Bytes) -> Option[List[PageLoc]] {
             }
             list.reserve(mut locs, order.min(count, 256u64))
             for _ in 0u64 .. count {
-                let mut p = 0i64
-                let mut offset = 0u64
-                let mut compressed_size = 0u64
-                let mut first_row_index = 0u64
-                let mut has_off = false
-                let mut has_sz = false
-                let mut has_row = false
-                loop {
-                    let Ok((fid, ft)) = read_field(b, mut at, mut p) else {
-                        return None
-                    }
-                    if ft == T_STOP {
-                        break
-                    }
-                    match fid {
-                        1 if ft == T_I64 => {
-                            let Ok(v) = read_count(b, mut at) else {
-                                return None
-                            }
-                            offset = v
-                            has_off = true
-                        },
-                        2 if ft == T_I32 => {
-                            let Ok(v) = read_count(b, mut at) else {
-                                return None
-                            }
-                            compressed_size = v
-                            has_sz = true
-                        },
-                        3 if ft == T_I64 => {
-                            let Ok(v) = read_count(b, mut at) else {
-                                return None
-                            }
-                            first_row_index = v
-                            has_row = true
-                        },
-                        _ => {
-                            let Ok(()) = skip(b, mut at, ft, false, 2) else {
-                                return None
-                            }
-                        },
-                    }
+                let Ok(entry) = read_flat(b, mut at) else {
+                    return None
                 }
-                if !has_off || !has_sz || !has_row {
+                let (
+                    Ok(Some(offset)),
+                    Ok(Some(compressed_size)),
+                    Ok(Some(first_row_index)),
+                ) = (
+                    count_of(entry, 1, T_I64),
+                    count_of(entry, 2, T_I32),
+                    count_of(entry, 3, T_I64),
+                ) else {
                     return None
                 }
                 list.push(mut locs, PageLoc(offset, compressed_size, first_row_index))
@@ -1389,13 +1223,14 @@ type RawColumnIndex {
 
 fn parse_column_index(b: Bytes) -> Option[RawColumnIndex] {
     let mut at = 0u64
-    let mut prev = 0i64
+    let mut plain = no_scalars()
+    let mut id = 0i64
     let mut null_pages: List[bool] = list.new()
     let mut min_values: List[Span] = list.new()
     let mut max_values: List[Span] = list.new()
     let mut null_counts: Option[List[u64]] = None
     loop {
-        let Ok((id, kind)) = read_field(b, mut at, mut prev) else {
+        let Ok(kind) = read_scalars(b, mut at, mut id, mut plain) else {
             return None
         }
         if kind == T_STOP {
