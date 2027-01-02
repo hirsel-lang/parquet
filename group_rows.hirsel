@@ -32,7 +32,7 @@ pub opaque type GroupReader[H] {
     residuals: List[CompiledPred],
     in_residual: List[bool],
     // The rows still selected, unless the whole group is.
-    mask: Bytes,
+    bits: List[u64],
     kept: u64,
     // Rows before `next` are handed out or dropped, and the residuals are tested before `tested`.
     next: u64,
@@ -59,10 +59,10 @@ fn open_group_rows[H](
         list.push(mut single, list.new())
     }
     let mut residuals: List[CompiledPred] = list.new()
-    let mut mask: Bytes = list.new()
+    let mut bits: List[u64] = list.new()
     if let Some(cp) = filter {
         collect_top_and(cp, mut single, mut residuals, mut in_residual)
-        list.fill(mut mask, grp.rows, 1u8)
+        bits = all_rows(grp.rows)
     }
     let mut filters: List[u64] = list.new()
     for (_, _, c) in filter_columns(single, slices, meta.kinds) {
@@ -110,7 +110,7 @@ fn open_group_rows[H](
         filters: take filters,
         residuals: take residuals,
         in_residual: take in_residual,
-        mask: take mask,
+        bits: take bits,
         kept: grp.rows,
         next: 0,
         tested: 0,
@@ -178,7 +178,7 @@ fn decode_runs[H](
     l: Limits,
     mut budget: u64,
     mut work: u64,
-    mut mask: Bytes,
+    mut bits: List[u64],
     mut kept: u64,
     mut zr: DecodeReuse,
 ) -> Result[(), Fault] {
@@ -211,7 +211,7 @@ fn decode_runs[H](
                 mut work,
                 mut zr,
                 kept < rows,
-                mut mask,
+                mut bits,
                 mut kept,
                 column.terms,
                 column.stats,
@@ -233,12 +233,7 @@ fn decode_runs[H](
             let run = column.part.run
             let end = column.part.decoded
             let col = take_run(mut column.part, column.kind, mut zr)
-            let mut live = clone(list.slice(mask, run, end))
-            let mut left = list.count_byte(live, 0, end - run, 1u8)
-            let before = left
-            eval_col_terms_and_into(column.terms, col, 0, end - run, mut live, mut left)
-            list.copy_from_slice(mut mask, run, live)
-            kept -= before - left
+            eval_col_terms_and_into(column.terms, col, 0, end - run, run, mut bits, mut kept)
             restore_run(mut column.part, take col)
         }
     }
@@ -300,7 +295,7 @@ fn reach_row[H](mut g: GroupReader[H], c: u64, from: u64, to: u64) -> Result[u64
         g.limits,
         mut g.budget,
         mut g.work,
-        mut g.mask,
+        mut g.bits,
         mut g.kept,
         mut g.zr,
     )?
@@ -308,7 +303,7 @@ fn reach_row[H](mut g: GroupReader[H], c: u64, from: u64, to: u64) -> Result[u64
 }
 
 fn any_selected[H](g: GroupReader[H], from: u64, to: u64) -> bool {
-    list.is_empty(g.mask) || mask_any_in_range(g.mask, from, to - from)
+    list.is_empty(g.bits) || any_kept(g.bits, from, to)
 }
 
 // Applies the predicates over several columns to rows that all of those have decoded.
@@ -328,17 +323,9 @@ fn test_residuals[H](mut g: GroupReader[H], from: u64, to: u64) {
             },
         )
     }
-    let mut live = clone(list.slice(g.mask, from, to))
-    let mut left = list.count_byte(live, 0, to - from, 1u8)
-    let before = left
     for p in g.residuals {
-        eval_pred_and_into(p, cols, starts, to - from, mut live, mut left)
+        eval_pred_and_into(p, cols, starts, to - from, from, mut g.bits, mut g.kept)
     }
-    if left == 0 {
-        list.fill_slice(mut live, 0, to - from, 0u8)
-    }
-    list.copy_from_slice(mut g.mask, from, live)
-    g.kept -= before - left
     let mut c = 0u64
     for take col in cols {
         if g.in_residual[c] {
@@ -400,15 +387,15 @@ fn lend_group[H](mut g: GroupReader[H], from: u64, to: u64) -> ColumnGroup {
         list.push(mut starts, from - g.columns[c].part.run)
         list.push(mut cols, take_run(mut g.columns[c].part, kind, mut g.zr))
     }
-    let kept = if list.is_empty(g.mask) {
+    let kept = if list.is_empty(g.bits) {
         rows
     } else {
-        list.count_byte(g.mask, from, to, 1u8)
+        count_kept(g.bits, from, to)
     }
-    let mask: Bytes = if kept == rows {
+    let bits: List[u64] = if kept == rows {
         list.new()
     } else {
-        clone(list.slice(g.mask, from, to))
+        copy_rows(g.bits, from, to)
     }
     make_column_morsel(
         g.index,
@@ -419,7 +406,7 @@ fn lend_group[H](mut g: GroupReader[H], from: u64, to: u64) -> ColumnGroup {
         replace(mut g.fields, list.new()),
         take cols,
         take starts,
-        row_selection(take mask, kept),
+        row_selection(take bits, kept),
     )
 }
 

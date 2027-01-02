@@ -282,6 +282,7 @@ fn filtered_ids(b: Bytes, width: u32, want: List[u32]) -> Result[(), String] {
         }
         let mut kept = list.count_byte(selected, 0, list.len(selected), 1)
         let mut left = clone(selected)
+        let mut bits = packed_rows(selected)
         for r in 0u64 .. list.len(want) {
             left[r + 3] = selected[r + 3] & matches[int.widen(want[r])]
         }
@@ -296,7 +297,7 @@ fn filtered_ids(b: Bytes, width: u32, want: List[u32]) -> Result[(), String] {
             3,
             matches,
             false,
-            mut selected,
+            mut bits,
             mut kept,
             keep,
             mut got,
@@ -306,7 +307,9 @@ fn filtered_ids(b: Bytes, width: u32, want: List[u32]) -> Result[(), String] {
         if keep {
             list.append(mut out, want)
         }
-        if selected != left || kept != list.count_byte(left, 0, list.len(left), 1) || got != out {
+        if bits != packed_rows(left)
+            || kept != list.count_byte(left, 0, list.len(left), 1)
+            || got != out {
             return Error("a filter keeps the wrong rows")
         }
     }
@@ -409,7 +412,7 @@ fn short_page_refused(body: Bytes, count: u64) -> Result[(), String] {
     let size = list.len(body) - 1
     let ids = page_ids(body, 0, count) ?=> |_| "a valid page refused"
     let mut open = Some(IdPage(size, blank: false, row: 0, rows: count, ids: take ids))
-    let mut none: Bytes = list.new()
+    let mut none: List[u64] = list.new()
     let mut kept = 0u64
     let mut got: List[u32] = list.new()
     let end = decode_id_rows(
@@ -444,6 +447,7 @@ fn pieces_agree(body: Bytes, count: u64, present: Bytes, want: List[u32]) -> Res
             for r in 0u64 .. rows {
                 list.push(mut sel, int.truncate(r / 50 % 2))
             }
+            let mut bits = packed_rows(sel)
             let mut kept = list.count_byte(sel, 0, rows, 1u8)
             let ids = page_ids(body, 0, count) ?=> |_| "a valid page refused"
             let mut open = Some(IdPage(
@@ -466,7 +470,7 @@ fn pieces_agree(body: Bytes, count: u64, present: Bytes, want: List[u32]) -> Res
                     list.new(),
                     true,
                     masked,
-                    mut sel,
+                    mut bits,
                     mut kept,
                     true,
                     mut got,

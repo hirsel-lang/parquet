@@ -102,6 +102,17 @@ pub fn scan_files_matches_apache_corpus(tasks: Tasks, suite: Dir) -> Result[(), 
     Ok(())
 }
 
+// One bit for each nonzero byte, as `row_bits` wants them.
+fn packed_rows(flags: Bytes) -> List[u64] {
+    let mut out: List[u64] = list.filled((list.len(flags) + 63) / 64, 0)
+    for r in 0u64 .. list.len(flags) {
+        if flags[r] != 0 {
+            out[r / 64] += 1u64 << (r % 64)
+        }
+    }
+    take out
+}
+
 @test
 fn overlapping_page_rejections_preserve_selected_rows_and_count() {
     let runs: List[
@@ -125,8 +136,9 @@ fn overlapping_page_rejections_preserve_selected_rows_and_count() {
             }
         }
         let mut expected = clone(mask)
+        let mut bits = packed_rows(mask)
         for (start, count) in runs {
-            zero_mask_range(mut mask, mut kept, start, count)
+            drop_rows(mut bits, mut kept, start, count)
             let mut remaining = 0u64
             for r in 0u64 .. list.len(expected) {
                 if r >= start && r < start + count {
@@ -134,7 +146,7 @@ fn overlapping_page_rejections_preserve_selected_rows_and_count() {
                 }
                 remaining += int.widen(expected[r])
             }
-            assert(mask == expected && kept == remaining)
+            assert(bits == packed_rows(expected) && kept == remaining)
         }
     }
 }
@@ -999,10 +1011,9 @@ fn scan_pieces(mut rows: GroupReader[ScanHandle], source: ScanSource) -> Result[
     each_rows(
         mut rows,
         scoped fn(g: ColumnGroup) -> Result[(), Fault] {
-            let mask = group_row_mask(g)
             let mut picked: List[u64] = []
             for i in 0u64 .. group_rows(g) {
-                if !list.is_empty(mask) && mask[i] == 0 {
+                if !group_row_kept(g, i) {
                     continue
                 }
                 while next < PIECE_ROWS && !piece_selects(trial, next) {

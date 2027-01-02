@@ -695,115 +695,6 @@ fn compare_bytes_target(x: Bytes, target: Cell) -> Option[i8] {
     }
 }
 
-fn buf_compare(col: ColBuf, r: u64, target: Cell) -> Option[i8] {
-    match col {
-        BufRaw32(raw, valid, kind) => {
-            if list.len(valid) != 0 && valid[r] == 0 {
-                return None
-            }
-            let w: u32 = list.word_le(raw, r * 4)
-            match kind {
-                Int(_) => compare_signed_target(signed32(w), target),
-                Uint(_) => compare_unsigned_target(int.widen(w), target),
-                Float | Float16 => compare_real_target(float.widen(float.from_bits32(w)), target),
-                parquet.Bool
-                    | parquet.Double
-                    | parquet.Text
-                    | parquet.Blob
-                    | parquet.Micros => None,
-            }
-        },
-        BufDict32(dict, ids, kind) => {
-            let id = ids[r]
-            if id == NULL_ID {
-                return None
-            }
-            let w = dict[int.widen(id)]
-            match kind {
-                Int(_) => compare_signed_target(signed32(w), target),
-                Uint(_) => compare_unsigned_target(int.widen(w), target),
-                Float | Float16 => compare_real_target(float.widen(float.from_bits32(w)), target),
-                parquet.Bool
-                    | parquet.Double
-                    | parquet.Text
-                    | parquet.Blob
-                    | parquet.Micros => None,
-            }
-        },
-        BufRaw64(raw, valid, kind) => {
-            if list.len(valid) != 0 && valid[r] == 0 {
-                return None
-            }
-            let w: u64 = list.word_le(raw, r * 8)
-            match kind {
-                Int(_) | Micros => compare_signed_target(int.truncate(w), target),
-                Uint(_) => compare_unsigned_target(w, target),
-                Double => compare_real_target(float.from_bits64(w), target),
-                parquet.Bool
-                    | parquet.Float16
-                    | parquet.Float
-                    | parquet.Text
-                    | parquet.Blob => None,
-            }
-        },
-        BufDict64(dict, ids, kind) => {
-            let id = ids[r]
-            if id == NULL_ID {
-                return None
-            }
-            let w = dict[int.widen(id)]
-            match kind {
-                Int(_) | Micros => compare_signed_target(int.truncate(w), target),
-                Uint(_) => compare_unsigned_target(w, target),
-                Double => compare_real_target(float.from_bits64(w), target),
-                parquet.Bool
-                    | parquet.Float16
-                    | parquet.Float
-                    | parquet.Text
-                    | parquet.Blob => None,
-            }
-        },
-        BufBool(raw, valid) => {
-            if list.len(valid) != 0 && valid[r] == 0 {
-                return None
-            }
-            match target {
-                Flag(y) => Some(order_u64(int.widen(raw[r]), bit(y))),
-                parquet.Missing
-                    | parquet.Signed(..)
-                    | parquet.Unsigned(..)
-                    | parquet.Real(..)
-                    | parquet.Chars(..)
-                    | parquet.Octets(..) => None,
-            }
-        },
-        BufVar(data, offsets, valid, _) => {
-            if list.len(valid) != 0 && valid[r] == 0 {
-                return None
-            }
-            let lo = offsets[r]
-            let end = offsets[r + 1]
-            if end - lo < 4 {
-                return None
-            }
-            compare_bytes_target(list.slice(data, lo + 4, end), target)
-        },
-        BufDictVar(data, offsets, ids, _) => {
-            let id = ids[r]
-            if id == NULL_ID {
-                return None
-            }
-            let idx: u64 = int.widen(id)
-            let lo = offsets[idx]
-            let end = offsets[idx + 1]
-            if end - lo < 4 {
-                return None
-            }
-            compare_bytes_target(list.slice(data, lo + 4, end), target)
-        },
-    }
-}
-
 fn reserve_work(mut left: u64, count: u64, width: u64) -> Result[(), Fault] {
     if count > left / width {
         return Error(Over("work_bytes"))
@@ -885,7 +776,7 @@ pub fn group_ranges(f: File, p: Plan, n: u64, l: Limits) -> Result[Spans, Fault]
 type Decoded {
     cols: List[ColBuf],
     all_pass: bool,
-    row_mask: Bytes,
+    row_bits: List[u64],
     kept: u64,
 }
 
@@ -1010,7 +901,7 @@ fn decode_group_two_stage(
                 )?,
             )
         }
-        return Ok(Decoded(cols: take cols, all_pass: true, row_mask: list.new(), kept: rows))
+        return Ok(Decoded(cols: take cols, all_pass: true, row_bits: list.new(), kept: rows))
     }
     let Some(cp) = pred else {
         return Error(Decode)
@@ -1027,8 +918,7 @@ fn decode_group_two_stage(
     }
     let mut residuals: List[CompiledPred] = list.new()
     collect_top_and(cp, mut single, mut residuals, mut in_residual)
-    let mut mask: Bytes = list.with_capacity(rows)
-    list.fill(mut mask, rows, 1u8)
+    let mut bits = all_rows(rows)
     let mut kept = rows
     // Order single-column AND filter columns by selectivity priority, then smaller chunk size.
     for (_, _, c) in filter_columns(single, slices, kinds) {
@@ -1062,14 +952,14 @@ fn decode_group_two_stage(
             mut work,
             mut zr,
             kept < rows,
-            mut mask,
+            mut bits,
             mut kept,
             single[c],
             page_stats,
             need_mat,
         )?
         if !applied && kept > 0 {
-            eval_col_terms_and_into(single[c], cb, 0, rows, mut mask, mut kept)
+            eval_col_terms_and_into(single[c], cb, 0, rows, 0, mut bits, mut kept)
         }
         cols[c] = take cb
         decoded_flag[c] = true
@@ -1093,7 +983,7 @@ fn decode_group_two_stage(
                     mut work,
                     mut zr,
                     kept < rows,
-                    mut mask,
+                    mut bits,
                     mut kept,
                     list.new(),
                     None,
@@ -1108,7 +998,7 @@ fn decode_group_two_stage(
             if kept == 0 {
                 break
             }
-            eval_pred_and_into(rp, cols, starts, rows, mut mask, mut kept)
+            eval_pred_and_into(rp, cols, starts, rows, 0, mut bits, mut kept)
         }
     }
     // Stage 2: decode surviving payload columns (skip completely when kept == 0!).
@@ -1130,7 +1020,7 @@ fn decode_group_two_stage(
                     mut work,
                     mut zr,
                     kept < rows,
-                    mut mask,
+                    mut bits,
                     mut kept,
                     list.new(),
                     None,
@@ -1144,14 +1034,14 @@ fn decode_group_two_stage(
     if list.len(cols) > proj_count {
         list.truncate(mut cols, proj_count)
     }
-    Ok(Decoded(cols: take cols, all_pass: false, row_mask: take mask, kept))
+    Ok(Decoded(cols: take cols, all_pass: false, row_bits: take bits, kept))
 }
 
 type Stage1Decoded {
     proj_slots: List[u64],
     proj_cols: List[ColBuf],
     decoded_flags: Bytes,
-    row_mask: Bytes,
+    row_bits: List[u64],
     kept: u64,
     rem_budget: u64,
     rem_work: u64,
@@ -1246,8 +1136,8 @@ fn decode_source_chunk[H](
     mut budget: u64,
     mut work: u64,
     mut zr: DecodeReuse,
-    use_mask: bool,
-    mut mask: Bytes,
+    use_bits: bool,
+    mut bits: List[u64],
     mut kept: u64,
     col_preds: List[ColTerm],
     page_stats: Option[List[PageStatsEntry]],
@@ -1275,8 +1165,8 @@ fn decode_source_chunk[H](
             mut budget,
             mut work,
             mut zr,
-            use_mask,
-            mut mask,
+            use_bits,
+            mut bits,
             mut kept,
             col_preds,
             page_stats,
@@ -1362,8 +1252,7 @@ fn decode_group_stage1[H](
     }
     let mut residuals: List[CompiledPred] = list.new()
     collect_top_and(cp, mut single, mut residuals, mut in_residual)
-    let mut mask: Bytes = list.with_capacity(rows)
-    list.fill(mut mask, rows, 1u8)
+    let mut bits = all_rows(rows)
     let mut kept = rows
     for (_, _, c) in filter_columns(single, slices, kinds) {
         if kept == 0 {
@@ -1400,14 +1289,14 @@ fn decode_group_stage1[H](
             mut work,
             mut zr,
             kept < rows,
-            mut mask,
+            mut bits,
             mut kept,
             single[c],
             page_stats,
             need_mat,
         )?
         if !applied && kept > 0 {
-            eval_col_terms_and_into(single[c], cb, 0, rows, mut mask, mut kept)
+            eval_col_terms_and_into(single[c], cb, 0, rows, 0, mut bits, mut kept)
         }
         cols[c] = take cb
         decoded_flag[c] = true
@@ -1429,7 +1318,7 @@ fn decode_group_stage1[H](
                     mut work,
                     mut zr,
                     kept < rows,
-                    mut mask,
+                    mut bits,
                     mut kept,
                     list.new(),
                     None,
@@ -1444,7 +1333,7 @@ fn decode_group_stage1[H](
             if kept == 0 {
                 break
             }
-            eval_pred_and_into(rp, cols, starts, rows, mut mask, mut kept)
+            eval_pred_and_into(rp, cols, starts, rows, 0, mut bits, mut kept)
         }
     }
     let mut proj_slots: List[u64] = list.new()
@@ -1456,7 +1345,7 @@ fn decode_group_stage1[H](
             proj_slots: take proj_slots,
             proj_cols: take proj_cols,
             decoded_flags: take decoded_flags,
-            row_mask: take mask,
+            row_bits: take bits,
             kept: 0,
             rem_budget: budget,
             rem_work: work,
@@ -1486,7 +1375,7 @@ fn decode_group_stage1[H](
                     mut work,
                     mut zr,
                     kept < rows,
-                    mut mask,
+                    mut bits,
                     mut kept,
                     list.new(),
                     None,
@@ -1510,7 +1399,7 @@ fn decode_group_stage1[H](
         proj_slots: take proj_slots,
         proj_cols: take proj_cols,
         decoded_flags: take decoded_flags,
-        row_mask: take mask,
+        row_bits: take bits,
         kept,
         rem_budget: budget,
         rem_work: work,
@@ -1632,12 +1521,12 @@ fn fits_at_longest(
     true
 }
 
-fn admit_output_masked(
+fn admit_output_kept(
     cols: List[ColBuf],
     rows: u64,
     projected: u64,
     all_pass: bool,
-    row_mask: Bytes,
+    row_bits: List[u64],
     known_kept: u64,
     limit: u64,
 ) -> Result[u64, Fault] {
@@ -1668,7 +1557,7 @@ fn admit_output_masked(
                     left -= n
                 } else {
                     for r in 0u64 .. rows {
-                        if row_mask[r] == 0u8 {
+                        if !row_kept(row_bits, r) {
                             continue
                         }
                         let n = offsets[r + 1] - offsets[r]
@@ -1681,7 +1570,7 @@ fn admit_output_masked(
             },
             BufDictVar(_, offsets, ids, _) => {
                 for r in 0u64 .. rows {
-                    if (!all_pass && row_mask[r] == 0u8) || ids[r] == NULL_ID {
+                    if (!all_pass && !row_kept(row_bits, r)) || ids[r] == NULL_ID {
                         continue
                     }
                     let i: u64 = int.widen(ids[r])
@@ -1780,21 +1669,21 @@ fn cell_at(col: ColBuf, r: u64) -> Cell {
     }
 }
 
-fn materialize_masked(
+fn materialize_kept(
     cols: List[ColBuf],
     rows: u64,
     projected: u64,
     all_pass: bool,
-    row_mask: Bytes,
+    row_bits: List[u64],
     known_kept: u64,
     l: Limits,
 ) -> Result[(List[List[Cell]], u64), Fault] {
-    let kept = admit_output_masked(
+    let kept = admit_output_kept(
         cols,
         rows,
         projected,
         all_pass,
-        row_mask,
+        row_bits,
         known_kept,
         l.output_bytes,
     )?
@@ -1806,7 +1695,7 @@ fn materialize_masked(
         return Ok((take out, 0u64))
     }
     for r in 0u64 .. rows {
-        if all_pass || row_mask[r] != 0u8 {
+        if all_pass || row_kept(row_bits, r) {
             for k in 0u64 .. projected {
                 list.push(mut out[k], cell_at(cols[k], r))
             }
@@ -1828,12 +1717,12 @@ pub fn read_group(
     let (
         take columns,
         rows,
-    ) = materialize_masked(
+    ) = materialize_kept(
         d.cols,
         f.groups[index].rows,
         list.len(p.columns),
         d.all_pass,
-        d.row_mask,
+        d.row_bits,
         d.kept,
         l,
     )?
@@ -1854,55 +1743,14 @@ pub type ColumnLayout: key =
     | VarLayout
     | DictVarLayout
 
+// The selected rows, or no bits when all are.
 type RowSelection: shareable + cross {
-    mask: Bytes,
+    bits: List[u64],
     kept: u64,
-    sparse: List[u64],
 }
 
-fn row_selection(take mask: Bytes, kept: u64) -> Shared[RowSelection] {
-    let n = list.len(mask)
-    let mut sparse: List[u64] = list.new()
-    if kept > 0 && kept <= n / 4 {
-        list.reserve(mut sparse, kept)
-        let mut r = 0u64
-        let ones: Simd[u8, 32] = simd.splat(1u8)
-        while n - r >= 32 {
-            let lanes: Simd[u8, 32] = list.lanes(mask, r)
-            let mut active = simd.bitmask(simd.eq(lanes, ones))
-            while active != 0u64 {
-                list.push(mut sparse, r + int.widen(int.trailing_zeros(active)))
-                active &= active - 1
-            }
-            r += 32
-        }
-        while r < n {
-            if mask[r] != 0u8 {
-                list.push(mut sparse, r)
-            }
-            r += 1
-        }
-    }
-    shared.new(RowSelection(mask: take mask, kept, sparse: take sparse))
-}
-
-fn next_selected(selection: RowSelection, mut cursor: u64) -> Option[u64] noalloc {
-    if list.len(selection.sparse) != 0 {
-        if cursor == selection.kept {
-            return None
-        }
-        let r = selection.sparse[cursor]
-        cursor += 1
-        return Some(r)
-    }
-    while cursor < list.len(selection.mask) {
-        let r = cursor
-        cursor += 1
-        if selection.mask[r] != 0u8 {
-            return Some(r)
-        }
-    }
-    None
+fn row_selection(take bits: List[u64], kept: u64) -> Shared[RowSelection] {
+    shared.new(RowSelection(bits: take bits, kept))
 }
 
 /// One decoded row group (or intra-row-group column morsel) in native columnar
@@ -1966,16 +1814,21 @@ pub fn group_surviving_rows(g: ColumnGroup) -> u64 {
     g.selection.kept
 }
 
-/// Row-level filter mask: empty when `group_all_pass(g)` is true, otherwise
-/// `group_rows(g)` bytes (`1u8` surviving, `0u8` filtered out).
-pub fn group_row_mask(g: ColumnGroup) -> View[Bytes] in g {
-    list.slice(g.selection.mask, 0, list.len(g.selection.mask))
+/// Which rows the filter keeps: one bit each, the lowest bit of every word first, and 0 after the
+/// last row. Empty when `group_all_pass(g)` is true.
+pub fn group_row_bits(g: ColumnGroup) -> View[List[u64]] in g {
+    list.slice(g.selection.bits, 0, list.len(g.selection.bits))
+}
+
+/// Whether the predicate selects a physical row.
+pub fn group_row_kept(g: ColumnGroup, row: u64) -> bool {
+    g.all_pass || row_kept(g.selection.bits, row)
 }
 
 /// One owned projected value at a physical row index. Nulls and rows excluded
-/// by the predicate are Missing. Use the row mask to distinguish them.
+/// by the predicate are Missing. `group_row_kept` tells them apart.
 pub fn col_cell(g: ColumnGroup, col: u64, row: u64) -> Cell {
-    if !g.all_pass && g.selection.mask[row] == 0 {
+    if !g.all_pass && !row_kept(g.selection.bits, row) {
         return Missing
     }
     cell_at(g.cols[col], g.starts[col] + row)
@@ -1985,7 +1838,7 @@ pub fn col_cell(g: ColumnGroup, col: u64, row: u64) -> Cell {
 /// dictionary code when present. Excluded rows, nulls and other kinds return
 /// an empty view. Use col_cell when null and empty must be distinguished.
 pub fn col_var_at(g: ColumnGroup, col: u64, row: u64) -> View[Bytes] in g {
-    if !g.all_pass && g.selection.mask[row] == 0 {
+    if !g.all_pass && !row_kept(g.selection.bits, row) {
         return list.slice(g.empty_bytes, 0, 0)
     }
     let at = g.starts[col] + row
@@ -2235,43 +2088,16 @@ pub fn col_dict_counts(g: ColumnGroup, col: u64, mut counts: List[u64]) -> bool 
                     }
                     r += 1
                 }
-            } else if list.len(g.selection.sparse) != 0 {
-                for r in g.selection.sparse {
-                    let id = ids[r]
-                    if id != NULL_ID {
-                        counts[int.widen(id)] += 1
-                    }
-                }
             } else {
-                let mask = group_row_mask(g)
-                let mut r = 0u64
-                while r + 8 <= rows {
-                    let mw: u64 = list.word_le(mask, r)
-                    if mw == 0u64 {
-                        r += 8
-                        continue
-                    }
-                    for k in 0u64 .. 8 {
-                        let rr = r + k
-                        if mask[rr] != 0u8 {
-                            let id = ids[rr]
-                            if id != NULL_ID {
-                                let idx: u64 = int.widen(id)
-                                counts[idx] += 1
-                            }
-                        }
-                    }
-                    r += 8
-                }
-                while r < rows {
-                    if mask[r] != 0u8 {
-                        let id = ids[r]
+                for b in 0u64 .. list.len(g.selection.bits) {
+                    let mut live = g.selection.bits[b]
+                    while live != 0 {
+                        let id = ids[b * 64 + int.widen(int.trailing_zeros(live))]
                         if id != NULL_ID {
-                            let idx: u64 = int.widen(id)
-                            counts[idx] += 1
+                            counts[int.widen(id)] += 1
                         }
+                        live &= live - 1
                     }
-                    r += 1
                 }
             }
             true
@@ -2354,47 +2180,77 @@ fn gather_raw_u32(
     }
 }
 
+// Appends the selected rows of dictionary codes: each entry, or zero and a 0 in `out_valid`.
+fn gather_kept_ids[T: integer](
+    dict: List[T],
+    ids: List[u32],
+    selection: RowSelection,
+    zero: T,
+    mut out_vals: List[T],
+    mut out_valid: Bytes,
+) {
+    list.reserve(mut out_vals, selection.kept)
+    list.reserve(mut out_valid, selection.kept)
+    for b in 0u64 .. list.len(selection.bits) {
+        let mut live = selection.bits[b]
+        while live != 0 {
+            let id = ids[b * 64 + int.widen(int.trailing_zeros(live))]
+            live &= live - 1
+            if id != NULL_ID {
+                list.push(mut out_vals, dict[int.widen(id)])
+                list.push(mut out_valid, 1u8)
+            } else {
+                list.push(mut out_vals, zero)
+                list.push(mut out_valid, 0u8)
+            }
+        }
+    }
+}
+
+// Appends whether each selected row has a value.
+fn gather_kept_valid(valid: Bytes, selection: RowSelection, mut out_valid: Bytes) {
+    if list.is_empty(valid) {
+        list.fill(mut out_valid, selection.kept, 1u8)
+        return
+    }
+    list.reserve(mut out_valid, selection.kept)
+    for b in 0u64 .. list.len(selection.bits) {
+        let mut live = selection.bits[b]
+        while live != 0 {
+            list.push(mut out_valid, valid[b * 64 + int.widen(int.trailing_zeros(live))])
+            live &= live - 1
+        }
+    }
+}
+
 /// Sparse masked gather of surviving rows from a 32-bit column (`Fixed32Layout`
 /// or `Dict32Layout`) into `out_vals` (raw `u32` words) and `out_valid` (`1u8`
 /// present, `0u8` NULL; `0u32` written for NULL slots).
 pub fn col_gather_u32(g: ColumnGroup, col: u64, mut out_vals: List[u32], mut out_valid: Bytes) {
-    let rows = g.rows
-    let all = g.all_pass
     let raw = col_raw_bytes(g, col)
     let valid = col_valid(g, col)
     let ids = col_dict_ids(g, col)
+    let selection = view g.selection
     match g.cols[col] {
-        BufRaw32(..) => {
-            let hv = list.len(valid) > 0
-            if all {
-                gather_raw_u32(raw, valid, rows, mut out_vals, mut out_valid)
-            } else {
-                let mut cursor = 0u64
-                while let Some(r) = next_selected(g.selection, mut cursor) {
-                    if !hv || valid[r] != 0u8 {
-                        list.push(mut out_vals, list.word_le(raw, r * 4))
-                        list.push(mut out_valid, 1u8)
-                    } else {
-                        list.push(mut out_vals, 0u32)
-                        list.push(mut out_valid, 0u8)
-                    }
+        BufRaw32(..) => if g.all_pass {
+            gather_raw_u32(raw, valid, g.rows, mut out_vals, mut out_valid)
+        } else {
+            // The decoder leaves zero in the slot of an absent value.
+            gather_kept_valid(valid, selection, mut out_valid)
+            list.reserve(mut out_vals, selection.kept)
+            for b in 0u64 .. list.len(selection.bits) {
+                let mut live = selection.bits[b]
+                while live != 0 {
+                    let r = b * 64 + int.widen(int.trailing_zeros(live))
+                    list.push(mut out_vals, list.word_le(raw, r * 4))
+                    live &= live - 1
                 }
             }
         },
-        BufDict32(dict, _, _) => if all {
-            gather_dict_u32(dict, ids, rows, mut out_vals, mut out_valid)
+        BufDict32(dict, _, _) => if g.all_pass {
+            gather_dict_u32(dict, ids, g.rows, mut out_vals, mut out_valid)
         } else {
-            let mut cursor = 0u64
-            while let Some(r) = next_selected(g.selection, mut cursor) {
-                let id = ids[r]
-                if id != NULL_ID {
-                    list.push(mut out_vals, dict[int.widen(id)])
-                    list.push(mut out_valid, 1u8)
-                } else {
-                    list.push(mut out_vals, 0u32)
-                    list.push(mut out_valid, 0u8)
-                }
-            }
+            gather_kept_ids(dict, ids, selection, 0u32, mut out_vals, mut out_valid)
         },
         parquet.BufRaw64(..)
             | parquet.BufDict64(..)
@@ -2474,43 +2330,29 @@ fn gather_raw_u64(
 /// Sparse masked gather of surviving rows from a 64-bit column (`Fixed64Layout`
 /// or `Dict64Layout`) into `out_vals` (raw `u64` words) and `out_valid`.
 pub fn col_gather_u64(g: ColumnGroup, col: u64, mut out_vals: List[u64], mut out_valid: Bytes) {
-    let rows = g.rows
-    let all = g.all_pass
     let raw = col_raw_bytes(g, col)
     let valid = col_valid(g, col)
     let ids = col_dict_ids(g, col)
+    let selection = view g.selection
     match g.cols[col] {
-        BufRaw64(..) => {
-            let hv = list.len(valid) > 0
-            if all {
-                gather_raw_u64(raw, valid, rows, mut out_vals, mut out_valid)
-            } else {
-                let mut cursor = 0u64
-                while let Some(r) = next_selected(g.selection, mut cursor) {
-                    if !hv || valid[r] != 0u8 {
-                        list.push(mut out_vals, list.word_le(raw, r * 8))
-                        list.push(mut out_valid, 1u8)
-                    } else {
-                        list.push(mut out_vals, 0u64)
-                        list.push(mut out_valid, 0u8)
-                    }
+        BufRaw64(..) => if g.all_pass {
+            gather_raw_u64(raw, valid, g.rows, mut out_vals, mut out_valid)
+        } else {
+            gather_kept_valid(valid, selection, mut out_valid)
+            list.reserve(mut out_vals, selection.kept)
+            for b in 0u64 .. list.len(selection.bits) {
+                let mut live = selection.bits[b]
+                while live != 0 {
+                    let r = b * 64 + int.widen(int.trailing_zeros(live))
+                    list.push(mut out_vals, list.word_le(raw, r * 8))
+                    live &= live - 1
                 }
             }
         },
-        BufDict64(dict, _, _) => if all {
-            gather_dict_u64(dict, ids, rows, mut out_vals, mut out_valid)
+        BufDict64(dict, _, _) => if g.all_pass {
+            gather_dict_u64(dict, ids, g.rows, mut out_vals, mut out_valid)
         } else {
-            let mut cursor = 0u64
-            while let Some(r) = next_selected(g.selection, mut cursor) {
-                let id = ids[r]
-                if id != NULL_ID {
-                    list.push(mut out_vals, dict[int.widen(id)])
-                    list.push(mut out_valid, 1u8)
-                } else {
-                    list.push(mut out_vals, 0u64)
-                    list.push(mut out_valid, 0u8)
-                }
-            }
+            gather_kept_ids(dict, ids, selection, 0u64, mut out_vals, mut out_valid)
         },
         parquet.BufRaw32(..)
             | parquet.BufDict32(..)
@@ -2520,63 +2362,120 @@ pub fn col_gather_u64(g: ColumnGroup, col: u64, mut out_vals: List[u64], mut out
     }
 }
 
+// Puts where the selected, present values among the 64 rows from `from` on are stored into `out`,
+// in row order, and returns how many there are: the dictionary id of a coded column, and the row
+// in the buffer of a plain one. `from` is a multiple of 64.
+fn live_entries(g: ColumnGroup, col: u64, from: u64, mut out: Inline[u64, 64]) -> u64 {
+    let n = order.min(g.rows - from, 64)
+    let at = g.starts[col] + from
+    let mut live = if g.all_pass {
+        low_bits(n)
+    } else {
+        g.selection.bits[from >> 6]
+    }
+    let mut count = 0u64
+    match g.cols[col] {
+        BufRaw32(_, valid, _)
+            | BufRaw64(_, valid, _)
+            | BufBool(_, valid)
+            | BufVar(_, _, valid, _) => {
+            live &= ones_word(valid, at, n)
+            if live == int.U64_MAX {
+                for k in 0u64 .. 64 {
+                    out[k] = at + k
+                }
+                return 64
+            }
+            while live != 0 {
+                out[count] = at + int.widen(int.trailing_zeros(live))
+                count += 1
+                live &= live - 1
+            }
+        },
+        BufDict32(_, ids, _) | BufDict64(_, ids, _) | BufDictVar(_, _, ids, _) => {
+            if live == int.U64_MAX {
+                let null: Simd[u32, 8] = simd.splat(NULL_ID)
+                let mut absent: Simd[u32, 8] = simd.splat(0u32)
+                for k in 0u64 .. 8 {
+                    absent = absent | simd.eq(list.lanes(ids, at + k * 8), null)
+                }
+                let block = list.slice(ids, at, at + 64)
+                for k in 0u64 .. 64 {
+                    out[k] = int.widen(block[k])
+                }
+                if simd.bitmask(absent) == 0 {
+                    return 64
+                }
+            }
+            while live != 0 {
+                let id = ids[at + int.widen(int.trailing_zeros(live))]
+                live &= live - 1
+                if id != NULL_ID {
+                    out[count] = int.widen(id)
+                    count += 1
+                }
+            }
+        },
+    }
+    count
+}
+
+// As `live_entries`, but puts the stored words themselves. Those of 32 bits get high zeros.
+fn live_words(g: ColumnGroup, col: u64, from: u64, mut out: Inline[u64, 64]) -> u64 {
+    let n = order.min(live_entries(g, col, from, mut out), 64)
+    match g.cols[col] {
+        BufRaw32(raw, _, _) => for k in 0u64 .. n {
+            let w: u32 = list.word_le(raw, out[k] * 4)
+            out[k] = int.widen(w)
+        },
+        BufDict32(dict, _, _) => {
+            let entries = list.slice(dict, 0, list.len(dict))
+            for k in 0u64 .. n {
+                out[k] = int.widen(entries[out[k]])
+            }
+        },
+        BufRaw64(raw, _, _) => if n == 64 {
+            // These are 64 rows next to each other.
+            let first = out[0]
+            for k in 0u64 .. 16 {
+                let lanes: Simd[u8, 32] = list.lanes(raw, (first + k * 4) * 8)
+                inline.set_lanes(mut out, k * 4, (simd.cast(lanes) : Simd[u64, 4]))
+            }
+        } else {
+            for k in 0u64 .. n {
+                out[k] = list.word_le(raw, out[k] * 8)
+            }
+        },
+        BufDict64(dict, _, _) => {
+            let entries = list.slice(dict, 0, list.len(dict))
+            for k in 0u64 .. n {
+                out[k] = entries[out[k]]
+            }
+        },
+        BufBool(raw, _) => for k in 0u64 .. n {
+            out[k] = int.widen(raw[out[k]])
+        },
+        BufVar(..) | BufDictVar(..) => fail("expected numbers"),
+    }
+    n
+}
+
 /// Fused fold over surviving non-null raw 32-bit words of a `Fixed32Layout` or
 /// `Dict32Layout` column without intermediate materialization.
 pub fn col_fold_u32[A](g: ColumnGroup, col: u64, take init: A, step: scoped fn(A, u32) -> A) -> A {
-    let rows = g.rows
-    let all = g.all_pass
     let mut acc = take init
-    let raw = col_raw_bytes(g, col)
-    let valid = col_valid(g, col)
-    let ids = col_dict_ids(g, col)
-    match g.cols[col] {
-        BufRaw32(..) => {
-            let hv = list.len(valid) > 0
-            if all {
-                if !hv {
-                    for r in 0u64 .. rows {
-                        let w: u32 = list.word_le(raw, r * 4)
-                        acc = step(acc, w)
-                    }
-                } else {
-                    for r in 0u64 .. rows {
-                        if valid[r] != 0u8 {
-                            let w: u32 = list.word_le(raw, r * 4)
-                            acc = step(acc, w)
-                        }
-                    }
-                }
-            } else {
-                let mut cursor = 0u64
-                while let Some(r) = next_selected(g.selection, mut cursor) {
-                    if !hv || valid[r] != 0u8 {
-                        let w: u32 = list.word_le(raw, r * 4)
-                        acc = step(acc, w)
-                    }
-                }
-            }
-        },
-        BufDict32(dict, _, _) => if all {
-            let table = list.slice(dict, 0, list.len(dict))
-            for id in list.slice(ids, 0, rows) {
-                if id != NULL_ID {
-                    acc = step(acc, table[int.widen(id)])
-                }
-            }
-        } else {
-            let mut cursor = 0u64
-            while let Some(r) = next_selected(g.selection, mut cursor) {
-                let id = ids[r]
-                if id != NULL_ID {
-                    acc = step(acc, dict[int.widen(id)])
-                }
-            }
-        },
-        parquet.BufRaw64(..)
-            | parquet.BufDict64(..)
-            | parquet.BufBool(..)
-            | parquet.BufVar(..)
-            | parquet.BufDictVar(..) => (),
+    let layout = col_layout(g, col)
+    if layout != Fixed32Layout && layout != Dict32Layout {
+        return take acc
+    }
+    let mut words: Inline[u64, 64] = [0; 64]
+    let mut from = 0u64
+    while from < g.rows {
+        let n = order.min(live_words(g, col, from, mut words), 64)
+        for k in 0u64 .. n {
+            acc = step(acc, int.truncate(words[k]))
+        }
+        from += 64
     }
     take acc
 }
@@ -2584,60 +2483,19 @@ pub fn col_fold_u32[A](g: ColumnGroup, col: u64, take init: A, step: scoped fn(A
 /// Fused fold over surviving non-null raw 64-bit words of a `Fixed64Layout` or
 /// `Dict64Layout` column without intermediate materialization.
 pub fn col_fold_u64[A](g: ColumnGroup, col: u64, take init: A, step: scoped fn(A, u64) -> A) -> A {
-    let rows = g.rows
-    let all = g.all_pass
     let mut acc = take init
-    let raw = col_raw_bytes(g, col)
-    let valid = col_valid(g, col)
-    let ids = col_dict_ids(g, col)
-    match g.cols[col] {
-        BufRaw64(..) => {
-            let hv = list.len(valid) > 0
-            if all {
-                if !hv {
-                    for r in 0u64 .. rows {
-                        let w: u64 = list.word_le(raw, r * 8)
-                        acc = step(acc, w)
-                    }
-                } else {
-                    for r in 0u64 .. rows {
-                        if valid[r] != 0u8 {
-                            let w: u64 = list.word_le(raw, r * 8)
-                            acc = step(acc, w)
-                        }
-                    }
-                }
-            } else {
-                let mut cursor = 0u64
-                while let Some(r) = next_selected(g.selection, mut cursor) {
-                    if !hv || valid[r] != 0u8 {
-                        let w: u64 = list.word_le(raw, r * 8)
-                        acc = step(acc, w)
-                    }
-                }
-            }
-        },
-        BufDict64(dict, _, _) => if all {
-            let table = list.slice(dict, 0, list.len(dict))
-            for id in list.slice(ids, 0, rows) {
-                if id != NULL_ID {
-                    acc = step(acc, table[int.widen(id)])
-                }
-            }
-        } else {
-            let mut cursor = 0u64
-            while let Some(r) = next_selected(g.selection, mut cursor) {
-                let id = ids[r]
-                if id != NULL_ID {
-                    acc = step(acc, dict[int.widen(id)])
-                }
-            }
-        },
-        parquet.BufRaw32(..)
-            | parquet.BufDict32(..)
-            | parquet.BufBool(..)
-            | parquet.BufVar(..)
-            | parquet.BufDictVar(..) => (),
+    let layout = col_layout(g, col)
+    if layout != Fixed64Layout && layout != Dict64Layout {
+        return take acc
+    }
+    let mut words: Inline[u64, 64] = [0; 64]
+    let mut from = 0u64
+    while from < g.rows {
+        let n = order.min(live_words(g, col, from, mut words), 64)
+        for k in 0u64 .. n {
+            acc = step(acc, words[k])
+        }
+        from += 64
     }
     take acc
 }
@@ -2650,82 +2508,22 @@ pub fn col_fold_var[A](
     take init: A,
     step: scoped fn(A, Bytes) -> A,
 ) -> A {
-    let rows = g.rows
-    let all = g.all_pass
     let mut acc = take init
-    let data = col_raw_bytes(g, col)
-    let offsets = col_var_offsets(g, col)
-    let valid = col_valid(g, col)
-    let ids = col_dict_ids(g, col)
     match g.cols[col] {
-        BufVar(..) => {
-            let hv = list.len(valid) > 0
-            if all {
-                for r in 0u64 .. rows {
-                    if !hv || valid[r] != 0u8 {
-                        let lo = offsets[r]
-                        let hi = offsets[r + 1]
-                        let s = if hi - lo <= 4 {
-                            list.slice(data, lo, lo)
-                        } else {
-                            list.slice(data, lo + 4, hi)
-                        }
-                        acc = step(acc, s)
-                    }
+        BufVar(data, offsets, _, _) | BufDictVar(data, offsets, _, _) => {
+            let mut entries: Inline[u64, 64] = [0; 64]
+            let mut from = 0u64
+            while from < g.rows {
+                let n = order.min(live_entries(g, col, from, mut entries), 64)
+                for k in 0u64 .. n {
+                    let end = offsets[entries[k] + 1]
+                    let start = order.min(offsets[entries[k]] + 4, end)
+                    acc = step(acc, list.slice(data, start, end))
                 }
-            } else {
-                let mut cursor = 0u64
-                while let Some(r) = next_selected(g.selection, mut cursor) {
-                    if !hv || valid[r] != 0u8 {
-                        let lo = offsets[r]
-                        let hi = offsets[r + 1]
-                        let s = if hi - lo <= 4 {
-                            list.slice(data, lo, lo)
-                        } else {
-                            list.slice(data, lo + 4, hi)
-                        }
-                        acc = step(acc, s)
-                    }
-                }
+                from += 64
             }
         },
-        BufDictVar(..) => if all {
-            for r in 0u64 .. rows {
-                let id = ids[r]
-                if id != NULL_ID {
-                    let idx: u64 = int.widen(id)
-                    let lo = offsets[idx]
-                    let hi = offsets[idx + 1]
-                    let s = if hi - lo <= 4 {
-                        list.slice(data, lo, lo)
-                    } else {
-                        list.slice(data, lo + 4, hi)
-                    }
-                    acc = step(acc, s)
-                }
-            }
-        } else {
-            let mut cursor = 0u64
-            while let Some(r) = next_selected(g.selection, mut cursor) {
-                let id = ids[r]
-                if id != NULL_ID {
-                    let idx: u64 = int.widen(id)
-                    let lo = offsets[idx]
-                    let hi = offsets[idx + 1]
-                    let s = if hi - lo <= 4 {
-                        list.slice(data, lo, lo)
-                    } else {
-                        list.slice(data, lo + 4, hi)
-                    }
-                    acc = step(acc, s)
-                }
-            }
-        },
-        parquet.BufRaw32(..)
-            | parquet.BufDict32(..)
-            | parquet.BufRaw64(..)
-            | parquet.BufDict64(..)
-            | parquet.BufBool(..) => (),
+        BufRaw32(..) | BufDict32(..) | BufRaw64(..) | BufDict64(..) | BufBool(..) => (),
     }
     take acc
 }
@@ -2763,1035 +2561,177 @@ pub type VarAgg: cross {
     max_len: u64,
 }
 
+// How often selected rows have each entry of a dictionary, when it is small next to the group.
+fn few_entry_counts(g: ColumnGroup, col: u64, mut counts: List[u64]) -> bool {
+    let entries = col_dict_entry_count(g, col)
+    entries <= 8192 && entries * 4 <= g.selection.kept && col_dict_counts(g, col, mut counts)
+}
+
+// Aggregates whole numbers. A signed one is extended to 64 bits, and ordered by turning its top
+// bit over.
+fn whole_agg(g: ColumnGroup, col: u64, signed: bool) -> UintAgg {
+    let flip = if signed {
+        TOP_BIT
+    } else {
+        0u64
+    }
+    let sign = match g.cols[col] {
+        BufRaw32(..) | BufDict32(..) if signed => 0x80000000u64,
+        BufRaw32(..) | BufDict32(..) | BufRaw64(..) | BufDict64(..) | BufBool(..) => 0,
+        BufVar(..) | BufDictVar(..) => return UintAgg(count: 0, sum: 0, min: 0, max: 0),
+    }
+    let mut count = 0u64
+    let mut sum = 0u64
+    let mut least = int.U64_MAX
+    let mut most = 0u64
+    let mut counts: List[u64] = list.new()
+    if few_entry_counts(g, col, mut counts) {
+        for id in 0u64 .. list.len(counts) {
+            let times = counts[id]
+            if times == 0 {
+                continue
+            }
+            let word: u64 = match g.cols[col] {
+                BufDict32(dict, _, _) => int.widen(dict[id]),
+                BufDict64(dict, _, _) => dict[id],
+                BufRaw32(..)
+                    | BufRaw64(..)
+                    | BufBool(..)
+                    | BufVar(..)
+                    | BufDictVar(..) => fail("expected a dictionary of numbers"),
+            }
+            let x = int.wrapping_sub(word ^ sign, sign)
+            count += times
+            sum = int.wrapping_add(sum, int.wrapping_mul(x, times))
+            least = order.min(least, x ^ flip)
+            most = order.max(most, x ^ flip)
+        }
+    } else {
+        let mut words: Inline[u64, 64] = [0; 64]
+        let mut from = 0u64
+        while from < g.rows {
+            let n = order.min(live_words(g, col, from, mut words), 64)
+            for k in 0u64 .. n {
+                let x = int.wrapping_sub(words[k] ^ sign, sign)
+                sum = int.wrapping_add(sum, x)
+                least = order.min(least, x ^ flip)
+                most = order.max(most, x ^ flip)
+            }
+            count += n
+            from += 64
+        }
+    }
+    if count == 0 {
+        UintAgg(count: 0, sum: 0, min: 0, max: 0)
+    } else {
+        UintAgg(count, sum, min: least ^ flip, max: most ^ flip)
+    }
+}
+
 /// Fused signed integer aggregation directly over decoded `ColBuf` pages
 /// (supports `Fixed32Layout`, `Dict32Layout`, `Fixed64Layout`, `Dict64Layout`, `BoolLayout`).
 pub fn col_agg_i64(g: ColumnGroup, col: u64) -> IntAgg {
-    let rows = g.rows
-    let all = g.all_pass
-    let mask = group_row_mask(g)
-    let mut count = 0u64
-    let mut sum = 0i64
-    let mut mn = 9223372036854775807i64
-    let mut mx = -9223372036854775807i64 - 1i64
-    let raw = col_raw_bytes(g, col)
-    let valid = col_valid(g, col)
-    let ids = col_dict_ids(g, col)
-    match g.cols[col] {
-        BufRaw32(..) => {
-            let hv = list.len(valid) > 0
-            if all && !hv {
-                count = rows
-                for r in 0u64 .. rows {
-                    let w: u32 = list.word_le(raw, r * 4)
-                    let v = signed32(w)
-                    sum = int.wrapping_add(sum, v)
-                    if v < mn {
-                        mn = v
-                    }
-                    if v > mx {
-                        mx = v
-                    }
-                }
-            } else if all {
-                for r in 0u64 .. rows {
-                    if valid[r] != 0u8 {
-                        count += 1
-                        let w: u32 = list.word_le(raw, r * 4)
-                        let v = signed32(w)
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else if list.len(g.selection.sparse) > 0 {
-                for r in g.selection.sparse {
-                    if (!hv || valid[r] != 0u8) {
-                        count += 1
-                        let w: u32 = list.word_le(raw, r * 4)
-                        let v = signed32(w)
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else {
-                let mut r = 0u64
-                while r + 8 <= rows {
-                    let mw: u64 = list.word_le(mask, r)
-                    if mw == 0u64 {
-                        r += 8
-                        continue
-                    }
-                    for k in 0u64 .. 8 {
-                        let rr = r + k
-                        if mask[rr] != 0u8 && (!hv || valid[rr] != 0u8) {
-                            count += 1
-                            let w: u32 = list.word_le(raw, rr * 4)
-                            let v = signed32(w)
-                            sum = int.wrapping_add(sum, v)
-                            if v < mn {
-                                mn = v
-                            }
-                            if v > mx {
-                                mx = v
-                            }
-                        }
-                    }
-                    r += 8
-                }
-                while r < rows {
-                    if mask[r] != 0u8 && (!hv || valid[r] != 0u8) {
-                        count += 1
-                        let w: u32 = list.word_le(raw, r * 4)
-                        let v = signed32(w)
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                    r += 1
-                }
-            }
-        },
-        BufDict32(dict, _, _) => {
-            let dlen = list.len(dict)
-            if dlen <= 8192 && dlen * 4 <= g.selection.kept {
-                let mut counts: List[u64] = list.with_capacity(dlen)
-                let _ = col_dict_counts(g, col, mut counts)
-                for id in 0u64 .. dlen {
-                    let c = counts[id]
-                    if c > 0 {
-                        count += c
-                        let v = signed32(dict[id])
-                        let ci: i64 = int.truncate(c)
-                        sum = int.wrapping_add(sum, int.wrapping_mul(v, ci))
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else if all {
-                for r in 0u64 .. rows {
-                    let id = ids[r]
-                    if id != NULL_ID {
-                        count += 1
-                        let v = signed32(dict[int.widen(id)])
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else if list.len(g.selection.sparse) > 0 {
-                for r in g.selection.sparse {
-                    let id = ids[r]
-                    if id != NULL_ID {
-                        count += 1
-                        let v = signed32(dict[int.widen(id)])
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else {
-                let mut r = 0u64
-                while r + 8 <= rows {
-                    let mw: u64 = list.word_le(mask, r)
-                    if mw == 0u64 {
-                        r += 8
-                        continue
-                    }
-                    for k in 0u64 .. 8 {
-                        let rr = r + k
-                        if mask[rr] != 0u8 {
-                            let id = ids[rr]
-                            if id != NULL_ID {
-                                count += 1
-                                let v = signed32(dict[int.widen(id)])
-                                sum = int.wrapping_add(sum, v)
-                                if v < mn {
-                                    mn = v
-                                }
-                                if v > mx {
-                                    mx = v
-                                }
-                            }
-                        }
-                    }
-                    r += 8
-                }
-                while r < rows {
-                    if mask[r] != 0u8 {
-                        let id = ids[r]
-                        if id != NULL_ID {
-                            count += 1
-                            let v = signed32(dict[int.widen(id)])
-                            sum = int.wrapping_add(sum, v)
-                            if v < mn {
-                                mn = v
-                            }
-                            if v > mx {
-                                mx = v
-                            }
-                        }
-                    }
-                    r += 1
-                }
-            }
-        },
-        BufRaw64(..) => {
-            let hv = list.len(valid) > 0
-            if all && !hv {
-                count = rows
-                for r in 0u64 .. rows {
-                    let w: u64 = list.word_le(raw, r * 8)
-                    let v: i64 = int.truncate(w)
-                    sum = int.wrapping_add(sum, v)
-                    if v < mn {
-                        mn = v
-                    }
-                    if v > mx {
-                        mx = v
-                    }
-                }
-            } else if all {
-                for r in 0u64 .. rows {
-                    if valid[r] != 0u8 {
-                        count += 1
-                        let w: u64 = list.word_le(raw, r * 8)
-                        let v: i64 = int.truncate(w)
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else if list.len(g.selection.sparse) > 0 {
-                for r in g.selection.sparse {
-                    if (!hv || valid[r] != 0u8) {
-                        count += 1
-                        let w: u64 = list.word_le(raw, r * 8)
-                        let v: i64 = int.truncate(w)
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else {
-                let mut r = 0u64
-                while r + 8 <= rows {
-                    let mw: u64 = list.word_le(mask, r)
-                    if mw == 0u64 {
-                        r += 8
-                        continue
-                    }
-                    for k in 0u64 .. 8 {
-                        let rr = r + k
-                        if mask[rr] != 0u8 && (!hv || valid[rr] != 0u8) {
-                            count += 1
-                            let w: u64 = list.word_le(raw, rr * 8)
-                            let v: i64 = int.truncate(w)
-                            sum = int.wrapping_add(sum, v)
-                            if v < mn {
-                                mn = v
-                            }
-                            if v > mx {
-                                mx = v
-                            }
-                        }
-                    }
-                    r += 8
-                }
-                while r < rows {
-                    if mask[r] != 0u8 && (!hv || valid[r] != 0u8) {
-                        count += 1
-                        let w: u64 = list.word_le(raw, r * 8)
-                        let v: i64 = int.truncate(w)
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                    r += 1
-                }
-            }
-        },
-        BufDict64(dict, _, _) => {
-            let dlen = list.len(dict)
-            if dlen <= 8192 && dlen * 4 <= g.selection.kept {
-                let mut counts: List[u64] = list.with_capacity(dlen)
-                let _ = col_dict_counts(g, col, mut counts)
-                for id in 0u64 .. dlen {
-                    let c = counts[id]
-                    if c > 0 {
-                        count += c
-                        let v: i64 = int.truncate(dict[id])
-                        let ci: i64 = int.truncate(c)
-                        sum = int.wrapping_add(sum, int.wrapping_mul(v, ci))
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else if all {
-                for r in 0u64 .. rows {
-                    let id = ids[r]
-                    if id != NULL_ID {
-                        count += 1
-                        let v: i64 = int.truncate(dict[int.widen(id)])
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else if list.len(g.selection.sparse) > 0 {
-                for r in g.selection.sparse {
-                    let id = ids[r]
-                    if id != NULL_ID {
-                        count += 1
-                        let v: i64 = int.truncate(dict[int.widen(id)])
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else {
-                let mut r = 0u64
-                while r + 8 <= rows {
-                    let mw: u64 = list.word_le(mask, r)
-                    if mw == 0u64 {
-                        r += 8
-                        continue
-                    }
-                    for k in 0u64 .. 8 {
-                        let rr = r + k
-                        if mask[rr] != 0u8 {
-                            let id = ids[rr]
-                            if id != NULL_ID {
-                                count += 1
-                                let v: i64 = int.truncate(dict[int.widen(id)])
-                                sum = int.wrapping_add(sum, v)
-                                if v < mn {
-                                    mn = v
-                                }
-                                if v > mx {
-                                    mx = v
-                                }
-                            }
-                        }
-                    }
-                    r += 8
-                }
-                while r < rows {
-                    if mask[r] != 0u8 {
-                        let id = ids[r]
-                        if id != NULL_ID {
-                            count += 1
-                            let v: i64 = int.truncate(dict[int.widen(id)])
-                            sum = int.wrapping_add(sum, v)
-                            if v < mn {
-                                mn = v
-                            }
-                            if v > mx {
-                                mx = v
-                            }
-                        }
-                    }
-                    r += 1
-                }
-            }
-        },
-        BufBool(..) => {
-            let hv = list.len(valid) > 0
-            for r in 0u64 .. rows {
-                if (all || mask[r] != 0u8) && (!hv || valid[r] != 0u8) {
-                    count += 1
-                    let v: i64 = int.widen(raw[r])
-                    sum = int.wrapping_add(sum, v)
-                    if v < mn {
-                        mn = v
-                    }
-                    if v > mx {
-                        mx = v
-                    }
-                }
-            }
-        },
-        parquet.BufVar(..) | parquet.BufDictVar(..) => (),
-    }
-    if count == 0 {
-        IntAgg(count: 0, sum: 0, min: 0, max: 0)
-    } else {
-        IntAgg(count, sum, min: mn, max: mx)
-    }
+    let UintAgg(count, sum, min, max) = whole_agg(g, col, true)
+    IntAgg(count, sum: int.truncate(sum), min: int.truncate(min), max: int.truncate(max))
 }
 
 /// Fused unsigned integer aggregation directly over decoded `ColBuf` pages
 /// (supports `Fixed32Layout`, `Dict32Layout`, `Fixed64Layout`, `Dict64Layout`, `BoolLayout`).
 pub fn col_agg_u64(g: ColumnGroup, col: u64) -> UintAgg {
-    let rows = g.rows
-    let all = g.all_pass
-    let mask = group_row_mask(g)
-    let mut count = 0u64
-    let mut sum = 0u64
-    let mut mn = 0xffffffffffffffffu64
-    let mut mx = 0u64
-    let raw = col_raw_bytes(g, col)
-    let valid = col_valid(g, col)
-    let ids = col_dict_ids(g, col)
-    match g.cols[col] {
-        BufRaw32(..) => {
-            let hv = list.len(valid) > 0
-            if all && !hv {
-                count = rows
-                for r in 0u64 .. rows {
-                    let w: u32 = list.word_le(raw, r * 4)
-                    let v: u64 = int.widen(w)
-                    sum = int.wrapping_add(sum, v)
-                    if v < mn {
-                        mn = v
-                    }
-                    if v > mx {
-                        mx = v
-                    }
-                }
-            } else if all {
-                for r in 0u64 .. rows {
-                    if valid[r] != 0u8 {
-                        count += 1
-                        let w: u32 = list.word_le(raw, r * 4)
-                        let v: u64 = int.widen(w)
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else if list.len(g.selection.sparse) > 0 {
-                for r in g.selection.sparse {
-                    if (!hv || valid[r] != 0u8) {
-                        count += 1
-                        let w: u32 = list.word_le(raw, r * 4)
-                        let v: u64 = int.widen(w)
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else {
-                let mut r = 0u64
-                while r + 8 <= rows {
-                    let mw: u64 = list.word_le(mask, r)
-                    if mw == 0u64 {
-                        r += 8
-                        continue
-                    }
-                    for k in 0u64 .. 8 {
-                        let rr = r + k
-                        if mask[rr] != 0u8 && (!hv || valid[rr] != 0u8) {
-                            count += 1
-                            let w: u32 = list.word_le(raw, rr * 4)
-                            let v: u64 = int.widen(w)
-                            sum = int.wrapping_add(sum, v)
-                            if v < mn {
-                                mn = v
-                            }
-                            if v > mx {
-                                mx = v
-                            }
-                        }
-                    }
-                    r += 8
-                }
-                while r < rows {
-                    if mask[r] != 0u8 && (!hv || valid[r] != 0u8) {
-                        count += 1
-                        let w: u32 = list.word_le(raw, r * 4)
-                        let v: u64 = int.widen(w)
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                    r += 1
-                }
-            }
-        },
-        BufDict32(dict, _, _) => {
-            let dlen = list.len(dict)
-            if dlen <= 8192 && dlen * 4 <= g.selection.kept {
-                let mut counts: List[u64] = list.with_capacity(dlen)
-                let _ = col_dict_counts(g, col, mut counts)
-                for id in 0u64 .. dlen {
-                    let c = counts[id]
-                    if c > 0 {
-                        count += c
-                        let v: u64 = int.widen(dict[id])
-                        sum = int.wrapping_add(sum, int.wrapping_mul(v, c))
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else if all {
-                for r in 0u64 .. rows {
-                    let id = ids[r]
-                    if id != NULL_ID {
-                        count += 1
-                        let v: u64 = int.widen(dict[int.widen(id)])
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else if list.len(g.selection.sparse) > 0 {
-                for r in g.selection.sparse {
-                    let id = ids[r]
-                    if id != NULL_ID {
-                        count += 1
-                        let v: u64 = int.widen(dict[int.widen(id)])
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else {
-                let mut r = 0u64
-                while r + 8 <= rows {
-                    let mw: u64 = list.word_le(mask, r)
-                    if mw == 0u64 {
-                        r += 8
-                        continue
-                    }
-                    for k in 0u64 .. 8 {
-                        let rr = r + k
-                        if mask[rr] != 0u8 {
-                            let id = ids[rr]
-                            if id != NULL_ID {
-                                count += 1
-                                let v: u64 = int.widen(dict[int.widen(id)])
-                                sum = int.wrapping_add(sum, v)
-                                if v < mn {
-                                    mn = v
-                                }
-                                if v > mx {
-                                    mx = v
-                                }
-                            }
-                        }
-                    }
-                    r += 8
-                }
-                while r < rows {
-                    if mask[r] != 0u8 {
-                        let id = ids[r]
-                        if id != NULL_ID {
-                            count += 1
-                            let v: u64 = int.widen(dict[int.widen(id)])
-                            sum = int.wrapping_add(sum, v)
-                            if v < mn {
-                                mn = v
-                            }
-                            if v > mx {
-                                mx = v
-                            }
-                        }
-                    }
-                    r += 1
-                }
-            }
-        },
-        BufRaw64(..) => {
-            let hv = list.len(valid) > 0
-            if all && !hv {
-                count = rows
-                for r in 0u64 .. rows {
-                    let v: u64 = list.word_le(raw, r * 8)
-                    sum = int.wrapping_add(sum, v)
-                    if v < mn {
-                        mn = v
-                    }
-                    if v > mx {
-                        mx = v
-                    }
-                }
-            } else if all {
-                for r in 0u64 .. rows {
-                    if valid[r] != 0u8 {
-                        count += 1
-                        let v: u64 = list.word_le(raw, r * 8)
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else if list.len(g.selection.sparse) > 0 {
-                for r in g.selection.sparse {
-                    if (!hv || valid[r] != 0u8) {
-                        count += 1
-                        let v: u64 = list.word_le(raw, r * 8)
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else {
-                let mut r = 0u64
-                while r + 8 <= rows {
-                    let mw: u64 = list.word_le(mask, r)
-                    if mw == 0u64 {
-                        r += 8
-                        continue
-                    }
-                    for k in 0u64 .. 8 {
-                        let rr = r + k
-                        if mask[rr] != 0u8 && (!hv || valid[rr] != 0u8) {
-                            count += 1
-                            let v: u64 = list.word_le(raw, rr * 8)
-                            sum = int.wrapping_add(sum, v)
-                            if v < mn {
-                                mn = v
-                            }
-                            if v > mx {
-                                mx = v
-                            }
-                        }
-                    }
-                    r += 8
-                }
-                while r < rows {
-                    if mask[r] != 0u8 && (!hv || valid[r] != 0u8) {
-                        count += 1
-                        let v: u64 = list.word_le(raw, r * 8)
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                    r += 1
-                }
-            }
-        },
-        BufDict64(dict, _, _) => {
-            let dlen = list.len(dict)
-            if dlen <= 8192 && dlen * 4 <= g.selection.kept {
-                let mut counts: List[u64] = list.with_capacity(dlen)
-                let _ = col_dict_counts(g, col, mut counts)
-                for id in 0u64 .. dlen {
-                    let c = counts[id]
-                    if c > 0 {
-                        count += c
-                        let v = dict[id]
-                        sum = int.wrapping_add(sum, int.wrapping_mul(v, c))
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else if all {
-                for r in 0u64 .. rows {
-                    let id = ids[r]
-                    if id != NULL_ID {
-                        count += 1
-                        let v = dict[int.widen(id)]
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else if list.len(g.selection.sparse) > 0 {
-                for r in g.selection.sparse {
-                    let id = ids[r]
-                    if id != NULL_ID {
-                        count += 1
-                        let v = dict[int.widen(id)]
-                        sum = int.wrapping_add(sum, v)
-                        if v < mn {
-                            mn = v
-                        }
-                        if v > mx {
-                            mx = v
-                        }
-                    }
-                }
-            } else {
-                let mut r = 0u64
-                while r + 8 <= rows {
-                    let mw: u64 = list.word_le(mask, r)
-                    if mw == 0u64 {
-                        r += 8
-                        continue
-                    }
-                    for k in 0u64 .. 8 {
-                        let rr = r + k
-                        if mask[rr] != 0u8 {
-                            let id = ids[rr]
-                            if id != NULL_ID {
-                                count += 1
-                                let v = dict[int.widen(id)]
-                                sum = int.wrapping_add(sum, v)
-                                if v < mn {
-                                    mn = v
-                                }
-                                if v > mx {
-                                    mx = v
-                                }
-                            }
-                        }
-                    }
-                    r += 8
-                }
-                while r < rows {
-                    if mask[r] != 0u8 {
-                        let id = ids[r]
-                        if id != NULL_ID {
-                            count += 1
-                            let v = dict[int.widen(id)]
-                            sum = int.wrapping_add(sum, v)
-                            if v < mn {
-                                mn = v
-                            }
-                            if v > mx {
-                                mx = v
-                            }
-                        }
-                    }
-                    r += 1
-                }
-            }
-        },
-        BufBool(..) => {
-            let hv = list.len(valid) > 0
-            for r in 0u64 .. rows {
-                if (all || mask[r] != 0u8) && (!hv || valid[r] != 0u8) {
-                    count += 1
-                    let v: u64 = int.widen(raw[r])
-                    sum = int.wrapping_add(sum, v)
-                    if v < mn {
-                        mn = v
-                    }
-                    if v > mx {
-                        mx = v
-                    }
-                }
-            }
-        },
-        parquet.BufVar(..) | parquet.BufDictVar(..) => (),
-    }
-    if count == 0 {
-        UintAgg(count: 0, sum: 0, min: 0, max: 0)
-    } else {
-        UintAgg(count, sum, min: mn, max: mx)
-    }
+    whole_agg(g, col, false)
 }
 
 /// Fused floating-point aggregation directly over decoded `ColBuf` pages
 /// (supports `Float16` and `Float` via `Fixed32Layout`/`Dict32Layout` and `Double` via
 /// `Fixed64Layout`/`Dict64Layout`).
 pub fn col_agg_f64(g: ColumnGroup, col: u64) -> FloatAgg {
-    let rows = g.rows
-    let all = g.all_pass
-    let mask = group_row_mask(g)
-    let mut count = 0u64
-    let mut sum = 0.0f64
-    let mut has_finite = false
-    let mut mn = 0.0f64
-    let mut mx = 0.0f64
-    let mut nans = 0u64
-    let raw = col_raw_bytes(g, col)
-    let valid = col_valid(g, col)
-    let ids = col_dict_ids(g, col)
-    match g.cols[col] {
-        BufRaw32(..) => {
-            let hv = list.len(valid) > 0
-            for r in 0u64 .. rows {
-                if (all || mask[r] != 0u8) && (!hv || valid[r] != 0u8) {
-                    count += 1
-                    let w: u32 = list.word_le(raw, r * 4)
-                    let v: f64 = float.widen(float.from_bits32(w))
-                    if std.float.is_nan(v) {
-                        nans += 1
-                    } else {
-                        sum += v
-                        if !has_finite {
-                            mn = v
-                            mx = v
-                            has_finite = true
-                        } else {
-                            if v < mn {
-                                mn = v
-                            }
-                            if v > mx {
-                                mx = v
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        BufDict32(dict, _, _) => for r in 0u64 .. rows {
-            if all || mask[r] != 0u8 {
-                let id = ids[r]
-                if id != NULL_ID {
-                    count += 1
-                    let v: f64 = float.widen(float.from_bits32(dict[int.widen(id)]))
-                    if std.float.is_nan(v) {
-                        nans += 1
-                    } else {
-                        sum += v
-                        if !has_finite {
-                            mn = v
-                            mx = v
-                            has_finite = true
-                        } else {
-                            if v < mn {
-                                mn = v
-                            }
-                            if v > mx {
-                                mx = v
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        BufRaw64(..) => {
-            let hv = list.len(valid) > 0
-            for r in 0u64 .. rows {
-                if (all || mask[r] != 0u8) && (!hv || valid[r] != 0u8) {
-                    count += 1
-                    let w: u64 = list.word_le(raw, r * 8)
-                    let v: f64 = float.from_bits64(w)
-                    if std.float.is_nan(v) {
-                        nans += 1
-                    } else {
-                        sum += v
-                        if !has_finite {
-                            mn = v
-                            mx = v
-                            has_finite = true
-                        } else {
-                            if v < mn {
-                                mn = v
-                            }
-                            if v > mx {
-                                mx = v
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        BufDict64(dict, _, _) => for r in 0u64 .. rows {
-            if all || mask[r] != 0u8 {
-                let id = ids[r]
-                if id != NULL_ID {
-                    count += 1
-                    let v: f64 = float.from_bits64(dict[int.widen(id)])
-                    if std.float.is_nan(v) {
-                        nans += 1
-                    } else {
-                        sum += v
-                        if !has_finite {
-                            mn = v
-                            mx = v
-                            has_finite = true
-                        } else {
-                            if v < mn {
-                                mn = v
-                            }
-                            if v > mx {
-                                mx = v
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        parquet.BufBool(..) | parquet.BufVar(..) | parquet.BufDictVar(..) => (),
+    let single = match g.cols[col] {
+        BufRaw32(..) | BufDict32(..) => true,
+        BufRaw64(..) | BufDict64(..) => false,
+        BufBool(..)
+            | BufVar(..)
+            | BufDictVar(..) => return FloatAgg(count: 0, sum: 0.0, min: 0.0, max: 0.0, nans: 0),
     }
-    FloatAgg(count, sum, min: mn, max: mx, nans)
+    let mut count = 0u64
+    let mut nans = 0u64
+    let mut sum = 0.0f64
+    let mut least = float.from_bits64(0x7ff0000000000000)
+    let mut most = -least
+    let mut words: Inline[u64, 64] = [0; 64]
+    let mut from = 0u64
+    while from < g.rows {
+        let n = order.min(live_words(g, col, from, mut words), 64)
+        for k in 0u64 .. n {
+            let x: f64 = if single {
+                float.widen(float.from_bits32(int.truncate(words[k])))
+            } else {
+                float.from_bits64(words[k])
+            }
+            if std.float.is_nan(x) {
+                nans += 1
+                continue
+            }
+            sum += x
+            if x < least {
+                least = x
+            }
+            if x > most {
+                most = x
+            }
+        }
+        count += n
+        from += 64
+    }
+    if count == nans {
+        least = 0.0
+        most = 0.0
+    }
+    FloatAgg(count, sum, min: least, max: most, nans)
 }
 
 /// Fused variable-length aggregation directly over decoded `VarLayout` or
 /// `DictVarLayout` pages.
 pub fn col_agg_var(g: ColumnGroup, col: u64) -> VarAgg {
-    let rows = g.rows
-    let all = g.all_pass
-    let mask = group_row_mask(g)
     let mut count = 0u64
     let mut total_bytes = 0u64
-    let mut mn = 0xffffffffffffffffu64
-    let mut mx = 0u64
-    let offsets = col_var_offsets(g, col)
-    let valid = col_valid(g, col)
-    let ids = col_dict_ids(g, col)
+    let mut least = int.U64_MAX
+    let mut most = 0u64
     match g.cols[col] {
-        BufVar(..) => {
-            let hv = list.len(valid) > 0
-            for r in 0u64 .. rows {
-                if (all || mask[r] != 0u8) && (!hv || valid[r] != 0u8) {
-                    count += 1
-                    let span = offsets[r + 1] - offsets[r]
-                    let n = if span <= 4 {
-                        0u64
-                    } else {
-                        span - 4
-                    }
-                    total_bytes += n
-                    if n < mn {
-                        mn = n
-                    }
-                    if n > mx {
-                        mx = n
-                    }
-                }
-            }
-        },
-        BufDictVar(..) => {
-            let dlen = if list.len(offsets) > 0 {
-                list.len(offsets) - 1
-            } else {
-                0u64
-            }
-            if dlen <= 8192 && dlen * 4 <= g.selection.kept {
-                let mut counts: List[u64] = list.with_capacity(dlen)
-                let _ = col_dict_counts(g, col, mut counts)
-                for id in 0u64 .. dlen {
-                    let c = counts[id]
-                    if c > 0 {
-                        count += c
-                        let span = offsets[id + 1] - offsets[id]
-                        let n = if span <= 4 {
-                            0u64
-                        } else {
-                            span - 4
-                        }
-                        total_bytes += n * c
-                        if n < mn {
-                            mn = n
-                        }
-                        if n > mx {
-                            mx = n
-                        }
+        BufVar(_, offsets, _, _) | BufDictVar(_, offsets, _, _) => {
+            let mut counts: List[u64] = list.new()
+            if few_entry_counts(g, col, mut counts) {
+                for id in 0u64 .. list.len(counts) {
+                    if counts[id] != 0 {
+                        let size = int.saturating_sub(offsets[id + 1] - offsets[id], 4)
+                        count += counts[id]
+                        total_bytes += size * counts[id]
+                        least = order.min(least, size)
+                        most = order.max(most, size)
                     }
                 }
             } else {
-                for r in 0u64 .. rows {
-                    if all || mask[r] != 0u8 {
-                        let id = ids[r]
-                        if id != NULL_ID {
-                            count += 1
-                            let idx: u64 = int.widen(id)
-                            let span = offsets[idx + 1] - offsets[idx]
-                            let n = if span <= 4 {
-                                0u64
-                            } else {
-                                span - 4
-                            }
-                            total_bytes += n
-                            if n < mn {
-                                mn = n
-                            }
-                            if n > mx {
-                                mx = n
-                            }
-                        }
+                let mut entries: Inline[u64, 64] = [0; 64]
+                let mut from = 0u64
+                while from < g.rows {
+                    let n = order.min(live_entries(g, col, from, mut entries), 64)
+                    for k in 0u64 .. n {
+                        let at = entries[k]
+                        let size = int.saturating_sub(offsets[at + 1] - offsets[at], 4)
+                        total_bytes += size
+                        least = order.min(least, size)
+                        most = order.max(most, size)
                     }
+                    count += n
+                    from += 64
                 }
             }
         },
-        parquet.BufRaw32(..)
-            | parquet.BufDict32(..)
-            | parquet.BufRaw64(..)
-            | parquet.BufDict64(..)
-            | parquet.BufBool(..) => (),
+        BufRaw32(..) | BufDict32(..) | BufRaw64(..) | BufDict64(..) | BufBool(..) => (),
     }
     if count == 0 {
         VarAgg(count: 0, total_bytes: 0, min_len: 0, max_len: 0)
     } else {
-        VarAgg(count, total_bytes, min_len: mn, max_len: mx)
+        VarAgg(count, total_bytes, min_len: least, max_len: most)
     }
 }
 
@@ -3977,837 +2917,169 @@ pub fn col_var_append(g: ColumnGroup, col: u64, mut offsets: List[u64], mut char
     }
 }
 
-fn eval_range_i32_and(
-    raw: Bytes,
-    valid: Bytes,
-    rows: u64,
-    lo: i32,
-    lo_strict: bool,
-    hi: i32,
-    hi_strict: bool,
-    mut mask: Bytes,
-    mut kept: u64,
-) {
-    let has_v = list.len(valid) != 0
-    for r in 0u64 .. rows {
-        if mask[r] == 0u8 {
-            continue
-        }
-        if has_v && valid[r] == 0u8 {
-            mask[r] = 0u8
-            kept -= 1
-            continue
-        }
-        let w: u32 = list.word_le(raw, r * 4)
-        let v: i32 = int.truncate(w)
-        let ok_lo = if lo_strict {
-            v > lo
-        } else {
-            v >= lo
-        }
-        let ok_hi = if hi_strict {
-            v < hi
-        } else {
-            v <= hi
-        }
-        if !ok_lo || !ok_hi {
-            mask[r] = 0u8
-            kept -= 1
-        }
-    }
-}
-
-fn eval_range_u32_and(
-    raw: Bytes,
-    valid: Bytes,
-    rows: u64,
-    lo: u32,
-    lo_strict: bool,
-    hi: u32,
-    hi_strict: bool,
-    mut mask: Bytes,
-    mut kept: u64,
-) {
-    let has_v = list.len(valid) != 0
-    for r in 0u64 .. rows {
-        if mask[r] == 0u8 {
-            continue
-        }
-        if has_v && valid[r] == 0u8 {
-            mask[r] = 0u8
-            kept -= 1
-            continue
-        }
-        let v: u32 = list.word_le(raw, r * 4)
-        let ok_lo = if lo_strict {
-            v > lo
-        } else {
-            v >= lo
-        }
-        let ok_hi = if hi_strict {
-            v < hi
-        } else {
-            v <= hi
-        }
-        if !ok_lo || !ok_hi {
-            mask[r] = 0u8
-            kept -= 1
-        }
-    }
-}
-
-fn eval_range_i64_and(
-    raw: Bytes,
-    valid: Bytes,
-    rows: u64,
-    lo: i64,
-    lo_strict: bool,
-    hi: i64,
-    hi_strict: bool,
-    mut mask: Bytes,
-    mut kept: u64,
-) {
-    let has_v = list.len(valid) != 0
-    for r in 0u64 .. rows {
-        if mask[r] == 0u8 {
-            continue
-        }
-        if has_v && valid[r] == 0u8 {
-            mask[r] = 0u8
-            kept -= 1
-            continue
-        }
-        let w: u64 = list.word_le(raw, r * 8)
-        let v: i64 = int.truncate(w)
-        let ok_lo = if lo_strict {
-            v > lo
-        } else {
-            v >= lo
-        }
-        let ok_hi = if hi_strict {
-            v < hi
-        } else {
-            v <= hi
-        }
-        if !ok_lo || !ok_hi {
-            mask[r] = 0u8
-            kept -= 1
-        }
-    }
-}
-
-fn eval_range_u64_and(
-    raw: Bytes,
-    valid: Bytes,
-    rows: u64,
-    lo: u64,
-    lo_strict: bool,
-    hi: u64,
-    hi_strict: bool,
-    mut mask: Bytes,
-    mut kept: u64,
-) {
-    let has_v = list.len(valid) != 0
-    for r in 0u64 .. rows {
-        if mask[r] == 0u8 {
-            continue
-        }
-        if has_v && valid[r] == 0u8 {
-            mask[r] = 0u8
-            kept -= 1
-            continue
-        }
-        let v: u64 = list.word_le(raw, r * 8)
-        let ok_lo = if lo_strict {
-            v > lo
-        } else {
-            v >= lo
-        }
-        let ok_hi = if hi_strict {
-            v < hi
-        } else {
-            v <= hi
-        }
-        if !ok_lo || !ok_hi {
-            mask[r] = 0u8
-            kept -= 1
-        }
-    }
-}
-
-fn eval_range_f32_and(
-    raw: Bytes,
-    valid: Bytes,
-    rows: u64,
-    lo: f64,
-    lo_strict: bool,
-    hi: f64,
-    hi_strict: bool,
-    mut mask: Bytes,
-    mut kept: u64,
-) {
-    if std.float.is_nan(lo) || std.float.is_nan(hi) {
-        zero_mask_range(mut mask, mut kept, 0u64, rows)
-        return
-    }
-    let has_v = list.len(valid) != 0
-    for r in 0u64 .. rows {
-        if mask[r] == 0u8 {
-            continue
-        }
-        if has_v && valid[r] == 0u8 {
-            mask[r] = 0u8
-            kept -= 1
-            continue
-        }
-        let w: u32 = list.word_le(raw, r * 4)
-        let v: f64 = float.widen(float.from_bits32(w))
-        let ok_lo = if lo_strict {
-            v > lo
-        } else {
-            v >= lo
-        }
-        let ok_hi = if hi_strict {
-            v < hi
-        } else {
-            v <= hi
-        }
-        if !ok_lo || !ok_hi {
-            mask[r] = 0u8
-            kept -= 1
-        }
-    }
-}
-
-fn eval_range_f64_and(
-    raw: Bytes,
-    valid: Bytes,
-    rows: u64,
-    lo: f64,
-    lo_strict: bool,
-    hi: f64,
-    hi_strict: bool,
-    mut mask: Bytes,
-    mut kept: u64,
-) {
-    if std.float.is_nan(lo) || std.float.is_nan(hi) {
-        zero_mask_range(mut mask, mut kept, 0u64, rows)
-        return
-    }
-    let has_v = list.len(valid) != 0
-    for r in 0u64 .. rows {
-        if mask[r] == 0u8 {
-            continue
-        }
-        if has_v && valid[r] == 0u8 {
-            mask[r] = 0u8
-            kept -= 1
-            continue
-        }
-        let w: u64 = list.word_le(raw, r * 8)
-        let v: f64 = float.from_bits64(w)
-        let ok_lo = if lo_strict {
-            v > lo
-        } else {
-            v >= lo
-        }
-        let ok_hi = if hi_strict {
-            v < hi
-        } else {
-            v <= hi
-        }
-        if !ok_lo || !ok_hi {
-            mask[r] = 0u8
-            kept -= 1
-        }
-    }
-}
-
-fn eval_cmp_i32_and(
-    raw: Bytes,
-    valid: Bytes,
-    rows: u64,
-    op: u8,
-    t: i32,
-    mut mask: Bytes,
-    mut kept: u64,
-) {
-    let has_v = list.len(valid) != 0
-    for r in 0u64 .. rows {
-        if mask[r] == 0u8 {
-            continue
-        }
-        if has_v && valid[r] == 0u8 {
-            mask[r] = 0u8
-            kept -= 1
-            continue
-        }
-        let w: u32 = list.word_le(raw, r * 4)
-        let v: i32 = int.truncate(w)
-        let ok = match op {
-            0 => v == t,
-            1 => v < t,
-            2 => v <= t,
-            3 => v > t,
-            _ => v >= t,
-        }
-        if !ok {
-            mask[r] = 0u8
-            kept -= 1
-        }
-    }
-}
-
-fn eval_cmp_u32_and(
-    raw: Bytes,
-    valid: Bytes,
-    rows: u64,
-    op: u8,
-    t: u32,
-    mut mask: Bytes,
-    mut kept: u64,
-) {
-    let has_v = list.len(valid) != 0
-    for r in 0u64 .. rows {
-        if mask[r] == 0u8 {
-            continue
-        }
-        if has_v && valid[r] == 0u8 {
-            mask[r] = 0u8
-            kept -= 1
-            continue
-        }
-        let v: u32 = list.word_le(raw, r * 4)
-        let ok = match op {
-            0 => v == t,
-            1 => v < t,
-            2 => v <= t,
-            3 => v > t,
-            _ => v >= t,
-        }
-        if !ok {
-            mask[r] = 0u8
-            kept -= 1
-        }
-    }
-}
-
-fn eval_cmp_i64_and(
-    raw: Bytes,
-    valid: Bytes,
-    rows: u64,
-    op: u8,
-    t: i64,
-    mut mask: Bytes,
-    mut kept: u64,
-) {
-    let has_v = list.len(valid) != 0
-    for r in 0u64 .. rows {
-        if mask[r] == 0u8 {
-            continue
-        }
-        if has_v && valid[r] == 0u8 {
-            mask[r] = 0u8
-            kept -= 1
-            continue
-        }
-        let w: u64 = list.word_le(raw, r * 8)
-        let v: i64 = int.truncate(w)
-        let ok = match op {
-            0 => v == t,
-            1 => v < t,
-            2 => v <= t,
-            3 => v > t,
-            _ => v >= t,
-        }
-        if !ok {
-            mask[r] = 0u8
-            kept -= 1
-        }
-    }
-}
-
-fn eval_cmp_u64_and(
-    raw: Bytes,
-    valid: Bytes,
-    rows: u64,
-    op: u8,
-    t: u64,
-    mut mask: Bytes,
-    mut kept: u64,
-) {
-    let has_v = list.len(valid) != 0
-    for r in 0u64 .. rows {
-        if mask[r] == 0u8 {
-            continue
-        }
-        if has_v && valid[r] == 0u8 {
-            mask[r] = 0u8
-            kept -= 1
-            continue
-        }
-        let v: u64 = list.word_le(raw, r * 8)
-        let ok = match op {
-            0 => v == t,
-            1 => v < t,
-            2 => v <= t,
-            3 => v > t,
-            _ => v >= t,
-        }
-        if !ok {
-            mask[r] = 0u8
-            kept -= 1
-        }
-    }
-}
-
-fn drop_absent(valid: Bytes, rows: u64, mut mask: Bytes) noalloc {
-    for r in 0u64 .. rows {
-        mask[r] = mask[r] & valid[r]
-    }
-}
-
-// Keeps the rows that `test` keeps for one of the `ways`. Each way tests only the rows that no
-// way before it kept.
-fn keep_either(
-    ways: u64,
-    rows: u64,
-    mut mask: Bytes,
-    mut kept: u64,
-    test: scoped fn(u64, mut Bytes, mut u64) -> (),
-) {
-    let mut passed: Bytes = list.filled(rows, 0u8)
-    let mut left = replace(mut mask, list.new())
-    let mut left_kept = kept
-    kept = 0
-    for i in 0u64 .. ways {
-        if left_kept == 0 {
-            break
-        }
-        let mut sub = clone(left)
-        let mut sub_kept = left_kept
-        test(i, mut sub, mut sub_kept)
-        if sub_kept == 0 {
-            continue
-        }
-        for r in 0u64 .. rows {
-            passed[r] = passed[r] | sub[r]
-            left[r] = left[r] ^ sub[r]
-        }
-        kept += sub_kept
-        left_kept -= sub_kept
-    }
-    mask = take passed
-}
-
-fn real_bounds(op: u8, t: f64) -> (f64, bool, f64, bool) {
-    let inf = float.from_bits64(0x7ff0000000000000)
-    match op {
-        0 => (t, false, t, false),
-        1 => (-inf, false, t, true),
-        2 => (-inf, false, t, false),
-        3 => (t, true, inf, false),
-        _ => (t, false, inf, false),
-    }
-}
-
-// Keeps the rows whose text spans from `least` to `most` bytes.
-fn keep_spans(starts: List[u64], ends: List[u64], least: u64, most: u64, mut mask: Bytes) noalloc {
-    let rows = order.min(list.len(mask), order.min(list.len(starts), list.len(ends)))
-    let wide = int.saturating_sub(most + 1, least)
-    for r in 0u64 .. rows {
-        let over = int.wrapping_sub(int.wrapping_sub(ends[r], starts[r]), least)
-        mask[r] &= if over < wide {
-            1u8
-        } else {
-            0
-        }
-    }
-}
-
-fn eval_single_term_and(
-    term: ColTerm,
+// Applies `terms` to rows `from .. from + rows` of `col`, which are rows `at .. at + rows` of the
+// group.
+fn eval_col_terms_and_into(
+    terms: List[ColTerm],
     col: ColBuf,
     from: u64,
     rows: u64,
-    mut mask: Bytes,
+    at: u64,
+    mut bits: List[u64],
     mut kept: u64,
 ) {
-    if kept == 0 {
+    if kept == 0 || list.is_empty(terms) {
         return
     }
     let to = from + rows
+    match col {
+        // A dictionary answers all terms at once.
+        BufDict32(dict, ids, kind) => {
+            let (matches, _) = build_dict_match_word(dict, true, kind, terms)
+            let null_ok = terms_allow_null(terms)
+            keep_matching_ids(rows_of(ids, from, to), matches, null_ok, at, mut bits, mut kept)
+        },
+        BufDict64(dict, ids, kind) => {
+            let (matches, _) = build_dict_match_word(dict, false, kind, terms)
+            let null_ok = terms_allow_null(terms)
+            keep_matching_ids(rows_of(ids, from, to), matches, null_ok, at, mut bits, mut kept)
+        },
+        BufDictVar(data, offsets, ids, _) => {
+            let (matches, _) = build_dict_match_var(data, offsets, terms)
+            let null_ok = terms_allow_null(terms)
+            keep_matching_ids(rows_of(ids, from, to), matches, null_ok, at, mut bits, mut kept)
+        },
+        BufRaw32(
+            raw,
+            valid,
+            kind,
+        ) => keep_numbers(
+            rows_of(raw, from * 4, to * 4),
+            rows_of(valid, from, to),
+            true,
+            kind,
+            terms,
+            rows,
+            at,
+            mut bits,
+            mut kept,
+        ),
+        BufRaw64(
+            raw,
+            valid,
+            kind,
+        ) => keep_numbers(
+            rows_of(raw, from * 8, to * 8),
+            rows_of(valid, from, to),
+            false,
+            kind,
+            terms,
+            rows,
+            at,
+            mut bits,
+            mut kept,
+        ),
+        BufBool(raw, valid) => {
+            let (matches, _) = build_dict_match_bool([0u8, 1], terms)
+            let null_ok = terms_allow_null(terms)
+            keep_tested(
+                mut bits,
+                mut kept,
+                at,
+                rows,
+                scoped fn(r: u64) -> bool {
+                    if !list.is_empty(valid) && valid[from + r] == 0 {
+                        null_ok
+                    } else {
+                        matches[int.widen(raw[from + r])] == 1
+                    }
+                },
+            )
+        },
+        BufVar(data, offsets, valid, _) => for t in terms {
+            keep_texts(
+                t,
+                data,
+                list.slice(offsets, from, to + 1),
+                rows_of(valid, from, to),
+                rows,
+                at,
+                mut bits,
+                mut kept,
+            )
+        },
+    }
+}
+
+// Applies one term to texts that each lie between two neighbouring `offsets`, after the four
+// bytes of their length. An absent one has no bytes.
+fn keep_texts(
+    term: ColTerm,
+    data: Bytes,
+    offsets: List[u64],
+    valid: Bytes,
+    rows: u64,
+    at: u64,
+    mut bits: List[u64],
+    mut kept: u64,
+) {
     match term {
+        TermIsNull => if list.is_empty(valid) {
+            drop_rows(mut bits, mut kept, at, rows)
+        } else {
+            keep_words(
+                mut bits,
+                mut kept,
+                at,
+                rows,
+                scoped fn(r: u64, n: u64, _: u64) -> u64 {
+                    ones_word(valid, r, n) ^ int.U64_MAX
+                },
+            )
+        },
+        TermNotNull => keep_ones(valid, rows, at, mut bits, mut kept),
+        TermIn(_) => fail("expected plain numbers"),
         TermAny(
             ways,
         ) => keep_either(
             list.len(ways),
             rows,
-            mut mask,
+            at,
+            mut bits,
             mut kept,
-            scoped fn(i: u64, mut sub: Bytes, mut sub_kept: u64) {
-                eval_col_terms_and_into(ways[i], col, from, rows, mut sub, mut sub_kept)
+            scoped fn(i: u64, mut sub: List[u64], mut sub_kept: u64) {
+                for t in ways[i] {
+                    keep_texts(t, data, offsets, valid, rows, 0, mut sub, mut sub_kept)
+                }
             },
         ),
-        TermIn(set) => {
-            match col {
-                BufRaw64(raw, valid, kind) if kind == Int(64) || kind == Micros => {
-                    keep_keys(rows_of(raw, from * 8, to * 8), rows, set, mut mask, 0)
-                    if !list.is_empty(valid) {
-                        drop_absent(rows_of(valid, from, to), rows, mut mask)
-                    }
-                },
-                BufRaw32(raw, valid, kind) | BufRaw64(raw, valid, kind) => {
-                    let width32 = match view col {
-                        BufRaw32(..) => true,
-                        BufRaw64(..)
-                            | BufDict32(..)
-                            | BufDict64(..)
-                            | BufDictVar(..)
-                            | BufBool(..)
-                            | BufVar(..) => false,
-                    }
-                    for r in 0u64 .. rows {
-                        if mask[r] != 0
-                            && (
-                                (!list.is_empty(valid) && valid[from + r] == 0)
-                                    || !eval_terms_word(
-                                        word_width(
-                                            raw,
-                                            if width32 {
-                                                (from + r) * 4
-                                            } else {
-                                                (from + r) * 8
-                                            },
-                                            width32,
-                                        ),
-                                        width32,
-                                        kind,
-                                        [clone(term)],
-                                    )
-                            ) {
-                            mask[r] = 0
-                        }
-                    }
-                },
-                BufDict32(..)
-                    | BufDict64(..)
-                    | BufDictVar(..)
-                    | BufBool(..)
-                    | BufVar(..) => fail("expected plain numbers"),
-            }
-            kept = list.count_byte(mask, 0, rows, 1u8)
-        },
-        TermIsNull => match col {
-            BufRaw32(_, valid, _)
-                | BufRaw64(_, valid, _)
-                | BufBool(_, valid)
-                | BufVar(_, _, valid, _) => if list.len(valid) == 0 {
-                zero_mask_range(mut mask, mut kept, 0u64, rows)
-            } else {
-                for r in 0u64 .. rows {
-                    if mask[r] != 0u8 && valid[from + r] != 0u8 {
-                        mask[r] = 0u8
-                        kept -= 1
-                    }
-                }
-            },
-            BufDict32(_, ids, _)
-                | BufDict64(_, ids, _)
-                | BufDictVar(_, _, ids, _) => for r in 0u64 .. rows {
-                if mask[r] != 0u8 && ids[from + r] != NULL_ID {
-                    mask[r] = 0u8
-                    kept -= 1
-                }
-            },
-        },
-        TermNotNull => match col {
-            BufRaw32(_, valid, _)
-                | BufRaw64(_, valid, _)
-                | BufBool(_, valid)
-                | BufVar(_, _, valid, _) => if list.len(valid) != 0 {
-                for r in 0u64 .. rows {
-                    if mask[r] != 0u8 && valid[from + r] == 0u8 {
-                        mask[r] = 0u8
-                        kept -= 1
-                    }
-                }
-            },
-            BufDict32(_, ids, _)
-                | BufDict64(_, ids, _)
-                | BufDictVar(_, _, ids, _) => for r in 0u64 .. rows {
-                if mask[r] != 0u8 && ids[from + r] == NULL_ID {
-                    mask[r] = 0u8
-                    kept -= 1
-                }
-            },
-        },
         TermCmp(op, target) if op == HAS_BYTES || op == LACKS_BYTES => {
             let Octets(needle) = view target else {
                 fail("expected a byte pattern")
             }
-            let BufVar(data, offsets, valid, _) = view col else {
-                fail("expected a plain byte column")
-            }
             let search = list.prepare_bytes(needle)
-            for r in 0u64 .. rows {
-                if mask[r] == 0 {
-                    continue
-                }
-                let start = offsets[from + r] + 4
-                let end = offsets[from + r + 1]
-                if (!list.is_empty(valid) && valid[from + r] == 0)
-                    || start > end
-                    || option.is_some(list.find_prepared(list.slice(data, start, end), 0, search))
-                        != (op == HAS_BYTES) {
-                    mask[r] = 0
-                    kept -= 1
-                }
-            }
+            keep_tested(
+                mut bits,
+                mut kept,
+                at,
+                rows,
+                scoped fn(r: u64) -> bool {
+                    let start = offsets[r] + 4
+                    let end = offsets[r + 1]
+                    start <= end
+                        && option
+                            .is_some(list.find_prepared(list.slice(data, start, end), 0, search))
+                            == (op == HAS_BYTES)
+                },
+            )
         },
-        TermCmp(op, target) => match col {
-            BufRaw32(raw, valid, kind) => {
-                let raw = rows_of(raw, from * 4, to * 4)
-                let valid = rows_of(valid, from, to)
-                match kind {
-                    Uint(_) => match target {
-                        Unsigned(
-                            t,
-                        ) if t
-                            <= 0xffffffffu64 => eval_cmp_u32_and(
-                            raw,
-                            valid,
-                            rows,
-                            op,
-                            int.narrow(t),
-                            mut mask,
-                            mut kept,
-                        ),
-                        Signed(
-                            t,
-                        ) if t >= 0
-                            && t
-                                <= 0xffffffffi64 => eval_cmp_u32_and(
-                            raw,
-                            valid,
-                            rows,
-                            op,
-                            int.truncate(t),
-                            mut mask,
-                            mut kept,
-                        ),
-                        parquet.Missing
-                            | parquet.Flag(..)
-                            | parquet.Signed(..)
-                            | parquet.Unsigned(..)
-                            | parquet.Real(..)
-                            | parquet.Chars(..)
-                            | parquet.Octets(..) => for r in 0u64 .. rows {
-                            if mask[r] != 0u8 {
-                                let ok = match buf_compare(col, from + r, target) {
-                                    Some(o) => op_matches(op, o),
-                                    None => false,
-                                }
-                                if !ok {
-                                    mask[r] = 0u8
-                                    kept -= 1
-                                }
-                            }
-                        },
-                    },
-                    Int(_) => match target {
-                        Signed(
-                            t,
-                        ) if t >= -2147483648i64
-                            && t
-                                <= 2147483647i64 => eval_cmp_i32_and(
-                            raw,
-                            valid,
-                            rows,
-                            op,
-                            int.truncate(t),
-                            mut mask,
-                            mut kept,
-                        ),
-                        Unsigned(
-                            t,
-                        ) if t
-                            <= 2147483647u64 => eval_cmp_i32_and(
-                            raw,
-                            valid,
-                            rows,
-                            op,
-                            int.truncate(t),
-                            mut mask,
-                            mut kept,
-                        ),
-                        parquet.Missing
-                            | parquet.Flag(..)
-                            | parquet.Signed(..)
-                            | parquet.Unsigned(..)
-                            | parquet.Real(..)
-                            | parquet.Chars(..)
-                            | parquet.Octets(..) => for r in 0u64 .. rows {
-                            if mask[r] != 0u8 {
-                                let ok = match buf_compare(col, from + r, target) {
-                                    Some(o) => op_matches(op, o),
-                                    None => false,
-                                }
-                                if !ok {
-                                    mask[r] = 0u8
-                                    kept -= 1
-                                }
-                            }
-                        },
-                    },
-                    Float | Float16 => {
-                        let Real(t) = target else {
-                            zero_mask_range(mut mask, mut kept, 0u64, rows)
-                            return
-                        }
-                        let (lo, lo_strict, hi, hi_strict) = real_bounds(op, t)
-                        eval_range_f32_and(
-                            raw,
-                            valid,
-                            rows,
-                            lo,
-                            lo_strict,
-                            hi,
-                            hi_strict,
-                            mut mask,
-                            mut kept,
-                        )
-                    },
-                    parquet.Bool
-                        | parquet.Double
-                        | parquet.Text
-                        | parquet.Blob
-                        | parquet.Micros => for r in 0u64 .. rows {
-                        if mask[r] != 0u8 {
-                            let ok = match buf_compare(col, from + r, target) {
-                                Some(o) => op_matches(op, o),
-                                None => false,
-                            }
-                            if !ok {
-                                mask[r] = 0u8
-                                kept -= 1
-                            }
-                        }
-                    },
-                }
-            },
-            BufRaw64(raw, valid, kind) => {
-                let raw = rows_of(raw, from * 8, to * 8)
-                let valid = rows_of(valid, from, to)
-                match kind {
-                    Uint(_) => match target {
-                        Unsigned(
-                            t,
-                        ) => eval_cmp_u64_and(raw, valid, rows, op, t, mut mask, mut kept),
-                        Signed(
-                            t,
-                        ) if t
-                            >= 0 => eval_cmp_u64_and(
-                            raw,
-                            valid,
-                            rows,
-                            op,
-                            int.truncate(t),
-                            mut mask,
-                            mut kept,
-                        ),
-                        parquet.Missing
-                            | parquet.Flag(..)
-                            | parquet.Signed(..)
-                            | parquet.Real(..)
-                            | parquet.Chars(..)
-                            | parquet.Octets(..) => for r in 0u64 .. rows {
-                            if mask[r] != 0u8 {
-                                let ok = match buf_compare(col, from + r, target) {
-                                    Some(o) => op_matches(op, o),
-                                    None => false,
-                                }
-                                if !ok {
-                                    mask[r] = 0u8
-                                    kept -= 1
-                                }
-                            }
-                        },
-                    },
-                    Int(_) | Micros => match target {
-                        Signed(t) => eval_cmp_i64_and(raw, valid, rows, op, t, mut mask, mut kept),
-                        Unsigned(
-                            t,
-                        ) if t
-                            <= 0x7fffffffffffffffu64 => eval_cmp_i64_and(
-                            raw,
-                            valid,
-                            rows,
-                            op,
-                            int.truncate(t),
-                            mut mask,
-                            mut kept,
-                        ),
-                        parquet.Missing
-                            | parquet.Flag(..)
-                            | parquet.Unsigned(..)
-                            | parquet.Real(..)
-                            | parquet.Chars(..)
-                            | parquet.Octets(..) => for r in 0u64 .. rows {
-                            if mask[r] != 0u8 {
-                                let ok = match buf_compare(col, from + r, target) {
-                                    Some(o) => op_matches(op, o),
-                                    None => false,
-                                }
-                                if !ok {
-                                    mask[r] = 0u8
-                                    kept -= 1
-                                }
-                            }
-                        },
-                    },
-                    Double => {
-                        let Real(t) = target else {
-                            zero_mask_range(mut mask, mut kept, 0u64, rows)
-                            return
-                        }
-                        let (lo, lo_strict, hi, hi_strict) = real_bounds(op, t)
-                        eval_range_f64_and(
-                            raw,
-                            valid,
-                            rows,
-                            lo,
-                            lo_strict,
-                            hi,
-                            hi_strict,
-                            mut mask,
-                            mut kept,
-                        )
-                    },
-                    parquet.Bool
-                        | parquet.Float16
-                        | parquet.Float
-                        | parquet.Text
-                        | parquet.Blob => for r in 0u64 .. rows {
-                        if mask[r] != 0u8 {
-                            let ok = match buf_compare(col, from + r, target) {
-                                Some(o) => op_matches(op, o),
-                                None => false,
-                            }
-                            if !ok {
-                                mask[r] = 0u8
-                                kept -= 1
-                            }
-                        }
-                    },
-                }
-            },
-            BufVar(_, offsets, _, _) if match target {
+        TermCmp(op, target) => {
+            let empty = match target {
                 Octets(v) => list.is_empty(v),
                 Chars(v) => v == "",
-                Missing | Flag(..) | Signed(..) | Unsigned(..) | Real(..) => false,
-            } => {
-                // A value's span starts with the four bytes of its length. An absent one has none.
+                Missing | Flag(_) | Signed(_) | Unsigned(_) | Real(_) => false,
+            }
+            if empty {
                 let least = if op_matches(op, 0) {
                     4u64
                 } else {
@@ -4818,392 +3090,60 @@ fn eval_single_term_and(
                 } else {
                     4
                 }
-                let before = list.count_byte(mask, 0, rows, 1u8)
-                keep_spans(
-                    list.slice(offsets, from, to),
-                    list.slice(offsets, from + 1, to + 1),
-                    least,
-                    most,
-                    mut mask,
+                let wide = int.saturating_sub(most + 1, least)
+                return keep_words(
+                    mut bits,
+                    mut kept,
+                    at,
+                    rows,
+                    scoped fn(r: u64, n: u64, _: u64) -> u64 {
+                        spans_word(offsets, r, n, least, wide)
+                    },
                 )
-                kept -= before - list.count_byte(mask, 0, rows, 1u8)
-            },
-            parquet.BufDict32(..)
-                | parquet.BufDict64(..)
-                | parquet.BufBool(..)
-                | parquet.BufVar(..)
-                | parquet.BufDictVar(..) => for r in 0u64 .. rows {
-                if mask[r] != 0u8 {
-                    let ok = match buf_compare(col, from + r, target) {
+            }
+            keep_tested(
+                mut bits,
+                mut kept,
+                at,
+                rows,
+                scoped fn(r: u64) -> bool {
+                    let start = offsets[r] + 4
+                    let end = offsets[r + 1]
+                    if start > end {
+                        return false
+                    }
+                    match compare_bytes_target(list.slice(data, start, end), target) {
                         Some(o) => op_matches(op, o),
                         None => false,
                     }
-                    if !ok {
-                        mask[r] = 0u8
-                        kept -= 1
-                    }
-                }
-            },
-        },
-    }
-}
-
-fn cell_as_i32(c: Cell) -> Option[i32] {
-    match c {
-        Signed(t) if t >= -2147483648i64 && t <= 2147483647i64 => Some(int.truncate(t)),
-        Unsigned(t) if t <= 2147483647u64 => Some(int.truncate(t)),
-        parquet.Missing
-            | parquet.Flag(..)
-            | parquet.Signed(..)
-            | parquet.Unsigned(..)
-            | parquet.Real(..)
-            | parquet.Chars(..)
-            | parquet.Octets(..) => None,
-    }
-}
-
-fn cell_as_u32(c: Cell) -> Option[u32] {
-    match c {
-        Unsigned(t) if t <= 0xffffffffu64 => Some(int.narrow(t)),
-        Signed(t) if t >= 0 && t <= 0xffffffffi64 => Some(int.truncate(t)),
-        parquet.Missing
-            | parquet.Flag(..)
-            | parquet.Signed(..)
-            | parquet.Unsigned(..)
-            | parquet.Real(..)
-            | parquet.Chars(..)
-            | parquet.Octets(..) => None,
-    }
-}
-
-fn cell_as_i64(c: Cell) -> Option[i64] {
-    match c {
-        Signed(t) => Some(t),
-        Unsigned(t) if t <= 0x7fffffffffffffffu64 => Some(int.truncate(t)),
-        parquet.Missing
-            | parquet.Flag(..)
-            | parquet.Unsigned(..)
-            | parquet.Real(..)
-            | parquet.Chars(..)
-            | parquet.Octets(..) => None,
-    }
-}
-
-fn cell_as_u64(c: Cell) -> Option[u64] {
-    match c {
-        Unsigned(t) => Some(t),
-        Signed(t) if t >= 0 => Some(int.truncate(t)),
-        parquet.Missing
-            | parquet.Flag(..)
-            | parquet.Signed(..)
-            | parquet.Real(..)
-            | parquet.Chars(..)
-            | parquet.Octets(..) => None,
-    }
-}
-
-// Keeps the rows whose dictionary entry matches, and those of null if the terms allow it.
-fn keep_matching_ids(
-    ids: List[u32],
-    matches: Bytes,
-    terms: List[ColTerm],
-    rows: u64,
-    mut mask: Bytes,
-    mut kept: u64,
-) {
-    let null = if terms_allow_null(terms) {
-        1u8
-    } else {
-        0
-    }
-    let count = list.len(matches)
-    for r in 0u64 .. rows {
-        let id: u64 = int.widen(ids[r])
-        let mut hit = null
-        if id < count {
-            hit = matches[id]
-        }
-        mask[r] = mask[r] & hit
-    }
-    kept = list.count_byte(mask, 0, rows, 1u8)
-}
-
-// Applies `terms` to rows `from .. from + rows` of `col`. `mask` starts at the first of them.
-fn eval_col_terms_and_into(
-    terms: List[ColTerm],
-    col: ColBuf,
-    from: u64,
-    rows: u64,
-    mut mask: Bytes,
-    mut kept: u64,
-) {
-    if kept == 0 || list.len(terms) == 0 {
-        return
-    }
-    let to = from + rows
-    // A dictionary answers all terms at once.
-    match col {
-        BufDict32(dict, ids, kind) => {
-            let (matches, _) = build_dict_match_word(dict, true, kind, terms)
-            return keep_matching_ids(
-                rows_of(ids, from, to),
-                matches,
-                terms,
-                rows,
-                mut mask,
-                mut kept,
+                },
             )
         },
-        BufDict64(dict, ids, kind) => {
-            let (matches, _) = build_dict_match_word(dict, false, kind, terms)
-            return keep_matching_ids(
-                rows_of(ids, from, to),
-                matches,
-                terms,
-                rows,
-                mut mask,
-                mut kept,
-            )
-        },
-        BufDictVar(data, offsets, ids, _) => {
-            let (matches, _) = build_dict_match_var(data, offsets, terms)
-            return keep_matching_ids(
-                rows_of(ids, from, to),
-                matches,
-                terms,
-                rows,
-                mut mask,
-                mut kept,
-            )
-        },
-        BufRaw32(..) | BufRaw64(..) | BufBool(..) | BufVar(..) => (),
-    }
-    // Try to fuse one lower bound (Gt/Ge) and one upper bound (Lt/Le) into a single pass.
-    let nt = list.len(terms)
-    let mut lo_idx = nt
-    let mut hi_idx = nt
-    if nt >= 2 {
-        match col {
-            BufRaw32(raw, valid, kind) => {
-                let raw = rows_of(raw, from * 4, to * 4)
-                let valid = rows_of(valid, from, to)
-                for i in 0u64 .. nt {
-                    if let TermCmp(op, target) = terms[i] {
-                        let fits = match kind {
-                            Int(_) => option.is_some(cell_as_i32(target)),
-                            Uint(_) => option.is_some(cell_as_u32(target)),
-                            Float | Float16 => match target {
-                                Real(_) => true,
-                                parquet.Missing
-                                    | parquet.Flag(..)
-                                    | parquet.Signed(..)
-                                    | parquet.Unsigned(..)
-                                    | parquet.Chars(..)
-                                    | parquet.Octets(..) => false,
-                            },
-                            parquet.Bool
-                                | parquet.Double
-                                | parquet.Text
-                                | parquet.Blob
-                                | parquet.Micros => false,
-                        }
-                        if fits {
-                            if (op == 3 || op == 4) && lo_idx == nt {
-                                lo_idx = i
-                            } else if (op == 1 || op == 2) && hi_idx == nt {
-                                hi_idx = i
-                            }
-                        }
-                    }
-                }
-                if lo_idx < nt && hi_idx < nt {
-                    let TermCmp(lo_op, lo_v) = terms[lo_idx] else {
-                        fail("range lo")
-                    }
-                    let TermCmp(hi_op, hi_v) = terms[hi_idx] else {
-                        fail("range hi")
-                    }
-                    let lo_strict = lo_op == 3
-                    let hi_strict = hi_op == 1
-                    match kind {
-                        Int(
-                            _,
-                        ) => eval_range_i32_and(
-                            raw,
-                            valid,
-                            rows,
-                            option.unwrap(cell_as_i32(lo_v)),
-                            lo_strict,
-                            option.unwrap(cell_as_i32(hi_v)),
-                            hi_strict,
-                            mut mask,
-                            mut kept,
-                        ),
-                        Uint(
-                            _,
-                        ) => eval_range_u32_and(
-                            raw,
-                            valid,
-                            rows,
-                            option.unwrap(cell_as_u32(lo_v)),
-                            lo_strict,
-                            option.unwrap(cell_as_u32(hi_v)),
-                            hi_strict,
-                            mut mask,
-                            mut kept,
-                        ),
-                        Float | Float16 => {
-                            let Real(lo_f) = lo_v else {
-                                fail("f32 lo")
-                            }
-                            let Real(hi_f) = hi_v else {
-                                fail("f32 hi")
-                            }
-                            eval_range_f32_and(
-                                raw,
-                                valid,
-                                rows,
-                                lo_f,
-                                lo_strict,
-                                hi_f,
-                                hi_strict,
-                                mut mask,
-                                mut kept,
-                            )
-                        },
-                        parquet.Bool
-                            | parquet.Double
-                            | parquet.Text
-                            | parquet.Blob
-                            | parquet.Micros => (),
-                    }
-                } else {
-                    lo_idx = nt
-                    hi_idx = nt
-                }
-            },
-            BufRaw64(raw, valid, kind) => {
-                let raw = rows_of(raw, from * 8, to * 8)
-                let valid = rows_of(valid, from, to)
-                for i in 0u64 .. nt {
-                    if let TermCmp(op, target) = terms[i] {
-                        let fits = match kind {
-                            Int(_) | Micros => option.is_some(cell_as_i64(target)),
-                            Uint(_) => option.is_some(cell_as_u64(target)),
-                            Double => match target {
-                                Real(_) => true,
-                                parquet.Missing
-                                    | parquet.Flag(..)
-                                    | parquet.Signed(..)
-                                    | parquet.Unsigned(..)
-                                    | parquet.Chars(..)
-                                    | parquet.Octets(..) => false,
-                            },
-                            parquet.Bool
-                                | parquet.Float16
-                                | parquet.Float
-                                | parquet.Text
-                                | parquet.Blob => false,
-                        }
-                        if fits {
-                            if (op == 3 || op == 4) && lo_idx == nt {
-                                lo_idx = i
-                            } else if (op == 1 || op == 2) && hi_idx == nt {
-                                hi_idx = i
-                            }
-                        }
-                    }
-                }
-                if lo_idx < nt && hi_idx < nt {
-                    let TermCmp(lo_op, lo_v) = terms[lo_idx] else {
-                        fail("range lo")
-                    }
-                    let TermCmp(hi_op, hi_v) = terms[hi_idx] else {
-                        fail("range hi")
-                    }
-                    let lo_strict = lo_op == 3
-                    let hi_strict = hi_op == 1
-                    match kind {
-                        Int(_)
-                            | Micros => eval_range_i64_and(
-                            raw,
-                            valid,
-                            rows,
-                            option.unwrap(cell_as_i64(lo_v)),
-                            lo_strict,
-                            option.unwrap(cell_as_i64(hi_v)),
-                            hi_strict,
-                            mut mask,
-                            mut kept,
-                        ),
-                        Uint(
-                            _,
-                        ) => eval_range_u64_and(
-                            raw,
-                            valid,
-                            rows,
-                            option.unwrap(cell_as_u64(lo_v)),
-                            lo_strict,
-                            option.unwrap(cell_as_u64(hi_v)),
-                            hi_strict,
-                            mut mask,
-                            mut kept,
-                        ),
-                        Double => {
-                            let Real(lo_f) = lo_v else {
-                                fail("f64 lo")
-                            }
-                            let Real(hi_f) = hi_v else {
-                                fail("f64 hi")
-                            }
-                            eval_range_f64_and(
-                                raw,
-                                valid,
-                                rows,
-                                lo_f,
-                                lo_strict,
-                                hi_f,
-                                hi_strict,
-                                mut mask,
-                                mut kept,
-                            )
-                        },
-                        parquet.Bool
-                            | parquet.Float16
-                            | parquet.Float
-                            | parquet.Text
-                            | parquet.Blob => (),
-                    }
-                } else {
-                    lo_idx = nt
-                    hi_idx = nt
-                }
-            },
-            parquet.BufDict32(..)
-                | parquet.BufDict64(..)
-                | parquet.BufBool(..)
-                | parquet.BufVar(..)
-                | parquet.BufDictVar(..) => (),
-        }
-    }
-    for i in 0u64 .. nt {
-        if kept == 0 {
-            return
-        }
-        if i == lo_idx || i == hi_idx {
-            continue
-        }
-        eval_single_term_and(terms[i], col, from, rows, mut mask, mut kept)
     }
 }
 
-// Applies `cp` to `rows` rows, which start at `starts` in the columns and at 0 in `mask`.
+// A bit for each of `n` spans that is less than `wide` over `least` long.
+fn spans_word(offsets: List[u64], from: u64, n: u64, least: u64, wide: u64) -> u64 noalloc {
+    let mut w = 0u64
+    let mut start = offsets[from]
+    for k in 0u64 .. n {
+        let end = offsets[from + k + 1]
+        if int.wrapping_sub(int.wrapping_sub(end, start), least) < wide {
+            w |= 1u64 << k
+        }
+        start = end
+    }
+    w
+}
+
+// Applies `cp` to `rows` rows, which start at `starts` in the columns and at `at` in the group.
 fn eval_pred_and_into(
     cp: CompiledPred,
     cols: List[ColBuf],
     starts: List[u64],
     rows: u64,
-    mut mask: Bytes,
+    at: u64,
+    mut bits: List[u64],
     mut kept: u64,
 ) {
     if kept == 0 {
@@ -5223,18 +3163,10 @@ fn eval_pred_and_into(
                 collect_top_and(q, mut single, mut residuals, mut dummy_res)
             }
             for c in 0u64 .. width {
-                if kept == 0 {
-                    return
-                }
-                if list.len(single[c]) > 0 {
-                    eval_col_terms_and_into(single[c], cols[c], starts[c], rows, mut mask, mut kept)
-                }
+                eval_col_terms_and_into(single[c], cols[c], starts[c], rows, at, mut bits, mut kept)
             }
             for rp in residuals {
-                if kept == 0 {
-                    return
-                }
-                eval_pred_and_into(rp, cols, starts, rows, mut mask, mut kept)
+                eval_pred_and_into(rp, cols, starts, rows, at, mut bits, mut kept)
             }
         },
         CmpOr(
@@ -5242,25 +3174,26 @@ fn eval_pred_and_into(
         ) => keep_either(
             list.len(ps),
             rows,
-            mut mask,
+            at,
+            mut bits,
             mut kept,
-            scoped fn(i: u64, mut sub: Bytes, mut sub_kept: u64) {
-                eval_pred_and_into(ps[i], cols, starts, rows, mut sub, mut sub_kept)
+            scoped fn(i: u64, mut sub: List[u64], mut sub_kept: u64) {
+                eval_pred_and_into(ps[i], cols, starts, rows, 0, mut sub, mut sub_kept)
             },
         ),
         CmpCol(
-            at,
+            c,
             term,
-        ) => eval_col_terms_and_into([clone(term)], cols[at], starts[at], rows, mut mask, mut kept),
+        ) => eval_col_terms_and_into(
+            [clone(term)],
+            cols[c],
+            starts[c],
+            rows,
+            at,
+            mut bits,
+            mut kept,
+        ),
     }
-}
-
-fn eval_pred_mask(cp: CompiledPred, cols: List[ColBuf], rows: u64) -> Bytes {
-    let mut mask: Bytes = list.with_capacity(rows)
-    list.fill(mut mask, rows, 1u8)
-    let mut kept = rows
-    eval_pred_and_into(cp, cols, list.filled(list.len(cols), 0), rows, mut mask, mut kept)
-    take mask
 }
 
 fn make_column_group(
@@ -5270,7 +3203,7 @@ fn make_column_group(
     proj_count: u64,
     fields: List[Field],
     take decoded: List[ColBuf],
-    take row_mask: Bytes,
+    take row_bits: List[u64],
 ) -> Result[ColumnGroup, Fault] {
     let mut cols = take decoded
     if list.len(cols) > proj_count {
@@ -5285,7 +3218,7 @@ fn make_column_group(
     let kept = if all_pass {
         rows
     } else {
-        list.count_byte(row_mask, 0, rows, 1u8)
+        count_kept(row_bits, 0, rows)
     }
     Ok(ColumnGroup(
         group,
@@ -5293,7 +3226,7 @@ fn make_column_group(
         all_pass,
         is_first_morsel: true,
         col_indices: take col_indices,
-        selection: row_selection(take row_mask, kept),
+        selection: row_selection(take row_bits, kept),
         fields: take proj_fields,
         cols: take cols,
         starts: list.filled(proj_count, 0),
@@ -5360,7 +3293,7 @@ pub fn fold_column_groups[C, A](
         let Decoded(
             cols,
             all_pass,
-            row_mask,
+            row_bits,
             kept: _,
         ) = decode_staged_with_index(f, p, n, data, span_idx, l, mut zr)?
         let index = p.groups[n]
@@ -5371,7 +3304,7 @@ pub fn fold_column_groups[C, A](
             list.len(p.columns),
             fields,
             take cols,
-            take row_mask,
+            take row_bits,
         )?
         list.push(mut out, fold(cg, ctx))
         keep_group(mut zr, take cg)

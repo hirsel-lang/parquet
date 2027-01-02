@@ -1080,7 +1080,7 @@ fn copied_rows(col: ColBuf, from: u64, rows: u64) -> ColBuf {
 }
 
 /// Appends a decoded `ColumnGroup` directly into `w` without transposing into
-/// `List[Cell]` or `ColumnInput`. Respects `g`'s row filter mask (dropping
+/// `List[Cell]` or `ColumnInput`. Respects `g`'s row filter (dropping
 /// filtered-out rows) and preserves dictionary-encoded columns without
 /// re-hashing. Flushes any open row-pushed group first.
 pub fn push_decoded_group(mut w: Writer, g: ColumnGroup) -> Result[(), Fault] {
@@ -1153,11 +1153,10 @@ pub fn push_decoded_group(mut w: Writer, g: ColumnGroup) -> Result[(), Fault] {
         w.total_rows += g.rows
         return Ok(())
     }
-    let mask = group_row_mask(g)
-    let at = kept_rows(mask, g.rows, out_rows)
+    let at = kept_rows(group_row_bits(g), out_rows)
     let mut compacted: List[ColBuf] = list.with_capacity(n)
     for i in 0u64 .. n {
-        let cb = compact_colbuf(cols[i], mask, at, g.rows)
+        let cb = compact_colbuf(cols[i], at)
         if g.fields[i].nullable && !w.columns[i].nullable && colbuf_has_nulls(cb, out_rows) {
             return Error(UnexpectedNull(clone(w.columns[i].name)))
         }
@@ -1223,7 +1222,7 @@ pub fn transcode(
             let Decoded(
                 cols: dcols,
                 all_pass,
-                row_mask,
+                row_bits,
                 kept: _,
             ) = decode_staged_with_index(f, p, n, data, span_idx, l, mut zr)?
             let index = p.groups[n]
@@ -1234,7 +1233,7 @@ pub fn transcode(
                 list.len(p.columns),
                 fields,
                 take dcols,
-                take row_mask,
+                take row_bits,
             )?
             push_decoded_group(mut w, cg)?
             keep_group(mut zr, take cg)

@@ -1130,9 +1130,17 @@ fn knockout5_bufdict32_and_bufdict64_fused_filter_gather_agg_oracle() -> Result[
                     }
                 }
             }
-            apply_dict_match_ids(ids, 2, 533, 5, matches, mut mask, mut kept)
-            if mask != expected || kept != want {
-                return Error("dictionary mask differs from scalar intersection")
+            let mut bits = packed_rows(mask)
+            keep_matching_ids(
+                list.slice(ids, 2, list.len(ids)),
+                matches,
+                false,
+                5,
+                mut bits,
+                mut kept,
+            )
+            if bits != packed_rows(expected) || kept != want {
+                return Error("dictionary selection differs from scalar intersection")
             }
         }
     }
@@ -1169,7 +1177,7 @@ fn knockout5_bufdict32_and_bufdict64_fused_filter_gather_agg_oracle() -> Result[
         }
     }
     let mut source: List[u32] = [91u32]
-    remap_lazy_ids(mut ids, 3, mask, 3, 41, mut source) ?=> |_| "sparse remap failed"
+    remap_lazy_ids(mut ids, 3, packed_rows(mask), 3, 41, mut source) ?=> |_| "sparse remap failed"
     let mut actual = 0u64
     for id in source {
         actual = int.wrapping_add(actual, 0xffffffffffffffffu64 - int.widen(id))
@@ -3096,7 +3104,7 @@ fn checked_runs_sparse_sums_and_compressed_mixed_pages() -> Result[(), String] {
         }
         for store_ids in [true, false] {
             let mut ids: List[u32] = list.new()
-            let mut mask = clone(initial)
+            let mut bits = packed_rows(initial)
             let mut n = kept
             let mut ids_at = id_cursor(0, width, i) ?=> |_| "a valid width"
             consume_hybrid(
@@ -3108,14 +3116,14 @@ fn checked_runs_sparse_sums_and_compressed_mixed_pages() -> Result[(), String] {
                 0,
                 [1u8, 0, 1],
                 true,
-                mut mask,
+                mut bits,
                 mut n,
                 store_ids,
                 mut ids,
             )
                 ?=> |_| "hybrid selection"
             if n != survivors
-                || mask != want
+                || bits != packed_rows(want)
                 || (store_ids && ids != want_ids)
                 || (!store_ids && list.len(ids) != 0) {
                 return Error("nullable selection at width \(width)")
@@ -3125,7 +3133,7 @@ fn checked_runs_sparse_sums_and_compressed_mixed_pages() -> Result[(), String] {
             let mask = if dense {
                 list.new()
             } else {
-                clone(want)
+                packed_rows(want)
             }
             let g = make_column_morsel(
                 0,

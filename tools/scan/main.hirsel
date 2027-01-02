@@ -162,10 +162,9 @@ fn text_bytes(g: parquet.ColumnGroup, c: u64, mode: Delivery) -> u64 {
             let mut offsets: List[u64] = [0u64]
             let mut chars: Bytes = []
             parquet.col_var_append(g, c, mut offsets, mut chars)
-            let mask = parquet.group_row_mask(g)
             let ids = parquet.col_dict_ids(g, c)
             for row in 0u64 .. parquet.group_rows(g) {
-                if !list.is_empty(mask) && mask[row] == 0 {
+                if !parquet.group_row_kept(g, row) {
                     continue
                 }
                 let i = if list.is_empty(ids) {

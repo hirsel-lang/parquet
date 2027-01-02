@@ -150,10 +150,9 @@ fn fz_fold_count_step(g: ColumnGroup, _ctx: u64) -> u64 {
     if group_all_pass(g) {
         group_rows(g)
     } else {
-        let m = group_row_mask(g)
         let mut kept = 0u64
         for r in 0u64 .. group_rows(g) {
-            if m[r] != 0u8 {
+            if group_row_kept(g, r) {
                 kept += 1
             }
         }
@@ -1973,13 +1972,11 @@ fn fz_build_column_input(col: Column, cells: List[Cell]) -> ColumnInput {
 
 fn fz_extract_cg_rows(g: ColumnGroup, _ctx: u64) -> List[List[Cell]] {
     let rows = group_rows(g)
-    let all = group_all_pass(g)
-    let mask = group_row_mask(g)
     let fields = group_fields(g)
     let nc = group_column_count(g)
     let mut out: List[List[Cell]] = list.new()
     for r in 0u64 .. rows {
-        if !all && mask[r] == 0u8 {
+        if !group_row_kept(g, r) {
             continue
         }
         let mut row: List[Cell] = list.with_capacity(nc)

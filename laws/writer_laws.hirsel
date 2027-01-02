@@ -1624,7 +1624,7 @@ pub fn compact_var_preserves_selected_bytes_offsets_and_validity() -> Result[(),
                         list.push(mut mask, 0u8)
                     }
                 }
-                let got = compact_colbuf(col, mask, kept_rows(mask, rows, list.len(ends) - 1), rows)
+                let got = compact_colbuf(col, kept_rows(packed_rows(mask), list.len(ends) - 1))
                 let same = match got {
                     BufVar(
                         d,

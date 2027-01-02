@@ -290,9 +290,7 @@ fn fill_col_group_fail_on_2(
 }
 
 @test
-pub fn columnar_write_all_types_bit_identical_to_row_writer(
-    tasks: Tasks,
-) -> Result[(), String] {
+pub fn columnar_write_all_types_bit_identical_to_row_writer(tasks: Tasks) -> Result[(), String] {
     let total_rows = 410u64
     let group_rows = 130u64
     let groups = 4u64
@@ -941,9 +939,7 @@ fn merge_col_fold(parts: List[ColFoldSum]) -> ColFoldSum {
 }
 
 @test
-pub fn columnar_fold_reads_match_row_reads_full_proj_and_pred(
-    tasks: Tasks,
-) -> Result[(), String] {
+pub fn columnar_fold_reads_match_row_reads_full_proj_and_pred(tasks: Tasks) -> Result[(), String] {
     let data = serial_par_bytes(500, 64, Zstd(3), list.new())?
     let f = open(data, limits()) ?=> |_| "open"
     let rd: Reader[ParRow] = reader(f, Exact) ?=> |_| "reader"
@@ -1039,7 +1035,7 @@ pub fn columnar_fold_reads_match_row_reads_full_proj_and_pred(
         return Error("parallel fold_column_groups proj mismatch")
     }
 
-    // 3. Compound predicate that splits a row group (testing group_row_mask + dict predicate + null check)
+    // 3. Compound predicate that splits a row group (testing selected rows + dict predicate + null check)
     let pred = And([
         Ge("amount", Unsigned(400)),
         Or([Eq("customer", Chars("cust-3")), NotNull("note")]),
@@ -1321,9 +1317,7 @@ fn fold_wide_dict_group(g: ColumnGroup, _ctx: u64) -> WideDictFold {
 }
 
 @test
-pub fn wide_dictionary_width_16_roundtrips_serial_and_parallel(
-    tasks: Tasks,
-) -> Result[(), String] {
+pub fn wide_dictionary_width_16_roundtrips_serial_and_parallel(tasks: Tasks) -> Result[(), String] {
     let group_rows = 120000u64
     let total_rows = 120100u64
     let groups = 2u64
@@ -1749,9 +1743,7 @@ fn string_contains_bytes(hay: String, needle: Bytes) -> bool {
 }
 
 @test
-pub fn parallel_worker_death_never_deadlocks_and_reports_cause(
-    tasks: Tasks,
-) -> Result[(), String] {
+pub fn parallel_worker_death_never_deadlocks_and_reports_cause(tasks: Tasks) -> Result[(), String] {
     // 1. Worker panic in write_column_groups_parallel (w=4, 8 groups, group 2 fails):
     // surviving workers stay blocked in conn.receive, coordinator MUST wake via
     // supervisor Down message and return Shape("worker failed: ..."), never hang or Decode.

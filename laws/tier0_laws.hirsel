@@ -5,7 +5,7 @@
 //  - Tier-0B: Reused Zstd decoder across single-frame, multi-frame, skippable,
 //    empty, repetitive, incompressible, and corrupt inputs vs one-shot decode,
 //    plus checksum-free Zstd writer frames across all write paths.
-//  - Tier-0C: Two-stage late materialization + fused short-circuit eval_pred_mask
+//  - Tier-0C: Two-stage late materialization + short-circuit evaluation
 //    + dictionary LUT pruning + V1 page stats & ColumnIndex/OffsetIndex pruning
 //    vs an unpruned naive full-decode cell-by-cell reference oracle.
 
@@ -854,13 +854,11 @@ fn encode_rows_canonical(rows: List[List[Cell]]) -> Bytes {
 
 fn column_group_to_canonical_bytes(g: ColumnGroup, _ctx: u64) -> Bytes {
     let n = group_rows(g)
-    let all_pass = group_all_pass(g)
-    let mask = group_row_mask(g)
     let nc = group_column_count(g)
     let fields = group_fields(g)
     let mut out: Bytes = list.new()
     for r in 0u64 .. n {
-        if !all_pass && mask[r] == 0u8 {
+        if !group_row_kept(g, r) {
             continue
         }
         list.put_word_le(mut out, nc)

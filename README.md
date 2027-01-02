@@ -206,7 +206,7 @@ To execute one query across immutable files, call
   physical row, counted from the first one of this `group`.
   `col_var_at(group, col, row)` borrows text or binary bytes, resolving any
   dictionary ID. Nulls and excluded rows give `Missing` or empty bytes.
-  Use the row mask and `col_cell` to distinguish them from empty values.
+  `group_row_kept` and `col_cell` tell them apart from empty values.
 - `merge(file, group, take partial)` runs on the coordinator in file order
   and original row-group order. A failure leaves earlier merges visible.
   Returning an error from `merge` stops further merges and closes the pool.

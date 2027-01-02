@@ -2575,15 +2575,7 @@ fn group_cells(
     mut zr: DecodeReuse,
 ) -> Result[(List[List[Cell]], u64), Fault] {
     let d = decode_group_colbufs(meta, grp, data, mut zr)?
-    materialize_masked(
-        d.cols,
-        grp.rows,
-        meta.proj_count,
-        d.all_pass,
-        d.row_mask,
-        d.kept,
-        meta.limits,
-    )
+    materialize_kept(d.cols, grp.rows, meta.proj_count, d.all_pass, d.row_bits, d.kept, meta.limits)
 }
 
 fn typed_columns(
@@ -2593,12 +2585,12 @@ fn typed_columns(
     mut zr: DecodeReuse,
 ) -> Result[Decoded, Fault] {
     let d = decode_group_colbufs(meta, grp, data, mut zr)?
-    let _ = admit_output_masked(
+    let _ = admit_output_kept(
         d.cols,
         grp.rows,
         meta.proj_count,
         d.all_pass,
-        d.row_mask,
+        d.row_bits,
         d.kept,
         meta.limits.output_bytes,
     )?
@@ -3334,12 +3326,12 @@ fn read_groups_serial(
         let (
             take columns,
             rows,
-        ) = materialize_masked(
+        ) = materialize_kept(
             d.cols,
             f.groups[index].rows,
             list.len(p.columns),
             d.all_pass,
-            d.row_mask,
+            d.row_bits,
             d.kept,
             l,
         )?
@@ -4117,7 +4109,7 @@ fn fold_decoded_group[C, A](
     fold: fn(ColumnGroup, C) -> A,
     mut zr: DecodeReuse,
 ) -> Result[A, Fault] {
-    let Decoded(cols: take decoded, all_pass, row_mask: take row_mask, kept: _) = take group
+    let Decoded(cols: take decoded, all_pass, row_bits: take row_bits, kept: _) = take group
     let cg = make_column_group(
         grp.group_idx,
         grp.rows,
@@ -4125,7 +4117,7 @@ fn fold_decoded_group[C, A](
         meta.proj_count,
         meta.fields,
         take decoded,
-        take row_mask,
+        take row_bits,
     )?
     let acc = fold(cg, ctx)
     keep_group(mut zr, take cg)

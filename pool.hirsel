@@ -553,7 +553,7 @@ fn transcode_serial_stream(
             let Decoded(
                 cols: decoded,
                 all_pass: dec_all,
-                row_mask,
+                row_bits,
                 kept: _,
             ) = decode_staged_with_index(f, p, n, data, span_idx, l, mut zr)?
             let mut fields: List[Field] = list.with_capacity(proj_count)
@@ -567,7 +567,7 @@ fn transcode_serial_stream(
                 proj_count,
                 fields,
                 take decoded,
-                take row_mask,
+                take row_bits,
             )?
             push_decoded_group(mut w, cg)?
             keep_group(mut zr, take cg)
@@ -656,7 +656,7 @@ fn transcode_io_serial_stream(
             let Decoded(
                 cols: decoded,
                 all_pass: dec_all,
-                row_mask,
+                row_bits,
                 kept: _,
             ) = decode_staged_with_index(f, p, n, raw, span_idx, l, mut zr)?
             let mut fields: List[Field] = list.with_capacity(proj_count)
@@ -670,7 +670,7 @@ fn transcode_io_serial_stream(
                 proj_count,
                 fields,
                 take decoded,
-                take row_mask,
+                take row_bits,
             )?
             push_decoded_group(mut w, cg)?
             keep_group(mut zr, take cg)
@@ -1066,7 +1066,7 @@ fn answer_pool_req(
             let dst_cols = unpack_col_schema(dst_schema_sh)
             ensure_page_comp(mut cached_comp, mut page_comp, dst_schema_sh.compression)
             match decode_group_colbufs(umeta, grp_sh, data_sh, mut zr) {
-                Ok(Decoded(cols: dcols, all_pass, row_mask, kept)) => {
+                Ok(Decoded(cols: dcols, all_pass, row_bits, kept)) => {
                     list.clear(mut out)
                     if prev_out_len > list.capacity(out) {
                         list.reserve(mut out, prev_out_len)
@@ -1091,7 +1091,7 @@ fn answer_pool_req(
                     let at = if dense {
                         list.new()
                     } else {
-                        kept_rows(row_mask, grp_sh.rows, kept)
+                        kept_rows(row_bits, kept)
                     }
                     for c in 0u64 .. proj_count {
                         if dense {
@@ -1111,7 +1111,7 @@ fn answer_pool_req(
                             )
                             list.push(mut chunks, take ck)
                         } else {
-                            let comp_cb = compact_colbuf(dcols[c], row_mask, at, grp_sh.rows)
+                            let comp_cb = compact_colbuf(dcols[c], at)
                             if !dst_cols[c].nullable && colbuf_has_nulls(comp_cb, kept) {
                                 err = Some(UnexpectedNull(clone(dst_cols[c].name)))
                                 break
@@ -2600,7 +2600,7 @@ fn drain_fold_pool_down[C: shareable + cross, A: cross](
 }
 
 // Decodes and folds `slots` one column at a time, so a single decoded column is live and
-// its buffers serve the next one. `mask` selects `kept` of the group's rows.
+// its buffers serve the next one. `selection` has `kept` of the group's rows.
 fn fold_columns[C: shareable + cross, A](
     mut src: ChunkSource[SharedReader[C]],
     meta: UnpackedReadMeta,
@@ -2617,9 +2617,9 @@ fn fold_columns[C: shareable + cross, A](
     emit: scoped fn(take A) -> Result[(), Fault],
 ) -> Result[(), Fault] {
     let slices = build_group_slices(grp, list.len(meta.fields))
-    let use_mask = kept < grp.rows
-    let mut mask: Bytes = if use_mask {
-        clone(selection.mask)
+    let use_bits = kept < grp.rows
+    let mut bits: List[u64] = if use_bits {
+        clone(selection.bits)
     } else {
         list.new()
     }
@@ -2639,8 +2639,8 @@ fn fold_columns[C: shareable + cross, A](
             mut budget,
             mut work,
             mut zr,
-            use_mask,
-            mut mask,
+            use_bits,
+            mut bits,
             mut left,
             list.new(),
             None,
@@ -2651,7 +2651,7 @@ fn fold_columns[C: shareable + cross, A](
         let g = make_column_morsel(
             grp.group_idx,
             grp.rows,
-            !use_mask,
+            !use_bits,
             lead,
             [c],
             [clone(meta.fields[c])],
@@ -2667,7 +2667,7 @@ fn fold_columns[C: shareable + cross, A](
 }
 
 // Folds the filter's columns of a group together, then hands back which projected
-// columns are still to decode under the mask they left.
+// columns are still to decode for the rows they left.
 fn fold_filter_columns[C: shareable + cross, A](
     mut src: ChunkSource[SharedReader[C]],
     meta: UnpackedReadMeta,
@@ -2686,7 +2686,7 @@ fn fold_filter_columns[C: shareable + cross, A](
         proj_slots: take slots,
         proj_cols: take cols,
         decoded_flags: take flags,
-        row_mask: take mask,
+        row_bits: take bits,
         kept,
         rem_budget,
         rem_work,
@@ -2713,7 +2713,7 @@ fn fold_filter_columns[C: shareable + cross, A](
         if all {
             list.new()
         } else {
-            take mask
+            take bits
         },
         kept,
     )
@@ -2951,7 +2951,7 @@ fn answer_fold_req[C: shareable + cross, A: cross](
             take ctx_sh,
             fold_fn,
             take slots_sh,
-            take mask_sh,
+            take picked,
             kept,
         ) => {
             let umeta = unpack_read_meta(meta_sh)
@@ -2964,7 +2964,7 @@ fn answer_fold_req[C: shareable + cross, A: cross](
                 grp_sh,
                 slots_sh,
                 false,
-                mask_sh,
+                picked,
                 kept,
                 ctx_sh,
                 fold_fn,
@@ -3188,7 +3188,7 @@ type FoldStage2Job {
     pidx: u64,
     sidx: u64,
     slots: Shared[List[u64]],
-    mask: Shared[RowSelection],
+    selection: Shared[RowSelection],
     kept: u64,
 }
 
@@ -3556,7 +3556,7 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
 
     while option.is_none(fatal_err)
         && (in_flight > 0 || stage2_head < list.len(stage2_q) || next_job < total_jobs) {
-        // Dispatch Stage 2 morsels first to free Stage 1 masks & RG buffers promptly.
+        // Dispatch Stage 2 morsels first to free Stage 1 selections & RG buffers promptly.
         while list.len(pool.idle) > 0
             && stage2_head < list.len(stage2_q)
             && option.is_none(fatal_err) {
@@ -3579,7 +3579,7 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
                 shared.share(ctx_sh),
                 fold,
                 shared.share(s2.slots),
-                shared.share(s2.mask),
+                shared.share(s2.selection),
                 s2.kept,
             )
             let st = send_fold_pool_req::[C, A](pool.txs, w, take req)
@@ -3759,7 +3759,7 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
                         grp_ref_hold[pidx] = None
                     }
                 },
-                FoldPoolStage1Ok(w, pidx, kept, ub, uw, take mask_sh, take flags_sh) => {
+                FoldPoolStage1Ok(w, pidx, kept, ub, uw, take picked, take flags_sh) => {
                     in_flight -= 1
                     list.push(mut pool.idle, w)
                     grp_stage1_pending[pidx] = false
@@ -3810,7 +3810,7 @@ fn fold_pool_execute[C: shareable + cross, A: cross](
                                         pidx,
                                         sidx,
                                         slots: shared.new(take sub),
-                                        mask: shared.share(mask_sh),
+                                        selection: shared.share(picked),
                                         kept,
                                     ),
                                 )

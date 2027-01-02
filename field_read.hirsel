@@ -1136,7 +1136,7 @@ fn decoded_field_row[T: buildable](
     }
     let end = validation_end(layout, d.all_pass, row, rows, group)
     for i in row + 1 .. end {
-        if d.all_pass || d.row_mask[i] != 0 {
+        if d.all_pass || row_kept(d.row_bits, i) {
             let _ = field_row::[T](layout, slots, d.cols, cells, i)?
         }
     }
@@ -1312,7 +1312,7 @@ fn field_rows[T: buildable](
     let mut out: List[T] = list.with_capacity(d.kept)
     if flat {
         for i in 0u64 .. rows {
-            if d.all_pass || d.row_mask[i] != 0 {
+            if d.all_pass || row_kept(d.row_bits, i) {
                 list.push(mut out, flat_row::[T](slots, d.cols, i)?)
             }
         }
@@ -1320,7 +1320,7 @@ fn field_rows[T: buildable](
     }
     let cells: List[List[Cell]] = []
     for i in 0u64 .. rows {
-        if d.all_pass || d.row_mask[i] != 0 {
+        if d.all_pass || row_kept(d.row_bits, i) {
             list.push(mut out, decoded_field_row::[T](layout, slots, d, cells, i, rows, group)?)
         }
     }
@@ -1339,12 +1339,12 @@ pub fn read_rows[T: buildable](
 ) -> Result[List[T], Fault] {
     let d = decode_staged(f, p, n, data, spans, l)?
     let rows = f.groups[p.groups[n]].rows
-    let _ = admit_output_masked(
+    let _ = admit_output_kept(
         d.cols,
         rows,
         list.len(p.columns),
         d.all_pass,
-        d.row_mask,
+        d.row_bits,
         d.kept,
         l.output_bytes,
     )?

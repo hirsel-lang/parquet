@@ -20,7 +20,7 @@ fn fold_field_group[T: buildable, C, A](
     let d = typed_columns(meta, grp, data, mut zr)?
     let cells: List[List[Cell]] = []
     for i in 0u64 .. grp.rows {
-        if d.all_pass || d.row_mask[i] != 0 {
+        if d.all_pass || row_kept(d.row_bits, i) {
             let v = if m.field_flat {
                 flat_row::[T](m.field_slots, d.cols, i)?
             } else {
@@ -34,9 +34,7 @@ fn fold_field_group[T: buildable, C, A](
     Ok(take acc)
 }
 
-fn field_fold_worker[T: buildable, C: shareable + cross, A: cross](
-    take input: FoldInit[T, C, A],
-) {
+fn field_fold_worker[T: buildable, C: shareable + cross, A: cross](take input: FoldInit[T, C, A]) {
     let FoldInit(worker_id, workers, meta: m, data, ctx, init, step, tx) = take input
     let Ok((take wtx, take rx)) = conn.new::[Shared[GroupSpanRef]](1, bytes PAR_CONN_BYTES) else {
         return
@@ -145,13 +143,13 @@ type FieldGroup: shareable + cross {
     ids: List[u32],
     words: List[u32],
     offsets: List[u64],
-    mask: Bytes,
+    bits: List[u64],
     kept: u64,
     all_pass: bool,
 }
 
 fn transfer_columns(take d: Decoded, projected: u64, mut zr: DecodeReuse) -> FieldGroup {
-    let Decoded(cols, all_pass, row_mask, kept) = take d
+    let Decoded(cols, all_pass, row_bits, kept) = take d
     let mut g = FieldGroup(
         ends: list.with_capacity(projected),
         bytes: [],
@@ -159,7 +157,7 @@ fn transfer_columns(take d: Decoded, projected: u64, mut zr: DecodeReuse) -> Fie
         ids: [],
         words: [],
         offsets: [],
-        mask: take row_mask,
+        bits: take row_bits,
         kept,
         all_pass,
     )
@@ -305,7 +303,7 @@ fn field_read_rows_parallel[T: buildable](
             let d = Decoded(
                 cols: received_columns(m, g),
                 all_pass: g.all_pass,
-                row_mask: clone(g.mask),
+                row_bits: clone(g.bits),
                 kept: g.kept,
             )
             let rows = field_rows::[T](

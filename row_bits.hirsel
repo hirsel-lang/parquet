@@ -1,0 +1,699 @@
+// Which rows of a row group are selected: one bit each, the lowest bit of every word first. The
+// bits after the last row are 0.
+
+// The lowest `n` bits, or all 64 for a larger `n`.
+fn low_bits(n: u64) -> u64 noalloc {
+    if n >= 64 {
+        int.U64_MAX
+    } else {
+        (1u64 << n) - 1
+    }
+}
+
+fn all_rows(rows: u64) -> List[u64] {
+    let mut bits: List[u64] = list.filled((rows + 63) / 64, int.U64_MAX)
+    if rows % 64 != 0 {
+        bits[rows / 64] = low_bits(rows % 64)
+    }
+    take bits
+}
+
+fn row_kept(bits: List[u64], r: u64) -> bool noalloc {
+    (bits[r >> 6] >> (r & 63)) & 1 == 1
+}
+
+// The 64 rows from `from` on, with 0 for those after the last.
+fn rows_word(bits: List[u64], from: u64) -> u64 noalloc {
+    let at = from >> 6
+    let shift = from & 63
+    let mut w = bits[at] >> shift
+    if shift != 0 && at + 1 < list.len(bits) {
+        w |= bits[at + 1] << (64 - shift)
+    }
+    w
+}
+
+// Drops the rows from `from` on whose bit in `drop` is set. All of them are selected.
+fn drop_word(mut bits: List[u64], from: u64, drop: u64) noalloc {
+    let at = from >> 6
+    let shift = from & 63
+    bits[at] = bits[at] ^ (drop << shift)
+    if shift != 0 && drop >> (64 - shift) != 0 {
+        bits[at + 1] = bits[at + 1] ^ (drop >> (64 - shift))
+    }
+}
+
+// Those of the rows `from .. to` that are selected and share a word with the first of them.
+fn first_word(bits: List[u64], from: u64, to: u64) -> u64 noalloc {
+    let start = from & 63
+    bits[from >> 6] >> start << start & low_bits(start + (to - from))
+}
+
+fn count_kept(bits: List[u64], from: u64, to: u64) -> u64 noalloc {
+    let mut n = 0u64
+    let mut r = from
+    while r < to {
+        n += int.widen(int.count_ones(first_word(bits, r, to)))
+        r = (r | 63) + 1
+    }
+    n
+}
+
+fn any_kept(bits: List[u64], from: u64, to: u64) -> bool noalloc {
+    let mut r = from
+    while r < to {
+        if first_word(bits, r, to) != 0 {
+            return true
+        }
+        r = (r | 63) + 1
+    }
+    false
+}
+
+fn copy_rows(bits: List[u64], from: u64, to: u64) -> List[u64] {
+    let mut out: List[u64] = list.with_capacity((to - from + 63) / 64)
+    let mut r = from
+    while r < to {
+        list.push(mut out, rows_word(bits, r) & low_bits(to - r))
+        r += 64
+    }
+    take out
+}
+
+// Keeps those of the rows `at .. at + rows` that `test` keeps. It gets up to 64 rows at a time:
+// the first, counted from `at`, how many, and which of them are selected so far. Its answer has
+// a bit for each and may say anything about rows that are not selected.
+fn keep_words(
+    mut bits: List[u64],
+    mut kept: u64,
+    at: u64,
+    rows: u64,
+    test: scoped fn(u64, u64, u64) -> u64,
+) {
+    let mut r = 0u64
+    while r < rows {
+        let n = order.min(rows - r, 64)
+        let live = rows_word(bits, at + r) & low_bits(n)
+        if live != 0 {
+            let drop = live & (test(r, n, live) ^ int.U64_MAX)
+            if drop != 0 {
+                drop_word(mut bits, at + r, drop)
+                kept -= int.widen(int.count_ones(drop))
+            }
+        }
+        r += 64
+    }
+}
+
+fn drop_rows(mut bits: List[u64], mut kept: u64, at: u64, rows: u64) noalloc {
+    let mut r = at
+    while r < at + rows {
+        let live = first_word(bits, r, at + rows)
+        if live != 0 {
+            bits[r >> 6] = bits[r >> 6] ^ live
+            kept -= int.widen(int.count_ones(live))
+        }
+        r = (r | 63) + 1
+    }
+}
+
+// Keeps the rows, counted from `at`, for which `test` holds. Only selected ones are tested.
+fn keep_tested(
+    mut bits: List[u64],
+    mut kept: u64,
+    at: u64,
+    rows: u64,
+    test: scoped fn(u64) -> bool,
+) {
+    keep_words(
+        mut bits,
+        mut kept,
+        at,
+        rows,
+        scoped fn(r: u64, _: u64, live: u64) -> u64 {
+            let mut left = live
+            let mut out = live
+            while left != 0 {
+                let low = left & int.wrapping_sub(0, left)
+                if !test(r + int.widen(int.trailing_zeros(left))) {
+                    out ^= low
+                }
+                left ^= low
+            }
+            out
+        },
+    )
+}
+
+// A bit for each of the `n` rows from `from` on whose byte is 1. All do if there are no bytes.
+fn ones_word(flags: Bytes, from: u64, n: u64) -> u64 noalloc {
+    if list.is_empty(flags) {
+        return int.U64_MAX
+    }
+    if n == 64 {
+        let one: Simd[u8, 32] = simd.splat(1u8)
+        let a: Simd[u8, 32] = list.lanes(flags, from)
+        let b: Simd[u8, 32] = list.lanes(flags, from + 32)
+        return simd.bitmask(simd.eq(a, one)) | (simd.bitmask(simd.eq(b, one)) << 32)
+    }
+    let mut w = 0u64
+    for k in 0u64 .. n {
+        w |= int.widen(flags[from + k]) << k
+    }
+    w
+}
+
+// Keeps the rows whose byte is 1, or all if there are no bytes.
+fn keep_ones(flags: Bytes, rows: u64, at: u64, mut bits: List[u64], mut kept: u64) {
+    if !list.is_empty(flags) {
+        keep_words(
+            mut bits,
+            mut kept,
+            at,
+            rows,
+            scoped fn(r: u64, n: u64, _: u64) -> u64 {
+                ones_word(flags, r, n)
+            },
+        )
+    }
+}
+
+// Keeps the rows that one of the `ways` keeps. `test` applies a way to a copy of the selected
+// rows, which starts at 0, and only to those that no way before kept.
+fn keep_either(
+    ways: u64,
+    rows: u64,
+    at: u64,
+    mut bits: List[u64],
+    mut kept: u64,
+    test: scoped fn(u64, mut List[u64], mut u64) -> (),
+) {
+    let mut left = copy_rows(bits, at, at + rows)
+    let mut left_kept = count_kept(left, 0, rows)
+    let mut passed: List[u64] = list.filled(list.len(left), 0)
+    for i in 0u64 .. ways {
+        if left_kept == 0 {
+            break
+        }
+        let mut sub = clone(left)
+        let mut sub_kept = left_kept
+        test(i, mut sub, mut sub_kept)
+        if sub_kept == 0 {
+            continue
+        }
+        for k in 0u64 .. list.len(sub) {
+            passed[k] = passed[k] | sub[k]
+            left[k] = left[k] ^ sub[k]
+        }
+        left_kept -= sub_kept
+    }
+    keep_words(
+        mut bits,
+        mut kept,
+        at,
+        rows,
+        scoped fn(r: u64, _: u64, _: u64) -> u64 {
+            passed[r >> 6]
+        },
+    )
+}
+
+// Keeps the rows whose dictionary entry matches, and absent ones if `null_ok`.
+fn keep_matching_ids(
+    ids: List[u32],
+    matches: Bytes,
+    null_ok: bool,
+    at: u64,
+    mut bits: List[u64],
+    mut kept: u64,
+) {
+    let null = if null_ok {
+        1u8
+    } else {
+        0
+    }
+    let few = list.len(matches) < 16
+    let mut table: Inline[u8, 16] = [0; 16]
+    table[0] = null
+    if few {
+        for i in 0u64 .. list.len(matches) {
+            table[i + 1] = matches[i]
+        }
+    }
+    let answers = simd.from(table)
+    keep_words(
+        mut bits,
+        mut kept,
+        at,
+        list.len(ids),
+        scoped fn(r: u64, n: u64, live: u64) -> u64 {
+            if few && n == 64 {
+                few_ids_word(ids, r, answers)
+            } else {
+                ids_word(ids, r, n, live, matches, null)
+            }
+        },
+    )
+}
+
+// Up to this many of 64 rows are cheaper to take one by one than with all others.
+const FEW_LIVE: u64 = 16
+
+fn few_live(live: u64) -> bool noalloc {
+    let n: u64 = int.widen(int.count_ones(live))
+    n <= FEW_LIVE
+}
+
+fn ids_word(ids: List[u32], from: u64, n: u64, live: u64, matches: Bytes, null: u8) -> u64 noalloc {
+    let mut w = 0u64
+    if few_live(live) {
+        let mut left = live
+        while left != 0 {
+            let k: u64 = int.widen(int.trailing_zeros(left))
+            w |= id_answer(ids[from + k], matches, null) << k
+            left &= left - 1
+        }
+        return w
+    }
+    // Every bit enters at the top, so that no row needs a shift of its own.
+    let rows = list.slice(ids, from, from + n)
+    for k in 0u64 .. n {
+        let id: u64 = int.widen(rows[k])
+        let mut hit = null
+        if id < list.len(matches) {
+            hit = matches[id]
+        }
+        w = (w >> 1) | (int.widen(hit) << 63)
+    }
+    w >> (64 - n)
+}
+
+fn id_answer(id: u32, matches: Bytes, null: u8) -> u64 noalloc {
+    let at: u64 = int.widen(id)
+    if at < list.len(matches) {
+        int.widen(matches[at])
+    } else {
+        int.widen(null)
+    }
+}
+
+// The answers for 64 ids below 15, sixteen at a time. That for an id comes after those for the
+// ids before it and for an absent value, whose id is -1 in every width.
+fn few_ids_word(ids: List[u32], from: u64, answers: Simd[u8, 16]) -> u64 noalloc {
+    let one: Simd[u8, 16] = simd.splat(1u8)
+    let mut w = 0u64
+    for k in 0u64 .. 4 {
+        let p = from + k * 16
+        let a: Simd[u32, 4] = list.lanes(ids, p)
+        let b: Simd[u32, 4] = list.lanes(ids, p + 4)
+        let c: Simd[u32, 4] = list.lanes(ids, p + 8)
+        let d: Simd[u32, 4] = list.lanes(ids, p + 12)
+        let lo: Simd[
+            i16,
+            8,
+        ] = simd.pack_saturating((simd.cast(a) : Simd[i32, 4]), (simd.cast(b) : Simd[i32, 4]))
+        let hi: Simd[
+            i16,
+            8,
+        ] = simd.pack_saturating((simd.cast(c) : Simd[i32, 4]), (simd.cast(d) : Simd[i32, 4]))
+        let ids8: Simd[i8, 16] = simd.pack_saturating(lo, hi)
+        let at = simd.wrapping_add((simd.cast(ids8) : Simd[u8, 16]), one)
+        w |= simd.bitmask(simd.eq(simd.swizzle(answers, at), one)) << (k * 16)
+    }
+    w
+}
+
+// Numbers as their order says: those of a signed column with the top bit turned over.
+type WholeRange: plain {
+    lo: u64,
+    hi: u64,
+}
+
+const TOP_BIT: u64 = 0x8000000000000000
+
+// The numbers of an integer column that all comparisons among `terms` keep, or `None` if there
+// are none. A target can lie outside what the column can hold.
+fn whole_range(terms: List[ColTerm], signed: bool, width32: bool) -> Option[WholeRange] noalloc {
+    let (least, most) = match (signed, width32) {
+        (true, true) => (TOP_BIT - 0x80000000, TOP_BIT + 0x7fffffff),
+        (false, true) => (0u64, 0xffffffffu64),
+        (_, false) => (0u64, int.U64_MAX),
+    }
+    let mut lo = least
+    let mut hi = most
+    for t in terms {
+        let TermCmp(op, target) = t else {
+            continue
+        }
+        // Whether the target is under, in or over the column's 64-bit numbers.
+        let (place, x) = match target {
+            Signed(v) if signed => (0i8, int.truncate(v) ^ TOP_BIT),
+            Signed(v) if v < 0 => (-1, 0u64),
+            Signed(v) => (0, int.truncate(v)),
+            Unsigned(v) if signed && v >= TOP_BIT => (1, 0),
+            Unsigned(v) if signed => (0, v ^ TOP_BIT),
+            Unsigned(v) => (0, v),
+            Missing | Flag(_) | Real(_) | Chars(_) | Octets(_) => return None,
+        }
+        if place != 0 {
+            let all = if place < 0 {
+                op == 3 || op == 4
+            } else {
+                op == 1 || op == 2
+            }
+            if !all {
+                return None
+            }
+            continue
+        }
+        if (op == 1 && x == 0) || (op == 3 && x == int.U64_MAX) {
+            return None
+        }
+        if op == 0 || op == 4 {
+            lo = order.max(lo, x)
+        } else if op == 3 {
+            lo = order.max(lo, x + 1)
+        }
+        if op == 0 || op == 2 {
+            hi = order.min(hi, x)
+        } else if op == 1 {
+            hi = order.min(hi, x - 1)
+        }
+    }
+    if lo > hi {
+        None
+    } else {
+        Some(WholeRange(lo, hi))
+    }
+}
+
+// A bit for each of `n` little-endian words from word `from` on that is at most `span` over `low`.
+// Words wrap, so this holds for signed numbers too.
+fn range_word32(raw: Bytes, from: u64, n: u64, low: u32, span: u32) -> u64 noalloc {
+    let mut w = 0u64
+    if n == 64 {
+        let lows: Simd[u32, 8] = simd.splat(low)
+        let spans: Simd[u32, 8] = simd.splat(span)
+        for k in 0u64 .. 8 {
+            let lanes: Simd[u8, 32] = list.lanes(raw, (from + k * 8) * 4)
+            let over = simd.wrapping_sub((simd.cast(lanes) : Simd[u32, 8]), lows)
+            w |= simd.bitmask(simd.lt(spans, over)) << (k * 8)
+        }
+        return w ^ int.U64_MAX
+    }
+    for k in 0u64 .. n {
+        let x: u32 = list.word_le(raw, (from + k) * 4)
+        if int.wrapping_sub(x, low) <= span {
+            w |= 1u64 << k
+        }
+    }
+    w
+}
+
+fn range_word64(raw: Bytes, from: u64, n: u64, low: u64, span: u64) -> u64 noalloc {
+    let mut w = 0u64
+    if n == 64 {
+        let lows: Simd[u64, 4] = simd.splat(low)
+        let spans: Simd[u64, 4] = simd.splat(span)
+        for k in 0u64 .. 16 {
+            let lanes: Simd[u8, 32] = list.lanes(raw, (from + k * 4) * 8)
+            let over = simd.wrapping_sub((simd.cast(lanes) : Simd[u64, 4]), lows)
+            w |= simd.bitmask(simd.lt(spans, over)) << (k * 4)
+        }
+        return w ^ int.U64_MAX
+    }
+    for k in 0u64 .. n {
+        let x: u64 = list.word_le(raw, (from + k) * 8)
+        if int.wrapping_sub(x, low) <= span {
+            w |= 1u64 << k
+        }
+    }
+    w
+}
+
+// The smallest number over `x`. There is none over infinity: the result is not a number then.
+fn real_after(x: f64) -> f64 noalloc {
+    if !float.eq(x, x) {
+        return x
+    }
+    let w = float.to_bits64(x)
+    float.from_bits64(
+        if w << 1 == 0 {
+            1u64
+        } else if w >> 63 == 0 {
+            w + 1
+        } else {
+            w - 1
+        },
+    )
+}
+
+// The bounds of the numbers that all comparisons among `terms` keep, both included. Nothing lies
+// between bounds that are not numbers.
+fn real_range(terms: List[ColTerm]) -> (f64, f64) noalloc {
+    let inf = float.from_bits64(0x7ff0000000000000)
+    let none = float.from_bits64(0x7ff8000000000000)
+    let mut lo = -inf
+    let mut hi = inf
+    for t in terms {
+        let TermCmp(op, target) = t else {
+            continue
+        }
+        let Real(x) = target else {
+            return (none, none)
+        }
+        let (from, to) = match op {
+            0 => (x, x),
+            1 => (-inf, -real_after(-x)),
+            2 => (-inf, x),
+            3 => (real_after(x), inf),
+            _ => (x, inf),
+        }
+        if !float.eq(from, from) || !float.eq(to, to) {
+            return (none, none)
+        }
+        if from > lo {
+            lo = from
+        }
+        if to < hi {
+            hi = to
+        }
+    }
+    (lo, hi)
+}
+
+fn real_word32(raw: Bytes, from: u64, n: u64, lo: f64, hi: f64) -> u64 noalloc {
+    let mut w = 0u64
+    for k in 0u64 .. n {
+        let bits: u32 = list.word_le(raw, (from + k) * 4)
+        let x: f64 = float.widen(float.from_bits32(bits))
+        if x >= lo && x <= hi {
+            w |= 1u64 << k
+        }
+    }
+    w
+}
+
+fn real_word64(raw: Bytes, from: u64, n: u64, lo: f64, hi: f64) -> u64 noalloc {
+    let mut w = 0u64
+    for k in 0u64 .. n {
+        let bits: u64 = list.word_le(raw, (from + k) * 8)
+        let x = float.from_bits64(bits)
+        if x >= lo && x <= hi {
+            w |= 1u64 << k
+        }
+    }
+    w
+}
+
+// A bit for each of `n` numbers that is in the set. It may say anything about rows that are not
+// `live`. Nobody can guess which key a selective join misses, so the loop over all rows does not
+// branch on that.
+fn keys_word32(raw: Bytes, from: u64, n: u64, live: u64, set: KeySet, signed: bool) -> u64 noalloc {
+    let sign = if signed {
+        0x80000000u64
+    } else {
+        0
+    }
+    let mut w = 0u64
+    if few_live(live) {
+        let mut left = live
+        while left != 0 {
+            let k: u64 = int.widen(int.trailing_zeros(left))
+            let x: u32 = list.word_le(raw, (from + k) * 4)
+            if has_key(set, int.truncate(int.wrapping_sub(int.widen(x) ^ sign, sign))) {
+                w |= 1u64 << k
+            }
+            left &= left - 1
+        }
+        return w
+    }
+    let low: u64 = int.truncate(set.low)
+    let span = key_span(set)
+    let words = list.slice(set.words, 0, list.len(set.words))
+    let rows = list.slice(raw, from * 4, (from + n) * 4)
+    for k in 0u64 .. n {
+        let x: u32 = list.word_le(rows, k * 4)
+        let at = int.wrapping_sub(int.wrapping_sub(int.widen(x) ^ sign, sign), low)
+        let mut hit = 0u64
+        if at < span {
+            hit = words[at >> 6] >> (at & 63)
+        }
+        w = (w >> 1) | (hit << 63)
+    }
+    w >> (64 - n)
+}
+
+// Unsigned numbers past the signed range are in no set.
+fn keys_word64(raw: Bytes, from: u64, n: u64, live: u64, set: KeySet, signed: bool) -> u64 noalloc {
+    let mut w = 0u64
+    if few_live(live) {
+        let mut left = live
+        while left != 0 {
+            let k: u64 = int.widen(int.trailing_zeros(left))
+            let x: u64 = list.word_le(raw, (from + k) * 8)
+            if has_key(set, int.truncate(x)) {
+                w |= 1u64 << k
+            }
+            left &= left - 1
+        }
+    } else {
+        let low: u64 = int.truncate(set.low)
+        let span = key_span(set)
+        let words = list.slice(set.words, 0, list.len(set.words))
+        let rows = list.slice(raw, from * 8, (from + n) * 8)
+        for k in 0u64 .. n {
+            let x: u64 = list.word_le(rows, k * 8)
+            let at = int.wrapping_sub(x, low)
+            let mut hit = 0u64
+            if at < span {
+                hit = words[at >> 6] >> (at & 63)
+            }
+            w = (w >> 1) | (hit << 63)
+        }
+        w = w >> (64 - n)
+    }
+    if signed {
+        w
+    } else {
+        w & range_word64(raw, from, n, 0, int.U64_MAX >> 1)
+    }
+}
+
+// Applies `terms` to plain little-endian numbers of 4 or 8 bytes. The first is row `at` of the
+// group. A number whose byte in `valid` is 0 is absent.
+fn keep_numbers(
+    raw: Bytes,
+    valid: Bytes,
+    width32: bool,
+    kind: Kind,
+    terms: List[ColTerm],
+    rows: u64,
+    at: u64,
+    mut bits: List[u64],
+    mut kept: u64,
+) {
+    let mut compares = false
+    for t in terms {
+        match t {
+            TermCmp(..) => {
+                compares = true
+            },
+            TermIsNull => if list.is_empty(valid) {
+                drop_rows(mut bits, mut kept, at, rows)
+            } else {
+                keep_words(
+                    mut bits,
+                    mut kept,
+                    at,
+                    rows,
+                    scoped fn(r: u64, n: u64, _: u64) -> u64 {
+                        ones_word(valid, r, n) ^ int.U64_MAX
+                    },
+                )
+            },
+            TermNotNull | TermIn(_) | TermAny(_) => (),
+        }
+    }
+    let signed = match kind {
+        Int(_) | Micros => true,
+        Uint(_) | Float16 | Float | Double => false,
+        Bool | Text | Blob => fail("expected plain numbers"),
+    }
+    let real = kind == Float16 || kind == Float || kind == Double
+    if compares && real {
+        let (lo, hi) = real_range(terms)
+        keep_words(
+            mut bits,
+            mut kept,
+            at,
+            rows,
+            scoped fn(r: u64, n: u64, _: u64) -> u64 {
+                if width32 {
+                    real_word32(raw, r, n, lo, hi)
+                } else {
+                    real_word64(raw, r, n, lo, hi)
+                }
+                    & ones_word(valid, r, n)
+            },
+        )
+    } else if compares {
+        let Some(range) = whole_range(terms, signed, width32) else {
+            return drop_rows(mut bits, mut kept, at, rows)
+        }
+        let low = if signed {
+            range.lo ^ TOP_BIT
+        } else {
+            range.lo
+        }
+        let span = range.hi - range.lo
+        keep_words(
+            mut bits,
+            mut kept,
+            at,
+            rows,
+            scoped fn(r: u64, n: u64, _: u64) -> u64 {
+                if width32 {
+                    range_word32(raw, r, n, int.truncate(low), int.truncate(span))
+                } else {
+                    range_word64(raw, r, n, low, span)
+                }
+                    & ones_word(valid, r, n)
+            },
+        )
+    }
+    for t in terms {
+        match t {
+            TermCmp(..) | TermIsNull => (),
+            TermNotNull => keep_ones(valid, rows, at, mut bits, mut kept),
+            TermIn(
+                set,
+            ) => keep_words(
+                mut bits,
+                mut kept,
+                at,
+                rows,
+                scoped fn(r: u64, n: u64, live: u64) -> u64 {
+                    if width32 {
+                        keys_word32(raw, r, n, live, set, signed)
+                    } else {
+                        keys_word64(raw, r, n, live, set, signed)
+                    }
+                        & ones_word(valid, r, n)
+                },
+            ),
+            TermAny(
+                ways,
+            ) => keep_either(
+                list.len(ways),
+                rows,
+                at,
+                mut bits,
+                mut kept,
+                scoped fn(i: u64, mut sub: List[u64], mut sub_kept: u64) {
+                    keep_numbers(raw, valid, width32, kind, ways[i], rows, 0, mut sub, mut sub_kept)
+                },
+            ),
+        }
+    }
+}
