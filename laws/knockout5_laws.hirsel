@@ -1130,7 +1130,7 @@ fn knockout5_bufdict32_and_bufdict64_fused_filter_gather_agg_oracle() -> Result[
                     }
                 }
             }
-            apply_dict_match_ids(ids, 2, 533, 5, matches, masked, mut mask, mut kept)
+            apply_dict_match_ids(ids, 2, 533, 5, matches, mut mask, mut kept)
             if mask != expected || kept != want {
                 return Error("dictionary mask differs from scalar intersection")
             }
@@ -3107,7 +3107,6 @@ fn checked_runs_sparse_sums_and_compressed_mixed_pages() -> Result[(), String] {
                 present,
                 0,
                 [1u8, 0, 1],
-                true,
                 true,
                 mut mask,
                 mut n,

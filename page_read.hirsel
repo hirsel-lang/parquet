@@ -1308,6 +1308,128 @@ fn take_literals(
     Ok(())
 }
 
+// Rows that `whole_runs` writes at once for a repeated value, and its room behind the last one.
+const RUN_LANES: u64 = 32
+
+// Appends runs for as long as a whole one fits in `most` rows and the bytes it is read from are
+// all there. Returns how many rows they have. Most runs are short, so a repeated value is
+// written to more rows than it has and the next run goes over the rest.
+fn whole_runs(
+    b: Bytes,
+    mut ids: IdCursor,
+    most: u64,
+    dlen: u64,
+    mut out: List[u32],
+) -> Result[u64, Fault] {
+    let width = ids.width
+    if width == 0 || width > 25 || most < RUN_LANES {
+        return Ok(0)
+    }
+    let reach = if width > 16 {
+        width / 2 + 16
+    } else {
+        16
+    }
+    let base = list.len(out)
+    // A list with room for most of the rows is not moved for the last few.
+    let free = list.capacity(out) - base
+    let most = if free > most / 2 + RUN_LANES {
+        order.min(most, free - RUN_LANES)
+    } else {
+        most
+    }
+    let stop = base + most
+    list.fill(mut out, most + RUN_LANES, 0)
+    let lift: Simd[u32, 8] = inline.lanes(LANE_LIFT, width * 8)
+    let mask: Simd[u32, 8] = simd.splat((1u32 << int.narrow(width)) - 1)
+    let pick: Simd[u8, 32] = inline.lanes(LANE_BYTES, width * 32)
+    let pick0: Simd[u8, 16] = inline.lanes(LANE_BYTES, width * 32)
+    let pick1: Simd[u8, 16] = inline.lanes(LANE_BYTES, width * 32 + 16)
+    let value_bytes = (width + 7) / 8
+    let value_mask = (1u64 << (8 * value_bytes)) - 1
+    let mut high: Simd[u32, 8] = simd.splat(0)
+    let mut top = 0u64
+    let end = list.len(b)
+    let mut at = ids.at
+    let mut to = base
+    while at + 8 <= end {
+        let word: u64 = list.word_le(b, at)
+        let mut header = word & 127
+        let mut from = at + 1
+        if word & 0x80 != 0 {
+            if word & 0x8000 != 0 {
+                break
+            }
+            header |= (word >> 1) & 0x3f80
+            from += 1
+        }
+        let units = header >> 1
+        if units == 0 {
+            break
+        }
+        if header & 1 == 0 {
+            if units > stop - to {
+                break
+            }
+            let value = (word >> (8 * (from - at))) & value_mask
+            top = order.max(top, value)
+            let lanes: Simd[u32, 8] = simd.splat(int.truncate(value))
+            list.set_lanes(mut out, to, lanes)
+            list.set_lanes(mut out, to + 8, lanes)
+            list.set_lanes(mut out, to + 16, lanes)
+            list.set_lanes(mut out, to + 24, lanes)
+            let mut k = RUN_LANES
+            while k < units {
+                list.set_lanes(mut out, to + k, lanes)
+                k += 8
+            }
+            to += units
+            at = from + value_bytes
+            continue
+        }
+        if units * 8 > stop - to || units * width + reach > end - from {
+            break
+        }
+        if width > 16 {
+            for i in 0 .. units {
+                let half0: Simd[u8, 16] = list.lanes(b, from + i * width)
+                let half1: Simd[u8, 16] = list.lanes(b, from + i * width + width / 2)
+                let spread: Simd[
+                    u32,
+                    8,
+                ] = simd.cast(simd.join(simd.swizzle(half0, pick0), simd.swizzle(half1, pick1)))
+                let v = (simd.wrapping_mul(spread, lift) >> 7) & mask
+                high = simd.max(high, v)
+                list.set_lanes(mut out, to + i * 8, v)
+            }
+        } else {
+            for i in 0 .. units {
+                let group: Simd[u8, 16] = list.lanes(b, from + i * width)
+                let spread: Simd[u32, 8] = simd.cast(simd.swizzle(group, pick))
+                let v = (simd.wrapping_mul(spread, lift) >> 7) & mask
+                high = simd.max(high, v)
+                list.set_lanes(mut out, to + i * 8, v)
+            }
+        }
+        to += units * 8
+        at = from + units * width
+    }
+    list.truncate(mut out, to)
+    if top >> width != 0 {
+        return Error(corrupt("RLE value exceeds its bit width"))
+    }
+    if top >= dlen && to > base
+        || (
+            dlen < (1u64 << width)
+                && simd.bitmask(simd.lt(high, simd.splat(int.narrow(dlen)))) != 0xff
+        ) {
+        return Error(corrupt("dictionary index"))
+    }
+    ids.at = at
+    ids.left -= to - base
+    Ok(to - base)
+}
+
 fn dense_hybrid(
     b: Bytes,
     mut ids: IdCursor,
@@ -1315,9 +1437,14 @@ fn dense_hybrid(
     dlen: u64,
     mut out: List[u32],
 ) -> Result[(), Fault] {
-    list.reserve(mut out, order.min(count, order.max((list.len(b) - ids.at) * 8, 256u64)))
     let mut want = count
     while want > 0 {
+        if ids.held == 0 {
+            want -= whole_runs(b, mut ids, order.min(want, RUN_ROWS), dlen, mut out)?
+            if want == 0 {
+                break
+            }
+        }
         let n = next_ids(b, mut ids, want, dlen)?
         if ids.repeated {
             if !list.fill_within(mut out, n, ids.value) {
@@ -1341,268 +1468,132 @@ fn consume_hybrid(
     decoded: u64,
     matches: Bytes,
     null_ok: bool,
-    use_mask: bool,
     mut selection: Bytes,
     mut kept: u64,
     materialize: bool,
     mut out: List[u32],
 ) -> Result[(), Fault] {
-    if materialize && list.len(present) == 0 && list.len(matches) == 0 {
-        return dense_hybrid(b, mut ids, count, dlen, mut out)
+    let filter = !list.is_empty(matches)
+    if !materialize && !filter && null_ok {
+        return skip_ids(b, mut ids, count, dlen)
     }
-    let dense = list.len(present) == 0
-    let filter = list.len(matches) > 0
-    let total_rows = list.len(present)
+    if materialize && list.is_empty(present) {
+        let base = list.len(out)
+        dense_hybrid(b, mut ids, count, dlen, mut out)?
+        if filter {
+            apply_dict_match_ids(out, base, count, decoded, matches, mut selection, mut kept)
+        }
+        return Ok(())
+    }
+    let mut found: List[u32] = list.new()
+    dense_hybrid(b, mut ids, count, dlen, mut found)?
+    if list.is_empty(present) {
+        if filter {
+            apply_dict_match_ids(found, 0, count, decoded, matches, mut selection, mut kept)
+        }
+        return Ok(())
+    }
     if materialize {
-        if !dense {
-            list.reserve(mut out, total_rows)
-        } else {
-            list.reserve(mut out, order.min(count, order.max((list.len(b) - ids.at) * 8, 256u64)))
-        }
+        spread_ids(found, present, mut out)
     }
-    let mut scratch: List[u32] = list.new()
-    let null_v: Simd[u32, 8] = simd.splat(NULL_ID)
-    let mut row = 0u64
-    let mut want = count
-    while want > 0 {
-        let mut remaining = next_ids(b, mut ids, want, dlen)?
-        let repeated = ids.repeated
-        let value = ids.value
-        if repeated {
-            pass_ids(mut ids, remaining)
-        }
-        want -= remaining
-        if dense && repeated {
-            if materialize {
-                if !list.fill_within(mut out, remaining, value) {
-                    list.fill(mut out, remaining, value)
-                }
-            }
-            if filter && matches[int.widen(value)] == 0u8 {
-                zero_mask_range(mut selection, mut kept, decoded + row, remaining)
-            }
-            row += remaining
-            continue
-        }
-        if !dense && repeated && materialize && !filter {
-            let val_v: Simd[u32, 8] = simd.splat(value)
-            while remaining >= 8 && row + 8 <= total_rows {
-                let pw: u64 = list.word_le(present, row)
-                if pw == 0x0101010101010101u64 {
-                    list.put_lanes(mut out, val_v, 8)
-                    remaining -= 8
-                } else if pw == 0u64 {
-                    list.put_lanes(mut out, null_v, 8)
-                } else {
-                    let v0 = if (pw & 1u64) != 0 {
-                        value
-                    } else {
-                        NULL_ID
-                    }
-                    let v1 = if (pw & 0x100u64) != 0 {
-                        value
-                    } else {
-                        NULL_ID
-                    }
-                    let v2 = if (pw & 0x10000u64) != 0 {
-                        value
-                    } else {
-                        NULL_ID
-                    }
-                    let v3 = if (pw & 0x1000000u64) != 0 {
-                        value
-                    } else {
-                        NULL_ID
-                    }
-                    let v4 = if (pw & 0x100000000u64) != 0 {
-                        value
-                    } else {
-                        NULL_ID
-                    }
-                    let v5 = if (pw & 0x10000000000u64) != 0 {
-                        value
-                    } else {
-                        NULL_ID
-                    }
-                    let v6 = if (pw & 0x1000000000000u64) != 0 {
-                        value
-                    } else {
-                        NULL_ID
-                    }
-                    let v7 = if (pw & 0x100000000000000u64) != 0 {
-                        value
-                    } else {
-                        NULL_ID
-                    }
-                    list.put_lanes(mut out, simd.from([v0, v1, v2, v3, v4, v5, v6, v7]), 8)
-                    remaining -= int.widen(int.count_ones(pw))
-                }
-                row += 8
-            }
-            for _ in 0u64 .. remaining {
-                while present[row] == 0u8 {
-                    list.push(mut out, NULL_ID)
-                    row += 1
-                }
-                list.push(mut out, value)
-                row += 1
-            }
-            continue
-        }
-        while remaining > 0 {
-            let n = order.min(remaining, 4096 - ids.used)
-            if dense && materialize {
-                let base = list.len(out)
-                take_literals(b, mut ids, n, dlen, mut out)?
-                if filter {
-                    apply_dict_match_ids(
-                        out,
-                        base,
-                        n,
-                        decoded + row,
-                        matches,
-                        use_mask,
-                        mut selection,
-                        mut kept,
-                    )
-                }
-                row += n
+    if filter || !null_ok {
+        let mut next = 0u64
+        for r in 0u64 .. list.len(present) {
+            let keeps = if present[r] == 0 {
+                null_ok
             } else {
-                if !repeated {
-                    list.clear(mut scratch)
-                    take_literals(b, mut ids, n, dlen, mut scratch)?
-                }
-                if dense {
-                    if filter {
-                        apply_dict_match_ids(
-                            scratch,
-                            0,
-                            n,
-                            decoded + row,
-                            matches,
-                            use_mask,
-                            mut selection,
-                            mut kept,
-                        )
-                    }
-                    row += n
-                } else if materialize && !filter && !repeated {
-                    let mut j = 0u64
-                    while j + 8 <= n && row + 8 <= total_rows {
-                        let pw: u64 = list.word_le(present, row)
-                        if pw == 0x0101010101010101u64 {
-                            let v: Simd[u32, 8] = list.lanes(scratch, j)
-                            list.put_lanes(mut out, v, 8)
-                            j += 8
-                        } else if pw == 0u64 {
-                            list.put_lanes(mut out, null_v, 8)
-                        } else {
-                            let ps = int.wrapping_mul(pw, 0x0101010101010101u64)
-                            let pre = ps - pw
-                            let s0 = scratch[j]
-                            let s1 = scratch[j + ((pre >> 8) & 7u64)]
-                            let s2 = scratch[j + ((pre >> 16) & 7u64)]
-                            let s3 = scratch[j + ((pre >> 24) & 7u64)]
-                            let s4 = scratch[j + ((pre >> 32) & 7u64)]
-                            let s5 = scratch[j + ((pre >> 40) & 7u64)]
-                            let s6 = scratch[j + ((pre >> 48) & 7u64)]
-                            let s7 = scratch[j + ((pre >> 56) & 7u64)]
-                            let v0 = if (pw & 1u64) != 0 {
-                                s0
-                            } else {
-                                NULL_ID
-                            }
-                            let v1 = if (pw & 0x100u64) != 0 {
-                                s1
-                            } else {
-                                NULL_ID
-                            }
-                            let v2 = if (pw & 0x10000u64) != 0 {
-                                s2
-                            } else {
-                                NULL_ID
-                            }
-                            let v3 = if (pw & 0x1000000u64) != 0 {
-                                s3
-                            } else {
-                                NULL_ID
-                            }
-                            let v4 = if (pw & 0x100000000u64) != 0 {
-                                s4
-                            } else {
-                                NULL_ID
-                            }
-                            let v5 = if (pw & 0x10000000000u64) != 0 {
-                                s5
-                            } else {
-                                NULL_ID
-                            }
-                            let v6 = if (pw & 0x1000000000000u64) != 0 {
-                                s6
-                            } else {
-                                NULL_ID
-                            }
-                            let v7 = if (pw & 0x100000000000000u64) != 0 {
-                                s7
-                            } else {
-                                NULL_ID
-                            }
-                            list.put_lanes(mut out, simd.from([v0, v1, v2, v3, v4, v5, v6, v7]), 8)
-                            j += ps >> 56
-                        }
-                        row += 8
-                    }
-                    for k in j .. n {
-                        while present[row] == 0u8 {
-                            list.push(mut out, NULL_ID)
-                            row += 1
-                        }
-                        list.push(mut out, scratch[k])
-                        row += 1
-                    }
-                } else {
-                    for j in 0u64 .. n {
-                        while present[row] == 0u8 {
-                            if materialize {
-                                list.push(mut out, NULL_ID)
-                            }
-                            if !null_ok && selection[decoded + row] != 0u8 {
-                                selection[decoded + row] = 0u8
-                                kept -= 1
-                            }
-                            row += 1
-                        }
-                        let id = if repeated {
-                            value
-                        } else {
-                            scratch[j]
-                        }
-                        if materialize {
-                            list.push(mut out, id)
-                        }
-                        if filter
-                            && selection[decoded + row] != 0u8
-                            && matches[int.widen(id)] == 0u8 {
-                            selection[decoded + row] = 0u8
-                            kept -= 1
-                        }
-                        row += 1
-                    }
-                }
+                next += 1
+                !filter || matches[int.widen(found[next - 1])] != 0
             }
-            remaining -= n
-        }
-    }
-    if row < list.len(present) {
-        let trailing = list.len(present) - row
-        if materialize {
-            list.fill(mut out, trailing, NULL_ID)
-        }
-        if !null_ok {
-            zero_mask_range(mut selection, mut kept, decoded + row, trailing)
+            if !keeps && selection[decoded + r] != 0 {
+                selection[decoded + r] = 0
+                kept -= 1
+            }
         }
     }
     Ok(())
+}
+
+// Appends a row for each byte of `present`: the next of `ids` for a 1, and NULL_ID for a 0.
+fn spread_ids(ids: List[u32], present: Bytes, mut out: List[u32]) {
+    let rows = list.len(present)
+    let null_v: Simd[u32, 8] = simd.splat(NULL_ID)
+    list.reserve(mut out, rows)
+    let mut row = 0u64
+    let mut j = 0u64
+    while j + 8 <= list.len(ids) && row + 8 <= rows {
+        let pw: u64 = list.word_le(present, row)
+        if pw == 0x0101010101010101u64 {
+            let v: Simd[u32, 8] = list.lanes(ids, j)
+            list.put_lanes(mut out, v, 8)
+            j += 8
+        } else if pw == 0u64 {
+            list.put_lanes(mut out, null_v, 8)
+        } else {
+            let ps = int.wrapping_mul(pw, 0x0101010101010101u64)
+            let pre = ps - pw
+            let s0 = ids[j]
+            let s1 = ids[j + ((pre >> 8) & 7u64)]
+            let s2 = ids[j + ((pre >> 16) & 7u64)]
+            let s3 = ids[j + ((pre >> 24) & 7u64)]
+            let s4 = ids[j + ((pre >> 32) & 7u64)]
+            let s5 = ids[j + ((pre >> 40) & 7u64)]
+            let s6 = ids[j + ((pre >> 48) & 7u64)]
+            let s7 = ids[j + ((pre >> 56) & 7u64)]
+            let v0 = if (pw & 1u64) != 0 {
+                s0
+            } else {
+                NULL_ID
+            }
+            let v1 = if (pw & 0x100u64) != 0 {
+                s1
+            } else {
+                NULL_ID
+            }
+            let v2 = if (pw & 0x10000u64) != 0 {
+                s2
+            } else {
+                NULL_ID
+            }
+            let v3 = if (pw & 0x1000000u64) != 0 {
+                s3
+            } else {
+                NULL_ID
+            }
+            let v4 = if (pw & 0x100000000u64) != 0 {
+                s4
+            } else {
+                NULL_ID
+            }
+            let v5 = if (pw & 0x10000000000u64) != 0 {
+                s5
+            } else {
+                NULL_ID
+            }
+            let v6 = if (pw & 0x1000000000000u64) != 0 {
+                s6
+            } else {
+                NULL_ID
+            }
+            let v7 = if (pw & 0x100000000000000u64) != 0 {
+                s7
+            } else {
+                NULL_ID
+            }
+            list.put_lanes(mut out, simd.from([v0, v1, v2, v3, v4, v5, v6, v7]), 8)
+            j += ps >> 56
+        }
+        row += 8
+    }
+    while row < rows {
+        if present[row] == 0 {
+            list.push(mut out, NULL_ID)
+        } else {
+            list.push(mut out, ids[j])
+            j += 1
+        }
+        row += 1
+    }
 }
 
 // A page of dictionary ids decoded up to `row`, whose body has `size` bytes. No row of a blank
@@ -1690,7 +1681,6 @@ fn decode_id_rows(
                     decoded,
                     matches,
                     null_ok,
-                    use_mask,
                     mut selection,
                     mut kept,
                     materialize,
@@ -1746,21 +1736,10 @@ pub fn page_gather_u32(
     mut out: List[u32],
 ) -> Result[(), Fault] {
     let mut ids = id_cursor(0, width, count)?
-    let mut want = count
-    let dlen = list.len(dictionary)
-    while want > 0 {
-        let n = next_ids(b, mut ids, want, dlen)?
-        if ids.repeated {
-            list.fill(mut out, n, dictionary[int.widen(ids.value)])
-            pass_ids(mut ids, n)
-        } else {
-            let base = list.len(out)
-            take_literals(b, mut ids, n, dlen, mut out)?
-            for i in base .. list.len(out) {
-                out[i] = dictionary[int.widen(out[i])]
-            }
-        }
-        want -= n
+    let base = list.len(out)
+    dense_hybrid(b, mut ids, count, list.len(dictionary), mut out)?
+    for i in base .. list.len(out) {
+        out[i] = dictionary[int.widen(out[i])]
     }
     Ok(())
 }
@@ -2675,7 +2654,6 @@ fn apply_dict_match_ids(
     count: u64,
     decoded: u64,
     dict_match: Bytes,
-    use_mask: bool,
     mut mask: Bytes,
     mut kept: u64,
 ) {
@@ -2705,11 +2683,7 @@ fn apply_dict_match_ids(
                 8,
             ] = simd.pack_saturating((simd.cast(c) : Simd[i32, 4]), (simd.cast(d) : Simd[i32, 4]))
             let indices: Simd[u8, 16] = simd.pack_saturating(lo, hi)
-            let before = if use_mask {
-                (list.lanes(mask, decoded + j) : Simd[u8, 16])
-            } else {
-                ones
-            }
+            let before: Simd[u8, 16] = list.lanes(mask, decoded + j)
             let after = before & simd.swizzle(lookup, indices)
             list.set_lanes(mut mask, decoded + j, after)
             dropped += int.widen(int.count_ones(simd.bitmask(simd.eq(before ^ after, ones))))
@@ -2717,39 +2691,20 @@ fn apply_dict_match_ids(
         }
         kept -= dropped
     }
-    if !use_mask {
-        let mut dropped = 0u64
-        while j < count {
-            let m = dict_match[int.widen(ids[id_base + j])]
-            mask[decoded + j] = m
-            dropped += int.widen(1u8 - m)
-            j += 1
-        }
-        kept -= dropped
-    } else {
-        let ones: Simd[u8, 32] = simd.splat(1u8)
-        while j + 32 <= count {
-            let lanes: Simd[u8, 32] = list.lanes(mask, decoded + j)
-            let mut active = simd.bitmask(simd.eq(lanes, ones))
-            while active != 0u64 {
-                let k: u64 = int.widen(int.trailing_zeros(active))
-                let r = decoded + j + k
-                let m = dict_match[int.widen(ids[id_base + j + k])]
-                mask[r] = m
-                kept -= int.widen(1u8 - m)
-                active &= active - 1
+    let mut dropped = 0u64
+    while j < count {
+        let end = order.min(j + 32, count)
+        if mask_any_in_range(mask, decoded + j, end - j) {
+            for i in j .. end {
+                let before = mask[decoded + i]
+                let after = before & dict_match[int.widen(ids[id_base + i])]
+                mask[decoded + i] = after
+                dropped += int.widen(before ^ after)
             }
-            j += 32
         }
-        while j < count {
-            let r = decoded + j
-            if mask[r] != 0u8 && dict_match[int.widen(ids[id_base + j])] == 0u8 {
-                mask[r] = 0u8
-                kept -= 1
-            }
-            j += 1
-        }
+        j = end
     }
+    kept -= dropped
 }
 
 // The checked decoder has already expanded nullable positions in the output.
