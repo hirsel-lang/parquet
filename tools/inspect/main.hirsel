@@ -283,7 +283,7 @@ fn summary(files: u64, totals: Totals) -> String {
     std.json.finish_builder(take b)
 }
 
-pub fn main(argv: Args, root: Dir, out: Stdout, _tasks: Tasks) -> Result[(), String] {
+pub fn main(argv: Args, root: Dir, out: Stdout) -> Result[(), String] {
     let usage = "inspect [--groups] [--column NAME ...] [--] FILE.parquet ..."
     let mut paths: List[String] = list.new()
     let mut names: List[String] = list.new()

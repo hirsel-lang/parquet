@@ -14,11 +14,14 @@ From the repository root:
 repo=$PWD
 work=$(mktemp -d)
 cd tools/inspect
-hirsel build . --frozen --release -o "$work/inspect"
+hirsel build . --frozen -o "$work/inspect"
 cd "$repo/suite/parquet-testing/data"
 "$work/inspect" alltypes_plain.parquet alltypes_dictionary.parquet
 "$work/inspect" --groups --column string_col --column id alltypes_tiny_pages.parquet
 ```
+
+The inspector runs serially and uses only its arguments, a read-only
+directory and standard output.
 
 Run the executable from the root of your dataset. Supply immutable files
 as relative paths in the desired order. Use `--` before names beginning
@@ -79,7 +82,7 @@ cd "$repo/tools/inspect"
 cp "$repo/suite/parquet-testing/data/alltypes_tiny_pages.parquet" sample.parquet
 samples=()
 for i in {1..8192}; do samples+=(sample.parquet); done
-hirsel prof run . --release --frozen --out "$work/inspect.hprof" -- \
+hirsel prof run . --frozen --out "$work/inspect.hprof" -- \
   --groups "${samples[@]}" > "$work/inspect.jsonl"
 tail -1 "$work/inspect.jsonl"
 hirsel prof summary "$work/inspect.hprof" --work-units 8192:files

@@ -1,7 +1,7 @@
 // Values from DuckDB's parquet_file_metadata and parquet_metadata on the
 // checked-in Apache corpus, including the absence of statistics on old files.
 @test
-pub fn apache_projection_and_summary(suite: Dir, _tasks: Tasks) -> Result[(), String] {
+pub fn apache_projection_and_summary(suite: Dir) -> Result[(), String] {
     let mut totals = zero()
     let names: List[String] = ["alltypes_plain", "alltypes_dictionary"]
     for i in 0u64 .. list.len(names) {
@@ -45,7 +45,7 @@ pub fn apache_projection_and_summary(suite: Dir, _tasks: Tasks) -> Result[(), St
 }
 
 @test
-pub fn apache_indices_and_bounds(suite: Dir, _tasks: Tasks) -> Result[(), String] {
+pub fn apache_indices_and_bounds(suite: Dir) -> Result[(), String] {
     let path = "parquet-testing/data/alltypes_tiny_pages.parquet"
     let (f, n) = metadata(suite, path)?
     let ids = projection(f, ["string_col", "id"])?
@@ -79,7 +79,7 @@ pub fn apache_indices_and_bounds(suite: Dir, _tasks: Tasks) -> Result[(), String
 }
 
 @test
-pub fn discover_unmapped_refuse_bad_projections(suite: Dir, _tasks: Tasks) -> Result[(), String] {
+pub fn discover_unmapped_refuse_bad_projections(suite: Dir) -> Result[(), String] {
     let path = "parquet-testing/data/alltypes_plain.parquet"
     let (f, n) = metadata(suite, path)?
     let mut totals = zero()
@@ -161,6 +161,41 @@ pub fn labels_and_unsorted_data() -> Result[(), String] {
         || count(None, Some(0), 4) != None
         || count(Some(0), Some(5), 4) != None {
         return Error("unknown or invalid counts became known")
+    }
+    Ok(())
+}
+
+@test
+pub fn serial_plan_retains_filter_keys_after_the_query_is_dropped() -> Result[(), String] {
+    let mut w = parquet.writer(
+        [parquet.Column(name: "id", kind: Uint(64), nullable: false)],
+        Uncompressed,
+        4,
+    )
+        ?=> |_| "cannot open writer"
+    for id in 0u64 .. 4 {
+        parquet.push_u64(mut w, id)
+    }
+    let raw = parquet.finish(take w)
+    let f = parquet.open(raw, parquet.limits()) ?=> |e| fault(e)
+    let keys = shared.new(parquet.KeySet(low: 0, words: [10u64]))
+    let query = parquet.Query(
+        columns: Some(["id"]),
+        groups: None,
+        filter: Some(And([In("id", shared.share(keys)), NotNull("id")])),
+    )
+    let p = parquet.plan(f, query) ?=> |e| fault(e)
+    drop(take query)
+    drop(take keys)
+    let batch = parquet.read_group(f, p, 0, raw, [], parquet.limits()) ?=> |e| fault(e)
+    if batch.rows != 2 || list.len(batch.columns) != 1 {
+        return Error("unexpected group size")
+    }
+    let Unsigned(1) = batch.columns[0][0] else {
+        return Error("missing id 1")
+    }
+    let Unsigned(3) = batch.columns[0][1] else {
+        return Error("missing id 3")
     }
     Ok(())
 }
