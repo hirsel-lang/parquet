@@ -4411,6 +4411,20 @@ fn real_bounds(op: u8, t: f64) -> (f64, bool, f64, bool) {
     }
 }
 
+// Keeps the rows whose text spans from `least` to `most` bytes.
+fn keep_spans(starts: List[u64], ends: List[u64], least: u64, most: u64, mut mask: Bytes) noalloc {
+    let rows = order.min(list.len(mask), order.min(list.len(starts), list.len(ends)))
+    let wide = int.saturating_sub(most + 1, least)
+    for r in 0u64 .. rows {
+        let over = int.wrapping_sub(int.wrapping_sub(ends[r], starts[r]), least)
+        mask[r] &= if over < wide {
+            1u8
+        } else {
+            0
+        }
+    }
+}
+
 fn eval_single_term_and(
     term: ColTerm,
     col: ColBuf,
@@ -4788,26 +4802,31 @@ fn eval_single_term_and(
                     },
                 }
             },
-            BufVar(_, offsets, valid, _) if match target {
+            BufVar(_, offsets, _, _) if match target {
                 Octets(v) => list.is_empty(v),
                 Chars(v) => v == "",
                 Missing | Flag(..) | Signed(..) | Unsigned(..) | Real(..) => false,
             } => {
-                let accept_empty = op_matches(op, 0)
-                let accept_nonempty = op_matches(op, 1)
-                for r in 0u64 .. rows {
-                    let span = offsets[from + r + 1] - offsets[from + r]
-                    if mask[r] != 0
-                        && (
-                            (!list.is_empty(valid) && valid[from + r] == 0)
-                                || span < 4
-                                || (span == 4 && !accept_empty)
-                                || (span > 4 && !accept_nonempty)
-                        ) {
-                        mask[r] = 0
-                        kept -= 1
-                    }
+                // A value's span starts with the four bytes of its length. An absent one has none.
+                let least = if op_matches(op, 0) {
+                    4u64
+                } else {
+                    5
                 }
+                let most = if op_matches(op, 1) {
+                    1u64 << 62
+                } else {
+                    4
+                }
+                let before = list.count_byte(mask, 0, rows, 1u8)
+                keep_spans(
+                    list.slice(offsets, from, to),
+                    list.slice(offsets, from + 1, to + 1),
+                    least,
+                    most,
+                    mut mask,
+                )
+                kept -= before - list.count_byte(mask, 0, rows, 1u8)
             },
             parquet.BufDict32(..)
                 | parquet.BufDict64(..)
