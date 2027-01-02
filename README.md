@@ -203,11 +203,13 @@ To execute one query across immutable files, call
   `rows_stats(rows, col)` has the bounds that the footer gives for a projected
   column, and the null count when `rows` is a whole group. A fold that needs no
   more can skip `each_rows`, and then nothing is loaded.
-- `each_value(mut rows, step)` reads the only projected column by its values instead, for
-  a fold that counts them. `step(group, counts)` gets the dictionary once, as
-  a group without rows, with the number of selected rows for each entry and one more
-  number for the nulls. It counts the ids where they are stored, and a filter on that
-  column tests the entries. Values stored outside the dictionary come as rows, with no counts.
+- `each_value(mut rows, step)` reads the projected columns by their values instead, for
+  a fold that counts or adds them up. `step(group, col)` gets the dictionary of each
+  column once, as a group without rows. `value_counts(group)` then has the number of
+  selected rows for each entry and one more number for the nulls, and the `col_agg_*`
+  helpers use those. Without a filter, or with one on the only projected column, which tests
+  the entries, it counts the ids where they are stored. Values stored outside the dictionary
+  come as rows, with no counts.
 - Each `group` has all projected columns together, in projection order, for
   the same rows. `col_cell(group, col, row)` reads one owned cell at a
   physical row, counted from the first one of this `group`.

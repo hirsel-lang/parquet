@@ -874,6 +874,20 @@ fn piece_code(r: u64) -> Option[i64] {
     }
 }
 
+// The one code whose rate is a NaN.
+const NO_RATE: u64 = 13
+
+fn piece_rate(r: u64) -> Option[f64] {
+    let code = piece_code(r)?
+    Some(
+        if code == int.narrow(NO_RATE) {
+            std.float.NAN
+        } else {
+            float.from_int(code)
+        },
+    )
+}
+
 fn piece_flag(r: u64) -> bool {
     r / 50021 % 2 == 1
 }
@@ -1198,7 +1212,12 @@ fn piece_slot(name: String, cell: Cell) -> u64 {
                 n
             }
         },
-        parquet.Unsigned(..) | parquet.Real(..) | parquet.Octets(..) => fail("no such \(name)"),
+        Real(x) => if std.float.is_nan(x) {
+            NO_RATE
+        } else {
+            result.unwrap(float.to_int(x))
+        },
+        parquet.Unsigned(..) | parquet.Octets(..) => fail("no such \(name)"),
     }
 }
 
@@ -1211,6 +1230,10 @@ fn piece_cell(name: String, r: u64) -> Cell {
             None => Missing,
             Some(v) => Signed(v),
         },
+        "rate" => match piece_rate(r) {
+            None => Missing,
+            Some(x) => Real(x),
+        },
         _ => match piece_note(r) {
             None => Missing,
             Some(take s) => Chars(take s),
@@ -1218,70 +1241,142 @@ fn piece_cell(name: String, r: u64) -> Cell {
     }
 }
 
-fn entry_cell(g: ColumnGroup, e: u64) -> Cell {
-    match col_layout(g, 0) {
-        Dict32Layout => Signed(int.widen(col_dict_u32(g, 0)[e])),
-        Dict64Layout => Signed(int.truncate(col_dict_u64(g, 0)[e])),
+fn entry_cell(g: ColumnGroup, c: u64, e: u64) -> Cell {
+    match col_layout(g, c) {
+        Dict32Layout => Signed(int.widen(col_dict_u32(g, c)[e])),
+        Dict64Layout if group_fields(g)[c].name
+            == "rate" => Real(float.from_bits64(col_dict_u64(g, c)[e])),
+        Dict64Layout => Signed(int.truncate(col_dict_u64(g, c)[e])),
         DictVarLayout => {
-            let ends = col_var_offsets(g, 0)
-            let text = list.slice(col_raw_bytes(g, 0), ends[e] + 4, ends[e + 1])
+            let ends = col_var_offsets(g, c)
+            let text = list.slice(col_raw_bytes(g, c), ends[e] + 4, ends[e + 1])
             Chars(string.from(option.unwrap(string.view_utf8(text))))
         },
         BoolLayout | Fixed32Layout | Fixed64Layout | VarLayout => fail("not a dictionary"),
     }
 }
 
-// How many selected rows have each value of the only column, and whether any of them came from a
-// dictionary.
+// A column read by its values: how many selected rows have each, whether any of them came from a
+// dictionary, and what the aggregates make of them.
+type PieceValues: cross {
+    left: Shared[List[u64]],
+    counted: bool,
+    present: u64,
+    strange: u64,
+    sum: i64,
+}
+
+// The sum is that of the numbers, or the bytes of the strings.
+fn add_values(mut all: PieceValues, g: ColumnGroup, c: u64) {
+    match group_fields(g)[c].name {
+        "note" => {
+            let part = col_agg_var(g, c)
+            all.present += part.count
+            all.sum += int.narrow(part.total_bytes)
+        },
+        "rate" => {
+            let part = col_agg_f64(g, c)
+            all.present += part.count
+            all.strange += part.nans
+            all.sum += result.unwrap(float.to_int(part.sum))
+        },
+        _ => {
+            let part = col_agg_i64(g, c)
+            all.present += part.count
+            all.sum += part.sum
+        },
+    }
+}
+
 fn scan_piece_values(
     mut rows: GroupReader[ScanHandle],
     mut _source: ScanSource,
-) -> Result[(Shared[List[u64]], bool), Fault] {
-    let mut name = ""
-    let mut counted = false
-    let mut left = list.filled(PIECE_ROWS + 1, 0u64)
+) -> Result[List[PieceValues], Fault] {
+    let mut all: List[PieceValues] = []
+    let mut lefts: List[List[u64]] = []
     each_value(
         mut rows,
-        scoped fn(g: ColumnGroup, counts: List[u64]) -> Result[(), Fault] {
-            name = clone(group_fields(g)[0].name)
-            if counted {
+        scoped fn(g: ColumnGroup, c: u64) -> Result[(), Fault] {
+            while list.len(all) < list.len(group_fields(g)) {
+                list.push(mut lefts, list.filled(PIECE_ROWS + 1, 0u64))
+                list.push(
+                    mut all,
+                    PieceValues(
+                        left: shared.new([]),
+                        counted: false,
+                        present: 0,
+                        strange: 0,
+                        sum: 0,
+                    ),
+                )
+            }
+            let name = clone(group_fields(g)[c].name)
+            if all[c].counted {
                 return Error(Shape("\(name) goes on after its dictionary"))
             }
-            for r in 0u64 .. group_rows(g) {
-                if group_row_kept(g, r) {
-                    left[piece_slot(name, col_cell(g, 0, r))] += 1
+            add_values(mut all[c], g, c)
+            let counts = value_counts(g)
+            if list.is_empty(counts) {
+                for r in 0u64 .. group_rows(g) {
+                    if group_row_kept(g, r) {
+                        lefts[c][piece_slot(name, col_cell(g, c, r))] += 1
+                    }
                 }
+                return Ok(())
             }
-            if !list.is_empty(counts) {
-                counted = true
-                let entries = list.len(counts) - 1
-                for e in 0u64 .. entries {
-                    left[piece_slot(name, entry_cell(g, e))] += counts[e]
-                }
-                left[PIECE_ROWS] += counts[entries]
+            all[c].counted = true
+            let entries = list.len(counts) - 1
+            for e in 0u64 .. entries {
+                lefts[c][piece_slot(name, entry_cell(g, c, e))] += counts[e]
             }
+            lefts[c][PIECE_ROWS] += counts[entries]
             Ok(())
         },
     )?
-    Ok((shared.new(take left), counted))
+    for c in 0 .. list.len(all) {
+        all[c].left = shared.new(replace(mut lefts[c], []))
+    }
+    Ok(take all)
+}
+
+fn piece_sum(name: String, r: u64) -> i64 {
+    match name {
+        "note" => match piece_note(r) {
+            None => 0,
+            Some(s) => int.narrow(string.byte_len(s)),
+        },
+        "rate" if piece_code(r) == Some(int.narrow(NO_RATE)) => 0,
+        "rate" => option.unwrap_or(piece_code(r), 0),
+        _ => option.unwrap_or(piece_number(name, r), 0),
+    }
 }
 
 @test
 pub fn values_count_the_selected_rows(tasks: Tasks) -> Result[(), String] {
     let data = piece_file()?
+    let queries: List[
+        List[String],
+    ] = [["id"], ["note"], ["code"], ["flag"], ["tier"], ["rate"], ["tier", "note", "id", "rate"]]
     for n in 0u64 .. 12 {
         let (trial, workers) = (n / 2, 1 + n % 2 * 2)
-        for name in ["id", "note", "code", "flag", "tier"] {
+        for names in queries {
             let source = scan_source(data, trial)
             let Query(filter: take filter, ..) = piece_query(trial)
-            let mut left = list.filled(PIECE_ROWS + 1, 0u64)
-            let mut coded = false
+            let width = list.len(names)
+            let mut left: List[List[u64]] = []
+            let mut coded = list.filled(width, false)
+            let mut present = list.filled(width, 0u64)
+            let mut strange = list.filled(width, 0u64)
+            let mut sums = list.filled(width, 0i64)
+            for _ in 0 .. width {
+                list.push(mut left, list.filled(PIECE_ROWS + 1, 0u64))
+            }
             let _ = scan_files(
                 tasks,
                 workers,
                 1,
                 ScanRequest(
-                    query: Query(columns: Some([clone(name)]), groups: None, filter: take filter),
+                    query: Query(columns: Some(clone(names)), groups: None, filter: take filter),
                     by: None,
                     limits: limits(),
                 ),
@@ -1294,32 +1389,51 @@ pub fn values_count_the_selected_rows(tasks: Tasks) -> Result[(), String] {
                 1,
                 scoped fn(
                     _place: ScanPlace,
-                    take part: (Shared[List[u64]], bool),
+                    take parts: List[PieceValues],
                 ) -> Result[Option[Cell], Fault] {
-                    let (counts, counted) = take part
-                    for slot in 0u64 .. PIECE_ROWS + 1 {
-                        left[slot] += counts[slot]
+                    for c in 0 .. list.len(parts) {
+                        for slot in 0u64 .. PIECE_ROWS + 1 {
+                            left[c][slot] += parts[c].left[slot]
+                        }
+                        coded[c] = coded[c] || parts[c].counted
+                        present[c] += parts[c].present
+                        strange[c] += parts[c].strange
+                        sums[c] += parts[c].sum
                     }
-                    coded = coded || counted
                     Ok(None)
                 },
             )
                 ?=> |f| "scan failed: \(reason(f))"
-            if !coded && name != "id" && name != "flag" {
-                return Error("\(name) read by its rows")
-            }
-            for r in 0u64 .. PIECE_ROWS {
-                if piece_selects(trial, r) {
+            for c in 0 .. width {
+                let name = clone(names[c])
+                if !coded[c] && name != "id" && name != "flag" {
+                    return Error("\(name) read by its rows")
+                }
+                for r in 0u64 .. PIECE_ROWS {
+                    if !piece_selects(trial, r) {
+                        continue
+                    }
                     let slot = piece_slot(name, piece_cell(name, r))
-                    if left[slot] == 0 {
+                    if left[c][slot] == 0 {
                         return Error("\(name) lost a row like \(r) in query \(trial)")
                     }
-                    left[slot] -= 1
+                    left[c][slot] -= 1
+                    sums[c] -= piece_sum(name, r)
+                    if slot == PIECE_ROWS {
+                        continue
+                    }
+                    if name == "rate" && slot == NO_RATE {
+                        strange[c] -= 1
+                    }
+                    present[c] -= 1
                 }
-            }
-            for count in left {
-                if count != 0 {
-                    return Error("\(name) has rows too many in query \(trial)")
+                for count in left[c] {
+                    if count != 0 {
+                        return Error("\(name) has rows too many in query \(trial)")
+                    }
+                }
+                if (present[c], strange[c], sums[c]) != (0, 0, 0) {
+                    return Error("\(name) adds up to something else in query \(trial)")
                 }
             }
         }
@@ -1335,6 +1449,7 @@ fn piece_file() -> Result[Shared[Bytes], String] {
             Column(name: "code", kind: Int(32), nullable: true),
             Column(name: "flag", kind: parquet.Bool, nullable: false),
             Column(name: "tier", kind: Int(32), nullable: false),
+            Column(name: "rate", kind: Double, nullable: true),
         ],
         Uncompressed,
         PIECE_ROWS,
@@ -1352,6 +1467,10 @@ fn piece_file() -> Result[Shared[Bytes], String] {
         }
         push_bool(mut w, piece_flag(r))
         push_i64(mut w, int.narrow(piece_tier(r)))
+        match piece_rate(r) {
+            None => push_null(mut w),
+            Some(x) => push_f64(mut w, x),
+        }
     }
     Ok(shared.new(finish(take w)))
 }

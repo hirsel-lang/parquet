@@ -1715,6 +1715,8 @@ fn row_selection(take bits: List[u64], kept: u64) -> Shared[RowSelection] {
 /// One decoded row group (or intra-row-group column morsel) in native columnar
 /// layout with zero-copy access.
 // A column's buffer may hold other rows too: those of the group are `rows` from `starts` on.
+// With `counts` it has no rows, but how many of them have each entry of a dictionary and how many
+// are null.
 pub opaque type ColumnGroup {
     group: u64,
     rows: u64,
@@ -1725,6 +1727,7 @@ pub opaque type ColumnGroup {
     fields: List[Field],
     cols: List[ColBuf],
     starts: List[u64],
+    counts: List[u64],
     empty_bytes: Bytes,
     empty_u32: List[u32],
     empty_u64: List[u64],
@@ -1948,6 +1951,12 @@ pub fn col_dict_entry_count(g: ColumnGroup, col: u64) -> u64 {
             | parquet.BufBool(..)
             | parquet.BufVar(..) => 0u64,
     }
+}
+
+/// How many selected rows have each entry of the dictionary that `each_value` calls its step with,
+/// and then how many are null. Empty for a group of rows.
+pub fn value_counts(g: ColumnGroup) -> View[List[u64]] in g {
+    list.slice(g.counts, 0, list.len(g.counts))
 }
 
 // Adds the ids of whole blocks of eight rows to `counts`, which has fewer than 256 entries, and
@@ -2526,10 +2535,27 @@ pub type VarAgg: cross {
     max_len: u64,
 }
 
-// How often selected rows have each entry of a dictionary, when it is small next to the group.
+// How often selected rows have each entry of a dictionary, when it is small next to the group or
+// they are counted already.
 fn few_entry_counts(g: ColumnGroup, col: u64, mut counts: List[u64]) -> bool {
     let entries = col_dict_entry_count(g, col)
+    if !list.is_empty(g.counts) {
+        list.append(mut counts, list.slice(g.counts, 0, entries))
+        return true
+    }
     entries <= 8192 && entries * 4 <= g.selection.kept && col_dict_counts(g, col, mut counts)
+}
+
+fn entry_word(g: ColumnGroup, col: u64, id: u64) -> u64 {
+    match g.cols[col] {
+        BufDict32(dict, _, _) => int.widen(dict[id]),
+        BufDict64(dict, _, _) => dict[id],
+        BufRaw32(..)
+            | BufRaw64(..)
+            | BufBool(..)
+            | BufVar(..)
+            | BufDictVar(..) => fail("expected a dictionary of numbers"),
+    }
 }
 
 // Aggregates whole numbers. A signed one is extended to 64 bits, and ordered by turning its top
@@ -2556,16 +2582,7 @@ fn whole_agg(g: ColumnGroup, col: u64, signed: bool) -> UintAgg {
             if times == 0 {
                 continue
             }
-            let word: u64 = match g.cols[col] {
-                BufDict32(dict, _, _) => int.widen(dict[id]),
-                BufDict64(dict, _, _) => dict[id],
-                BufRaw32(..)
-                    | BufRaw64(..)
-                    | BufBool(..)
-                    | BufVar(..)
-                    | BufDictVar(..) => fail("expected a dictionary of numbers"),
-            }
-            let x = int.wrapping_sub(word ^ sign, sign)
+            let x = int.wrapping_sub(entry_word(g, col, id) ^ sign, sign)
             count += times
             sum = int.wrapping_add(sum, int.wrapping_mul(x, times))
             least = order.min(least, x ^ flip)
@@ -2622,6 +2639,32 @@ pub fn col_agg_f64(g: ColumnGroup, col: u64) -> FloatAgg {
     let mut sum = 0.0f64
     let mut least = float.from_bits64(0x7ff0000000000000)
     let mut most = -least
+    let as_float = scoped fn(word: u64) -> f64 {
+        if single {
+            float.widen(float.from_bits32(int.truncate(word)))
+        } else {
+            float.from_bits64(word)
+        }
+    }
+    for id in 0 .. int.saturating_sub(list.len(g.counts), 1) {
+        let times = g.counts[id]
+        if times == 0 {
+            continue
+        }
+        count += times
+        let x = as_float(entry_word(g, col, id))
+        if std.float.is_nan(x) {
+            nans += times
+            continue
+        }
+        sum += x * float.from_int(times)
+        if x < least {
+            least = x
+        }
+        if x > most {
+            most = x
+        }
+    }
     let mut words: Inline[u64, 64] = [0; 64]
     let mut from = 0u64
     while from < g.rows {
@@ -3195,6 +3238,7 @@ fn make_column_group(
         fields: take proj_fields,
         cols: take cols,
         starts: list.filled(proj_count, 0),
+        counts: list.new(),
         empty_bytes: list.new(),
         empty_u32: list.new(),
         empty_u64: list.new(),
@@ -3222,6 +3266,7 @@ fn make_column_morsel(
         fields: take fields,
         cols: take cols,
         starts: take starts,
+        counts: list.new(),
         empty_bytes: list.new(),
         empty_u32: list.new(),
         empty_u64: list.new(),

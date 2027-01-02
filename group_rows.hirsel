@@ -452,71 +452,92 @@ fn return_rows[H](mut g: GroupReader[H], take piece: ColumnGroup) {
     }
 }
 
-/// Calls `step` with the values of the only projected column of `g` and how many selected rows
-/// have each, which needs no row of them. Values that the file has in a dictionary come last and
-/// at once: the group then has that dictionary and no rows to read, and the list a count for each
-/// entry and one more for the nulls. The others come as in `each_rows`, with an empty list. So
-/// a value can come more than once.
+/// Calls `step` with a group and the projected column to read in it, for the values of each column
+/// and how many selected rows have them, which needs no row of them. Values that the file has in a
+/// dictionary come last and at once: the group then has that dictionary and no rows to read, and
+/// `value_counts` a count for each entry and one more for the nulls. The `col_agg_*` helpers use
+/// those. The other values come as in `each_rows`. So a value can come more than once.
 pub fn each_value[H](
     mut g: GroupReader[H],
-    step: scoped fn(ColumnGroup, List[u64]) -> Result[(), Fault],
+    step: scoped fn(ColumnGroup, u64) -> Result[(), Fault],
 ) -> Result[(), Fault] {
-    if list.len(g.col_indices) != 1 {
-        return Error(Shape("the values of one column need a query for it alone"))
-    }
-    // A filter on the column itself is for its entries to pass. Any other chooses rows. A part of
+    // A filter on the only column is for its entries to pass. Any other chooses rows. A part of
     // a group does not, since it starts and ends where runs of ids do (`part_rows`).
-    let alone = list.len(g.columns) == 1 && list.is_empty(g.residuals)
-    let mut counts = spare_u64(mut g.zr, RUN_ROWS)
-    if alone {
-        g.columns[0].part.tally = Some(replace(mut counts, list.new()))
+    let width = list.len(g.col_indices)
+    let alone = list.len(g.columns) == width
+        && list.is_empty(g.residuals)
+        && (width == 1 || list.is_empty(g.filters))
+    let mut tallies: List[List[u64]] = list.with_capacity(width)
+    for c in 0 .. width {
+        let counts = spare_u64(mut g.zr, RUN_ROWS)
+        if alone {
+            g.columns[c].part.tally = Some(take counts)
+        } else {
+            list.push(mut tallies, take counts)
+        }
     }
-    let mut coded = 0u64
+    let mut coded = list.filled(width, 0u64)
     loop {
         let Some(take piece) = next_rows(mut g)? else {
             break
         }
         let mut done: Result[(), Fault] = Ok(())
-        if !g.columns[0].part.coded {
-            done = step(piece, [])
-        } else if !alone {
-            if list.is_empty(counts) {
-                list.fill(mut counts, col_dict_entry_count(piece, 0), 0u64)
+        for c in 0 .. width {
+            if !g.columns[c].part.coded {
+                done = step(piece, c)
+                if result.is_err(done) {
+                    break
+                }
+            } else if !alone {
+                if list.is_empty(tallies[c]) {
+                    list.fill(mut tallies[c], col_dict_entry_count(piece, c), 0u64)
+                }
+                add_dict_counts(piece, c, mut tallies[c])
+                coded[c] += piece.selection.kept
             }
-            add_dict_counts(piece, 0, mut counts)
-            coded += piece.selection.kept
         }
         return_rows(mut g, take piece)
         done?
     }
-    if alone {
-        counts = option.unwrap(replace(mut g.columns[0].part.tally, None))
-        drop_entries(g.columns[0], mut counts)
-    } else {
-        for count in counts {
-            coded -= count
+    let mut cols: List[ColBuf] = list.with_capacity(width)
+    for c in 0 .. width {
+        if alone {
+            let mut counts = option.unwrap(replace(mut g.columns[c].part.tally, None))
+            drop_entries(g.columns[c], mut counts)
+            list.push(mut tallies, take counts)
+        } else {
+            let mut nulls = coded[c]
+            for count in tallies[c] {
+                nulls -= count
+            }
+            list.push(mut tallies[c], nulls)
         }
-        list.push(mut counts, coded)
+        if any_count(tallies[c]) {
+            g.columns[c].part.coded = true
+        }
+        let kind = g.columns[c].kind
+        list.push(mut cols, take_run(mut g.columns[c].part, kind, mut g.zr))
     }
+    let mut piece = make_column_morsel(
+        g.index,
+        0,
+        true,
+        true,
+        replace(mut g.col_indices, list.new()),
+        replace(mut g.fields, list.new()),
+        take cols,
+        list.filled(width, 0),
+        row_selection([], 0),
+    )
     let mut done: Result[(), Fault] = Ok(())
-    if any_count(counts) {
-        g.columns[0].part.coded = true
-        let kind = g.columns[0].kind
-        let piece = make_column_morsel(
-            g.index,
-            0,
-            true,
-            true,
-            replace(mut g.col_indices, list.new()),
-            replace(mut g.fields, list.new()),
-            [take_run(mut g.columns[0].part, kind, mut g.zr)],
-            [0],
-            row_selection([], 0),
-        )
-        done = step(piece, counts)
-        return_rows(mut g, take piece)
+    for c in 0 .. width {
+        piece.counts = replace(mut tallies[c], list.new())
+        if result.is_ok(done) && any_count(piece.counts) {
+            done = step(piece, c)
+        }
+        keep_u64(mut g.zr, replace(mut piece.counts, list.new()))
     }
-    keep_u64(mut g.zr, take counts)
+    return_rows(mut g, take piece)
     done
 }
 
