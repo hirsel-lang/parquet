@@ -403,6 +403,11 @@ fn let_go(mut zr: DecodeReuse, take xs: Bytes) {
     shed(mut zr, zr.most_held)
 }
 
+// The room a page of `plain` bytes decompresses in: Snappy's input lies right behind it.
+fn page_room(plain: u64) -> u64 noalloc {
+    plain + plain / 512 + 1024
+}
+
 // Decompresses a page of `plain` bytes to the start of `page`. What was there before stays
 // behind it, so that a column's pages do not each fill the buffer again.
 fn load_page(
@@ -412,8 +417,7 @@ fn load_page(
     mut page: Bytes,
     mut zr: DecodeReuse,
 ) -> Result[(), Fault] {
-    // Snappy decodes with the rest of its input right behind the page.
-    let want = plain + plain / 1024 + 256
+    let want = page_room(plain)
     if list.capacity(page) < want {
         keep_bytes(mut zr, replace(mut page, list.new()))
         page = used_bytes(mut zr, want)
@@ -2061,9 +2065,19 @@ fn parse_var_rows(
     Ok(at)
 }
 
-// Decompresses a PLAIN page onto the end of its column's `data`, where its values stay. Levels
-// at the head of the body are overwritten by moving the values down. Returns how many values
-// are set. `by_row` asks for one offset per row instead of one per set value.
+// Where the values of a text column end. Its data may go on with bytes of no meaning, left
+// there so that the next page does not fill them again.
+fn values_end(offsets: List[u64]) -> u64 noalloc {
+    if list.is_empty(offsets) {
+        0
+    } else {
+        offsets[list.len(offsets) - 1]
+    }
+}
+
+// Decompresses a PLAIN page behind the values in its column's `data`, where its own stay.
+// Levels at the head of the body are overwritten by moving the values down. Returns how many
+// values are set. `by_row` asks for one offset per row instead of one per set value.
 fn append_var_page(
     codec: u64,
     stored: Bytes,
@@ -2078,9 +2092,15 @@ fn append_var_page(
     mut offsets: List[u64],
     mut zr: DecodeReuse,
 ) -> Result[u64, Fault] {
-    let base = list.len(data)
-    decompress_into(codec, stored, plain, mut data, mut zr)?
-    let end = list.len(data)
+    let base = values_end(offsets)
+    let end = if codec == 1 && !list.is_empty(stored) {
+        check_snappy(stored, plain)?
+        snappy.decode_over(stored, plain, mut data, base) ?=> |e| snappy_fault(e)
+    } else {
+        list.truncate(mut data, base)
+        decompress_into(codec, stored, plain, mut data, mut zr)?
+        list.len(data)
+    }
     let (
         lead,
         set,
@@ -2097,32 +2117,38 @@ fn append_var_page(
     if start > base {
         list.copy_within(mut data, start, base, stop - start)
     }
-    list.truncate(mut data, base + (stop - start))
     Ok(set)
 }
 
-// Makes room in a column's `data` for a page of `plain` bytes and, at that page's bytes per
-// row, for the rows after it. What the rest of the chunk can hold bounds the guess. A new
-// buffer gets an eighth more, so that it also fits the like-sized columns of later groups.
+// Makes room in a column's `data` behind its `held` bytes of values for a page of `plain`
+// bytes and, at that page's bytes per row, for the rows after it. What the rest of the chunk
+// can hold bounds the guess. A new buffer gets an eighth more, so that it also fits the
+// like-sized columns of later groups.
 fn reserve_var_data(
     mut zr: DecodeReuse,
     mut data: Bytes,
+    held: u64,
     plain: u64,
     values: u64,
     rows_left: u64,
     most: u64,
 ) {
-    let held = list.len(data)
-    if list.capacity(data) - held >= plain {
+    let room = page_room(plain)
+    if list.capacity(data) - held >= room {
         return
     }
     let per_row = plain / order.max(values, 1u64) + 1
-    let want = held + plain + order.min(per_row * (rows_left - values), most)
-    let mut grown = spare_bytes(mut zr, want)
+    let want = held + room + order.min(per_row * (rows_left - values), most)
+    let mut grown = used_bytes(mut zr, want)
     if list.capacity(grown) < want {
         list.reserve(mut grown, want + want / 8)
     }
-    list.append(mut grown, data)
+    if list.len(grown) < held {
+        list.clear(mut grown)
+        list.append(mut grown, list.slice(data, 0, held))
+    } else {
+        list.copy_from_slice(mut grown, 0, list.slice(data, 0, held))
+    }
     keep_bytes(mut zr, replace(mut data, take grown))
 }
 
@@ -3160,6 +3186,7 @@ fn take_run(mut part: ColumnPart, kind: Kind, mut zr: DecodeReuse) -> ColBuf {
     }
     if kind == Text || kind == Blob {
         if part.coded {
+            list.truncate(mut part.dict_data, values_end(part.dict_offsets))
             return BufDictVar(
                 replace(mut part.dict_data, list.new()),
                 replace(mut part.dict_offsets, list.new()),
@@ -3170,6 +3197,7 @@ fn take_run(mut part: ColumnPart, kind: Kind, mut zr: DecodeReuse) -> ColBuf {
         if list.len(part.offsets) == 0 {
             list.push(mut part.offsets, 0u64)
         }
+        list.truncate(mut part.raw, values_end(part.offsets))
         return BufVar(
             replace(mut part.raw, list.new()),
             replace(mut part.offsets, list.new()),
@@ -3270,6 +3298,17 @@ fn run_room(part: ColumnPart, rows: u64, values: u64) -> u64 {
     } else {
         rows
     }
+}
+
+// The rows that a run may still take once it is at `decoded` and has a page of `values` there,
+// if its other pages have as many.
+fn run_left(part: ColumnPart, rows: u64, decoded: u64, values: u64) -> u64 {
+    let left = rows - decoded
+    if !part.splits || values == 0 {
+        return left
+    }
+    let most = part.run + RUN_ROWS - decoded
+    order.min(left, (most + values - 1) / values * values)
 }
 
 fn expand_float16(
@@ -4326,7 +4365,6 @@ fn decode_chunk_var(
                 )?
                 if info.codec != 0 {
                     dict_data = replace(mut page_buf, list.new())
-                    list.truncate(mut dict_data, used)
                 } else {
                     list.append(mut dict_data, list.slice(body, 0, used))
                 }
@@ -4381,7 +4419,8 @@ fn decode_chunk_var(
                     if field.nullable {
                         append_absent(mut valid, decoded - part.run, h.values)
                     }
-                    list.fill(mut plain_offsets, h.values, list.len(plain_data))
+                    let stop = values_end(plain_offsets)
+                    list.fill(mut plain_offsets, h.values, stop)
                     decoded += h.values
                     continue
                 }
@@ -4398,8 +4437,11 @@ fn decode_chunk_var(
                         0u64
                     },
                 )
-                // Whether the page keeps only the rows the mask selects.
-                let by_mask = use_mask && (!part.coded || !has_preds)
+                // Whether the page keeps only the rows the mask selects. With half of them or
+                // more, all stay where they are decompressed.
+                let by_mask = use_mask
+                    && (!part.coded || !has_preds)
+                    && list.count_byte(mask, decoded, decoded + h.values, 1u8) * 2 < h.values
                 let most = order.min(budget, (end - at + rest) * 32)
                 if h.encoding == 0 && !part.coded && list.len(plain_offsets) == 0 {
                     plain_offsets = spare_u64(mut zr, run_room(part, rows, h.values) + 1)
@@ -4412,9 +4454,10 @@ fn decode_chunk_var(
                         reserve_var_data(
                             mut zr,
                             mut dict_data,
+                            values_end(dict_offsets),
                             data_plain,
                             h.values,
-                            run_room(part, rows - decoded, h.values),
+                            run_left(part, rows, decoded, h.values),
                             most,
                         )
                         let set = append_var_page(
@@ -4439,9 +4482,10 @@ fn decode_chunk_var(
                         reserve_var_data(
                             mut zr,
                             mut plain_data,
+                            values_end(plain_offsets),
                             data_plain,
                             h.values,
-                            run_room(part, rows - decoded, h.values),
+                            run_left(part, rows, decoded, h.values),
                             most,
                         )
                         append_var_page(
@@ -4522,6 +4566,7 @@ fn decode_chunk_var(
                                 return Error(Truncated)
                             }
                             if by_mask {
+                                list.truncate(mut dict_data, values_end(dict_offsets))
                                 let first_hi = if is_text {
                                     first_non_ascii(body, start, bend)
                                 } else {
@@ -4595,11 +4640,13 @@ fn decode_chunk_var(
                                 reserve_var_data(
                                     mut zr,
                                     mut dict_data,
+                                    values_end(dict_offsets),
                                     bend - start,
                                     h.values,
-                                    run_room(part, rows - decoded, h.values),
+                                    run_left(part, rows, decoded, h.values),
                                     most,
                                 )
+                                list.truncate(mut dict_data, values_end(dict_offsets))
                                 parse_var_entries(
                                     body,
                                     start,
@@ -4631,7 +4678,8 @@ fn decode_chunk_var(
                     if field.nullable {
                         append_validity(mut valid, decoded - part.run, h.values, present)
                     }
-                    if use_mask {
+                    if by_mask {
+                        list.truncate(mut plain_data, values_end(plain_offsets))
                         let first_hi = if is_text {
                             first_non_ascii(body, start, bend)
                         } else {
@@ -4689,12 +4737,14 @@ fn decode_chunk_var(
                         reserve_var_data(
                             mut zr,
                             mut plain_data,
+                            values_end(plain_offsets),
                             bend - start,
                             h.values,
-                            run_room(part, rows - decoded, h.values),
+                            run_left(part, rows, decoded, h.values),
                             most,
                         )
-                        let base_data = list.len(plain_data)
+                        let base_data = values_end(plain_offsets)
+                        list.truncate(mut plain_data, base_data)
                         let stop = if set == h.values {
                             parse_var_offsets(
                                 body,
