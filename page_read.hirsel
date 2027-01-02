@@ -1459,6 +1459,45 @@ fn dense_hybrid(
     Ok(())
 }
 
+// Deselects the rows from `decoded` on whose value does not match. A filter column is mostly long
+// runs of one value, so each is tested once, and written out only to `materialize` the ids.
+fn filter_runs(
+    b: Bytes,
+    mut ids: IdCursor,
+    count: u64,
+    dlen: u64,
+    decoded: u64,
+    matches: Bytes,
+    mut selection: Bytes,
+    mut kept: u64,
+    materialize: bool,
+    mut out: List[u32],
+) -> Result[(), Fault] {
+    let end = decoded + count
+    let mut row = decoded
+    while row < end {
+        let n = next_ids(b, mut ids, end - row, dlen)?
+        if ids.repeated {
+            if matches[int.widen(ids.value)] == 0 {
+                zero_mask_range(mut selection, mut kept, row, n)
+            }
+            if materialize {
+                list.fill(mut out, n, ids.value)
+            }
+            pass_ids(mut ids, n)
+        } else {
+            let base = list.len(out)
+            take_literals(b, mut ids, n, dlen, mut out)?
+            apply_dict_match_ids(out, base, n, row, matches, mut selection, mut kept)
+            if !materialize {
+                list.truncate(mut out, base)
+            }
+        }
+        row += n
+    }
+    Ok(())
+}
+
 fn consume_hybrid(
     b: Bytes,
     mut ids: IdCursor,
@@ -1477,22 +1516,26 @@ fn consume_hybrid(
     if !materialize && !filter && null_ok {
         return skip_ids(b, mut ids, count, dlen)
     }
-    if materialize && list.is_empty(present) {
-        let base = list.len(out)
-        dense_hybrid(b, mut ids, count, dlen, mut out)?
-        if filter {
-            apply_dict_match_ids(out, base, count, decoded, matches, mut selection, mut kept)
+    if list.is_empty(present) {
+        return if filter {
+            filter_runs(
+                b,
+                mut ids,
+                count,
+                dlen,
+                decoded,
+                matches,
+                mut selection,
+                mut kept,
+                materialize,
+                mut out,
+            )
+        } else {
+            dense_hybrid(b, mut ids, count, dlen, mut out)
         }
-        return Ok(())
     }
     let mut found: List[u32] = list.new()
     dense_hybrid(b, mut ids, count, dlen, mut found)?
-    if list.is_empty(present) {
-        if filter {
-            apply_dict_match_ids(found, 0, count, decoded, matches, mut selection, mut kept)
-        }
-        return Ok(())
-    }
     if materialize {
         spread_ids(found, present, mut out)
     }
