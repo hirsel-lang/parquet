@@ -422,20 +422,117 @@ pub fn each_rows[H](
             return Ok(())
         }
         let done = step(piece)
-        let ColumnGroup(
-            cols: take cols,
-            fields: take fields,
-            col_indices: take col_indices,
-            ..,
-        ) = take piece
-        g.fields = take fields
-        g.col_indices = take col_indices
-        let mut c = 0u64
-        for take col in cols {
-            restore_run(mut g.columns[c].part, take col)
-            c += 1
-        }
+        return_rows(mut g, take piece)
         done?
+    }
+}
+
+fn return_rows[H](mut g: GroupReader[H], take piece: ColumnGroup) {
+    let ColumnGroup(
+        cols: take cols,
+        fields: take fields,
+        col_indices: take col_indices,
+        ..,
+    ) = take piece
+    g.fields = take fields
+    g.col_indices = take col_indices
+    let mut c = 0u64
+    for take col in cols {
+        restore_run(mut g.columns[c].part, take col)
+        c += 1
+    }
+}
+
+/// Calls `step` with the values of the only projected column of `g` and how many selected rows
+/// have each, which needs no row of them. Values that the file has in a dictionary come last and
+/// at once: the group then has that dictionary and no rows to read, and the list a count for each
+/// entry and one more for the nulls. The others come as in `each_rows`, with an empty list. So
+/// a value can come more than once.
+pub fn each_value[H](
+    mut g: GroupReader[H],
+    step: scoped fn(ColumnGroup, List[u64]) -> Result[(), Fault],
+) -> Result[(), Fault] {
+    if list.len(g.col_indices) != 1 {
+        return Error(Shape("the values of one column need a query for it alone"))
+    }
+    // A filter on the column itself is for its entries to pass. Any other chooses rows.
+    let alone = list.len(g.columns) == 1 && list.is_empty(g.residuals)
+    let mut counts = spare_u64(mut g.zr, RUN_ROWS)
+    if alone {
+        g.columns[0].part.tally = Some(replace(mut counts, list.new()))
+    }
+    let mut coded = 0u64
+    loop {
+        let Some(take piece) = next_rows(mut g)? else {
+            break
+        }
+        let mut done: Result[(), Fault] = Ok(())
+        if !g.columns[0].part.coded {
+            done = step(piece, [])
+        } else if !alone {
+            if list.is_empty(counts) {
+                list.fill(mut counts, col_dict_entry_count(piece, 0), 0u64)
+            }
+            add_dict_counts(piece, 0, mut counts)
+            coded += piece.selection.kept
+        }
+        return_rows(mut g, take piece)
+        done?
+    }
+    if alone {
+        counts = option.unwrap(replace(mut g.columns[0].part.tally, None))
+        drop_entries(g.columns[0], mut counts)
+    } else {
+        for count in counts {
+            coded -= count
+        }
+        list.push(mut counts, coded)
+    }
+    let mut done: Result[(), Fault] = Ok(())
+    if any_count(counts) {
+        g.columns[0].part.coded = true
+        let kind = g.columns[0].kind
+        let piece = make_column_morsel(
+            g.index,
+            0,
+            true,
+            true,
+            replace(mut g.col_indices, list.new()),
+            replace(mut g.fields, list.new()),
+            [take_run(mut g.columns[0].part, kind, mut g.zr)],
+            [0],
+            row_selection([], 0),
+        )
+        done = step(piece, counts)
+        return_rows(mut g, take piece)
+    }
+    keep_u64(mut g.zr, take counts)
+    done
+}
+
+fn any_count(counts: List[u64]) -> bool {
+    for count in counts {
+        if count > 0 {
+            return true
+        }
+    }
+    false
+}
+
+// Takes the entries that the terms of their column refuse out of `counts`.
+fn drop_entries(column: RunColumn, mut counts: List[u64]) {
+    if list.is_empty(column.terms) || list.is_empty(counts) {
+        return
+    }
+    let matches = view column.part.dict_match
+    let entries = list.len(matches)
+    for e in 0 .. entries {
+        if matches[e] == 0 {
+            counts[e] = 0
+        }
+    }
+    if !terms_allow_null(column.terms) {
+        counts[entries] = 0
     }
 }
 

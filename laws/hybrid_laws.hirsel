@@ -222,6 +222,50 @@ fn agree(b: Bytes, width: u32, want: List[u32], what: String) -> Result[(), Stri
     Ok(())
 }
 
+fn entry_counts(ids: List[u32], size: u64) -> List[u64] {
+    let mut counts = list.filled(size, 0u64)
+    for id in ids {
+        counts[int.widen(id)] += 1
+    }
+    counts
+}
+
+// Counting refuses what reading does, and agrees with the ids otherwise.
+fn counted_entries(b: Bytes, width: u64, want: List[u32], top: u64) -> Result[(), String] {
+    for size in [top, top + 1] {
+        let mut ids = id_cursor(0, width, list.len(want)) ?=> |_| "a valid width"
+        let mut counts = list.filled(size, 0u64)
+        let counted = count_ids(b, mut ids, list.len(want), size, mut counts)
+        if result.is_ok(counted) != (size > top) {
+            return Error("id \(top) counted in \(size) entries of width \(width)")
+        }
+        if size > top && counts != entry_counts(want, size) {
+            return Error("ids of width \(width) miscounted")
+        }
+    }
+    Ok(())
+}
+
+// The second packed run is there for the first: eight ids are only counted at once where enough
+// bytes follow them.
+@test
+pub fn ids_of_every_width_count_by_entry() -> Result[(), String] {
+    for width in 1u64 .. 33 {
+        let top = order.min((1u64 << width) - 1, 140000)
+        let mut values: List[u32] = []
+        for k in 0u64 .. 800 {
+            list.push(mut values, int.narrow((top + k * k * 7919) % (top + 1)))
+        }
+        let most: u32 = int.narrow(top)
+        let runs: List[
+            SpecRun,
+        ] = [Repeat(most, 70), Packed(clone(values)), Repeat(1, 9), Packed(take values)]
+        let (b, ids) = spec_encode(runs, width)
+        counted_entries(b, width, ids, top)?
+    }
+    Ok(())
+}
+
 // A dictionary one entry longer than the largest id reads; one without that entry is refused,
 // and so is a repeat of no rows.
 fn within_entries(b: Bytes, width: u32, want: List[u32]) -> Result[(), String] {
@@ -243,6 +287,9 @@ fn within_entries(b: Bytes, width: u32, want: List[u32]) -> Result[(), String] {
             },
             Error(_) => {},
         }
+    }
+    if top < 4096 {
+        counted_entries(b, int.widen(width), want, top)?
     }
     let mut empty: Bytes = list.filled(1 + (int.widen(width) + 7) / 8, 0u8)
     list.append(mut empty, b)
@@ -415,6 +462,7 @@ fn short_page_refused(body: Bytes, count: u64) -> Result[(), String] {
     let mut none: List[u64] = list.new()
     let mut kept = 0u64
     let mut got: List[u32] = list.new()
+    let mut no_tally: Option[List[u64]] = None
     let end = decode_id_rows(
         body,
         mut open,
@@ -429,9 +477,63 @@ fn short_page_refused(body: Bytes, count: u64) -> Result[(), String] {
         mut kept,
         true,
         mut got,
+        mut no_tally,
     )
     if result.is_ok(end) {
         return Error("a page reads past its end")
+    }
+    Ok(())
+}
+
+// Counts a page in pieces of `most` rows, and its nulls.
+fn counts_agree(
+    body: Bytes,
+    count: u64,
+    present: Bytes,
+    most: u64,
+    want: List[u32],
+) -> Result[(), String] {
+    let ids = page_ids(body, 0, count) ?=> |_| "a valid page refused"
+    let rows = list.len(want)
+    let size = list.len(body)
+    let mut open = Some(IdPage(size, blank: false, row: 0, rows, ids: take ids))
+    let mut tally: Option[List[u64]] = Some([])
+    let mut bits: List[u64] = []
+    let mut kept = rows
+    let mut got: List[u32] = []
+    let mut at = 0u64
+    while option.is_some(open) {
+        at += decode_id_rows(
+            body,
+            mut open,
+            most,
+            256,
+            present,
+            at,
+            [],
+            true,
+            false,
+            mut bits,
+            mut kept,
+            true,
+            mut got,
+            mut tally,
+        )
+            ?=> |_| "a valid piece refused"
+    }
+    let mut entries: List[u32] = []
+    for id in want {
+        list.push(
+            mut entries,
+            if id == NULL_ID {
+                256
+            } else {
+                id
+            },
+        )
+    }
+    if at != rows || tally != Some(entry_counts(entries, 257)) {
+        return Error("pieces of \(most) rows miscounted")
     }
     Ok(())
 }
@@ -458,6 +560,7 @@ fn pieces_agree(body: Bytes, count: u64, present: Bytes, want: List[u32]) -> Res
                 ids: take ids,
             ))
             let mut got: List[u32] = list.new()
+            let mut no_tally: Option[List[u64]] = None
             while option.is_some(open) {
                 let at = list.len(got)
                 let _ = decode_id_rows(
@@ -474,11 +577,15 @@ fn pieces_agree(body: Bytes, count: u64, present: Bytes, want: List[u32]) -> Res
                     mut kept,
                     true,
                     mut got,
+                    mut no_tally,
                 )
                     ?=> |_| "a valid piece refused"
             }
             if list.len(got) != rows {
                 return Error("pieces of \(most) rows decode \(list.len(got)) of \(rows)")
+            }
+            if !masked {
+                counts_agree(body, count, present, most, want)?
             }
             for r in 0u64 .. rows {
                 if (!masked || sel[r] == 1) && got[r] != want[r] {

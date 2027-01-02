@@ -1026,19 +1026,7 @@ fn scan_pieces(mut rows: GroupReader[ScanHandle], mut source: ScanSource) -> Res
                 }
                 let fields = group_fields(g)
                 for c in 0u64 .. list.len(fields) {
-                    let want = match fields[c].name {
-                        "id" => Signed(int.narrow(next)),
-                        "flag" => Flag(piece_flag(next)),
-                        "tier" => Signed(int.narrow(piece_tier(next))),
-                        "code" => match piece_code(next) {
-                            None => Missing,
-                            Some(v) => Signed(v),
-                        },
-                        _ => match piece_note(next) {
-                            None => Missing,
-                            Some(take s) => Chars(take s),
-                        },
-                    }
+                    let want = piece_cell(fields[c].name, next)
                     if !same_cell(col_cell(g, c, i), want) {
                         return Error(Shape("row \(next) of \(fields[c].name) in query \(trial)"))
                     }
@@ -1065,32 +1053,7 @@ fn scan_pieces(mut rows: GroupReader[ScanHandle], mut source: ScanSource) -> Res
 // notes change from dictionary ids to plain values inside the chunk.
 @test
 pub fn group_pieces_hold_the_selected_rows_in_order(tasks: Tasks) -> Result[(), String] {
-    let mut w = writer(
-        [
-            Column(name: "id", kind: Int(64), nullable: false),
-            Column(name: "note", kind: Text, nullable: true),
-            Column(name: "code", kind: Int(32), nullable: true),
-            Column(name: "flag", kind: parquet.Bool, nullable: false),
-            Column(name: "tier", kind: Int(32), nullable: false),
-        ],
-        Uncompressed,
-        PIECE_ROWS,
-    )
-        ?=> |_| "writer"
-    for r in 0u64 .. PIECE_ROWS {
-        push_i64(mut w, int.narrow(r))
-        match piece_note(r) {
-            None => push_null(mut w),
-            Some(s) => push_text(mut w, s),
-        }
-        match piece_code(r) {
-            None => push_null(mut w),
-            Some(v) => push_i64(mut w, v),
-        }
-        push_bool(mut w, piece_flag(r))
-        push_i64(mut w, int.narrow(piece_tier(r)))
-    }
-    let data = shared.new(finish(take w))
+    let data = piece_file()?
     for trial in 0u64 .. 6 {
         let source = scan_source(data, trial)
         let _ = scan_files_parallel(
@@ -1116,6 +1079,181 @@ pub fn group_pieces_hold_the_selected_rows_in_order(tasks: Tasks) -> Result[(), 
             ?=> |f| "scan failed: \(reason(f))"
     }
     Ok(())
+}
+
+// A number for each value of a column, and one for its nulls.
+fn piece_slot(name: String, cell: Cell) -> u64 {
+    match cell {
+        Missing => PIECE_ROWS,
+        Flag(x) => if x {
+            1
+        } else {
+            0
+        },
+        Signed(v) => int.narrow(v),
+        Chars(s) => {
+            let own = string.starts_with(s, "a")
+            let digits = string.as_bytes(s)
+            let mut n = 0u64
+            for i in (
+                if own {
+                    18u64
+                } else {
+                    5
+                }
+            )
+                .. list.len(digits) {
+                n = n * 10 + int.widen(digits[i]) - 48
+            }
+            if own {
+                n / 31
+            } else {
+                n
+            }
+        },
+        parquet.Unsigned(..) | parquet.Real(..) | parquet.Octets(..) => fail("no such \(name)"),
+    }
+}
+
+fn piece_cell(name: String, r: u64) -> Cell {
+    match name {
+        "id" => Signed(int.narrow(r)),
+        "flag" => Flag(piece_flag(r)),
+        "tier" => Signed(int.narrow(piece_tier(r))),
+        "code" => match piece_code(r) {
+            None => Missing,
+            Some(v) => Signed(v),
+        },
+        _ => match piece_note(r) {
+            None => Missing,
+            Some(take s) => Chars(take s),
+        },
+    }
+}
+
+fn entry_cell(g: ColumnGroup, e: u64) -> Cell {
+    match col_layout(g, 0) {
+        Dict32Layout => Signed(int.widen(col_dict_u32(g, 0)[e])),
+        Dict64Layout => Signed(int.truncate(col_dict_u64(g, 0)[e])),
+        DictVarLayout => {
+            let ends = col_var_offsets(g, 0)
+            let text = list.slice(col_raw_bytes(g, 0), ends[e] + 4, ends[e + 1])
+            Chars(string.from(option.unwrap(string.view_utf8(text))))
+        },
+        BoolLayout | Fixed32Layout | Fixed64Layout | VarLayout => fail("not a dictionary"),
+    }
+}
+
+// Counts the values of the only column against the selected rows. Returns whether any of them
+// came from a dictionary.
+fn scan_piece_values(
+    mut rows: GroupReader[ScanHandle],
+    mut source: ScanSource,
+) -> Result[bool, Fault] {
+    let trial = source.arg
+    let mut name = ""
+    let mut counted = false
+    let mut left = list.filled(PIECE_ROWS + 1, 0u64)
+    each_value(
+        mut rows,
+        scoped fn(g: ColumnGroup, counts: List[u64]) -> Result[(), Fault] {
+            name = clone(group_fields(g)[0].name)
+            if counted {
+                return Error(Shape("\(name) goes on after its dictionary"))
+            }
+            for r in 0u64 .. group_rows(g) {
+                if group_row_kept(g, r) {
+                    left[piece_slot(name, col_cell(g, 0, r))] += 1
+                }
+            }
+            if !list.is_empty(counts) {
+                counted = true
+                let entries = list.len(counts) - 1
+                for e in 0u64 .. entries {
+                    left[piece_slot(name, entry_cell(g, e))] += counts[e]
+                }
+                left[PIECE_ROWS] += counts[entries]
+            }
+            Ok(())
+        },
+    )?
+    for r in 0u64 .. PIECE_ROWS {
+        if piece_selects(trial, r) {
+            let slot = piece_slot(name, piece_cell(name, r))
+            if left[slot] == 0 {
+                return Error(Shape("\(name) lost a row like \(r) in query \(trial)"))
+            }
+            left[slot] -= 1
+        }
+    }
+    for n in left {
+        if n != 0 {
+            return Error(Shape("\(name) has rows too many in query \(trial)"))
+        }
+    }
+    Ok(counted)
+}
+
+@test
+pub fn values_count_the_selected_rows(tasks: Tasks) -> Result[(), String] {
+    let data = piece_file()?
+    for trial in 0u64 .. 6 {
+        for name in ["id", "note", "code", "flag", "tier"] {
+            let source = scan_source(data, trial)
+            let Query(filter: take filter, ..) = piece_query(trial)
+            let _ = scan_files_parallel(
+                tasks,
+                1,
+                1,
+                Query(columns: Some([clone(name)]), groups: None, filter: take filter),
+                limits(),
+                scoped fn() -> ScanSource {
+                    clone(source)
+                },
+                open_scan_source,
+                load_scan_source,
+                scan_piece_values,
+                scoped fn(_i: u64, _j: u64, take counted: bool) -> Result[(), Fault] {
+                    if counted || name == "id" || name == "flag" {
+                        Ok(())
+                    } else {
+                        Error(Shape("\(name) read by its rows"))
+                    }
+                },
+            )
+                ?=> |f| "scan failed: \(reason(f))"
+        }
+    }
+    Ok(())
+}
+
+fn piece_file() -> Result[Shared[Bytes], String] {
+    let mut w = writer(
+        [
+            Column(name: "id", kind: Int(64), nullable: false),
+            Column(name: "note", kind: Text, nullable: true),
+            Column(name: "code", kind: Int(32), nullable: true),
+            Column(name: "flag", kind: parquet.Bool, nullable: false),
+            Column(name: "tier", kind: Int(32), nullable: false),
+        ],
+        Uncompressed,
+        PIECE_ROWS,
+    )
+        ?=> |_| "writer"
+    for r in 0u64 .. PIECE_ROWS {
+        push_i64(mut w, int.narrow(r))
+        match piece_note(r) {
+            None => push_null(mut w),
+            Some(s) => push_text(mut w, s),
+        }
+        match piece_code(r) {
+            None => push_null(mut w),
+            Some(v) => push_i64(mut w, v),
+        }
+        push_bool(mut w, piece_flag(r))
+        push_i64(mut w, int.narrow(piece_tier(r)))
+    }
+    Ok(shared.new(finish(take w)))
 }
 
 const TOP_GROUPS: u64 = 8

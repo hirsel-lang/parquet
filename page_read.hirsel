@@ -1407,6 +1407,124 @@ fn dense_hybrid(
     Ok(())
 }
 
+// Adds runs to `counts` for as long as a whole one fits in `most` rows and the bytes it is read
+// from are all there. Returns how many rows they have.
+fn count_runs(
+    b: Bytes,
+    mut ids: IdCursor,
+    most: u64,
+    dlen: u64,
+    mut counts: List[u64],
+) -> Result[u64, Fault] {
+    let width = ids.width
+    if width == 0 || width > 25 {
+        return Ok(0)
+    }
+    // Where the second half of a group of eight is read from, which one load has up to 16 bits.
+    let apart = if width > 16 {
+        width / 2
+    } else {
+        0
+    }
+    let lift: Simd[u32, 8] = inline.lanes(LANE_LIFT, width * 8)
+    let mask: Simd[u32, 8] = simd.splat((1u32 << int.narrow(width)) - 1)
+    let entries: Simd[u32, 8] = simd.splat(int.narrow(dlen))
+    let pick0: Simd[u8, 16] = inline.lanes(LANE_BYTES, width * 32)
+    let pick1: Simd[u8, 16] = inline.lanes(LANE_BYTES, width * 32 + 16)
+    let value_bytes = (width + 7) / 8
+    let value_mask = (1u64 << (8 * value_bytes)) - 1
+    let mut eight: Inline[u32, 8] = [0; 8]
+    let end = list.len(b)
+    let mut at = ids.at
+    let mut left = most
+    while at + 8 <= end {
+        let word: u64 = list.word_le(b, at)
+        let mut header = word & 127
+        let mut from = at + 1
+        if word & 0x80 != 0 {
+            if word & 0x8000 != 0 {
+                break
+            }
+            header |= (word >> 1) & 0x3f80
+            from += 1
+        }
+        let units = header >> 1
+        if units == 0 {
+            break
+        }
+        if header & 1 == 0 {
+            if units > left {
+                break
+            }
+            let value = (word >> (8 * (from - at))) & value_mask
+            if value >= dlen || value >> width != 0 {
+                return Error(corrupt("dictionary index"))
+            }
+            counts[value] += units
+            left -= units
+            at = from + value_bytes
+            continue
+        }
+        if units * 8 > left || units * width + apart + 16 > end - from {
+            break
+        }
+        for i in 0 .. units {
+            let half0: Simd[u8, 16] = list.lanes(b, from + i * width)
+            let half1: Simd[u8, 16] = list.lanes(b, from + i * width + apart)
+            let spread: Simd[
+                u32,
+                8,
+            ] = simd.cast(simd.join(simd.swizzle(half0, pick0), simd.swizzle(half1, pick1)))
+            let v = (simd.wrapping_mul(spread, lift) >> 7) & mask
+            if simd.bitmask(simd.lt(v, entries)) != 0xff {
+                return Error(corrupt("dictionary index"))
+            }
+            inline.set_lanes(mut eight, 0, v)
+            for k in 0u64 .. 8 {
+                counts[int.widen(eight[k])] += 1
+            }
+        }
+        left -= units * 8
+        at = from + units * width
+    }
+    ids.at = at
+    ids.left -= most - left
+    Ok(most - left)
+}
+
+// Adds how often the next `count` ids have each of `dlen` entries to `counts`.
+fn count_ids(
+    b: Bytes,
+    mut ids: IdCursor,
+    count: u64,
+    dlen: u64,
+    mut counts: List[u64],
+) -> Result[(), Fault] {
+    let mut rest: List[u32] = list.new()
+    let mut want = count
+    while want > 0 {
+        if ids.held == 0 {
+            want -= count_runs(b, mut ids, want, dlen, mut counts)?
+            if want == 0 {
+                break
+            }
+        }
+        let n = next_ids(b, mut ids, want, dlen)?
+        if ids.repeated {
+            counts[int.widen(ids.value)] += n
+            pass_ids(mut ids, n)
+        } else {
+            list.clear(mut rest)
+            take_literals(b, mut ids, n, dlen, mut rest)?
+            for id in rest {
+                counts[int.widen(id)] += 1
+            }
+        }
+        want -= n
+    }
+    Ok(())
+}
+
 // Deselects the rows from `decoded` on whose value does not match. A filter column is mostly long
 // runs of one value, so each is tested once, and written out only to `materialize` the ids.
 fn filter_runs(
@@ -1627,7 +1745,8 @@ fn page_ids(body: Bytes, start: u64, count: u64) -> Result[IdCursor, Fault] {
 }
 
 // Decodes up to `most` more rows of an open page, whose ids are in `body` and whose levels are
-// in `present`, and closes it at its last row. Returns how many it decoded.
+// in `present`, and closes it at its last row. Returns how many it decoded. A `tally` takes how
+// many rows have each entry, and then how many are null, instead of the ids and the filter.
 fn decode_id_rows(
     body: Bytes,
     mut open: Option[IdPage],
@@ -1642,7 +1761,9 @@ fn decode_id_rows(
     mut kept: u64,
     materialize: bool,
     mut out: List[u32],
+    mut tally: Option[List[u64]],
 ) -> Result[u64, Fault] {
+    let materialize = materialize && option.is_none(tally)
     let mut rows = 0u64
     let mut ended = true
     if let Some(mut page) = open {
@@ -1666,6 +1787,12 @@ fn decode_id_rows(
             }
             if skipped {
                 skip_ids(body, mut page.ids, count, dlen)?
+            } else if let Some(mut counts) = tally {
+                if list.is_empty(counts) {
+                    list.fill(mut counts, dlen + 1, 0u64)
+                }
+                count_ids(body, mut page.ids, count, dlen, mut counts)?
+                counts[dlen] += rows - count
             } else {
                 consume_hybrid(
                     body,
@@ -2720,7 +2847,8 @@ fn remap_lazy_ids(
 // A column whose rows up to `decoded` are decoded. The buffers hold its rows from `run` on.
 // `coded` says whether those are dictionary ids. A run that `splits` ends where the column
 // changes between ids and plain values, so it never adds to the dictionary. One of ids can also
-// end inside a page, which then stays `open` with its body in `page_buf`.
+// end inside a page, which then stays `open` with its body in `page_buf`. With a `tally` the
+// runs of ids have none: it counts their rows by entry, and last those without one.
 type ColumnPart {
     splits: bool,
     run: u64,
@@ -2745,6 +2873,7 @@ type ColumnPart {
     page_buf: Bytes,
     present: Bytes,
     open: Option[IdPage],
+    tally: Option[List[u64]],
 }
 
 fn new_column_part(splits: bool) -> ColumnPart {
@@ -2772,6 +2901,7 @@ fn new_column_part(splits: bool) -> ColumnPart {
         page_buf: list.new(),
         present: list.new(),
         open: None,
+        tally: None,
     )
 }
 
@@ -3335,6 +3465,7 @@ fn decode_chunk_raw(
                 mut kept,
                 materialize_col,
                 mut out_ids,
+                mut part.tally,
             )?
             if option.is_none(open) {
                 let_go(mut zr, replace(mut page_buf, list.new()))
@@ -3610,6 +3741,7 @@ fn decode_chunk_raw(
                                 mut kept,
                                 materialize_col,
                                 mut out_ids,
+                                mut part.tally,
                             )?
                             if lazy_dict {
                                 remap_lazy_ids(
@@ -4076,6 +4208,7 @@ fn decode_chunk_var(
                 mut kept,
                 true,
                 mut ids,
+                mut part.tally,
             )?
             if option.is_none(open) {
                 let_go(mut zr, replace(mut page_buf, list.new()))
@@ -4339,6 +4472,7 @@ fn decode_chunk_var(
                                 mut kept,
                                 true,
                                 mut ids,
+                                mut part.tally,
                             )?
                         },
                         0 => {

@@ -2018,7 +2018,7 @@ fn count_low_ids(ids: List[u32], rows: u64, mut counts: List[u64]) -> u64 {
         r += 8
     }
     for id in 0 .. list.len(counts) {
-        counts[id] = t0[id] + t1[id] + t2[id] + t3[id]
+        counts[id] += t0[id] + t1[id] + t2[id] + t3[id]
     }
     r
 }
@@ -2027,79 +2027,85 @@ fn low_id(id: u32) -> u64 noalloc {
     int.widen(id & 255)
 }
 
-/// Counts surviving non-null occurrences per dictionary ID for a dictionary
-/// column (`Dict32Layout`, `Dict64Layout`, `DictVarLayout`) into `counts`
-/// (cleared and resized to `col_dict_entry_count`). Returns `false` if `col`
-/// is not dictionary-encoded.
-pub fn col_dict_counts(g: ColumnGroup, col: u64, mut counts: List[u64]) -> bool {
-    let dlen = col_dict_entry_count(g, col)
+// Adds the selected rows of a dictionary column to `counts`, which has its entries.
+fn add_dict_counts(g: ColumnGroup, col: u64, mut counts: List[u64]) {
+    let dlen = list.len(counts)
     let ids = col_dict_ids(g, col)
-    match g.cols[col] {
-        BufDict32(..) | BufDict64(..) | BufDictVar(..) => {
-            list.clear(mut counts)
-            list.fill(mut counts, dlen, 0u64)
-            let rows = g.rows
-            if g.all_pass {
-                let mut r = 0u64
-                if dlen == 1 || dlen == 2 {
-                    let zeros: Simd[u32, 8] = simd.splat(0u32)
-                    let ones: Simd[u32, 8] = simd.splat(1u32)
-                    let mut n0 = 0u64
-                    let mut n1 = 0u64
-                    while rows - r >= 8 {
-                        let lanes: Simd[u32, 8] = list.lanes(ids, r)
-                        n0 += int.widen(int.count_ones(simd.bitmask(simd.eq(lanes, zeros))))
-                        if dlen == 2 {
-                            n1 += int.widen(int.count_ones(simd.bitmask(simd.eq(lanes, ones))))
-                        }
-                        r += 8
-                    }
-                    counts[0] = n0
-                    if dlen == 2 {
-                        counts[1] = n1
-                    }
-                } else {
-                    if dlen < 256 && rows >= 1024 {
-                        r = count_low_ids(ids, rows, mut counts)
-                    }
-                    while rows - r >= 8 {
-                        let first = ids[r]
-                        let lanes: Simd[u32, 8] = list.lanes(ids, r)
-                        if simd.bitmask(simd.eq(lanes, simd.splat(first))) == 0xff {
-                            if first != NULL_ID {
-                                counts[int.widen(first)] += 8
-                            }
-                            r += 8
-                            continue
-                        }
-                        for _ in 0u64 .. 8 {
-                            let id = ids[r]
-                            if id != NULL_ID {
-                                counts[int.widen(id)] += 1
-                            }
-                            r += 1
-                        }
-                    }
+    let rows = g.rows
+    if g.all_pass {
+        let mut r = 0u64
+        if dlen == 1 || dlen == 2 {
+            let zeros: Simd[u32, 8] = simd.splat(0u32)
+            let ones: Simd[u32, 8] = simd.splat(1u32)
+            let mut n0 = 0u64
+            let mut n1 = 0u64
+            while rows - r >= 8 {
+                let lanes: Simd[u32, 8] = list.lanes(ids, r)
+                n0 += int.widen(int.count_ones(simd.bitmask(simd.eq(lanes, zeros))))
+                if dlen == 2 {
+                    n1 += int.widen(int.count_ones(simd.bitmask(simd.eq(lanes, ones))))
                 }
-                while r < rows {
+                r += 8
+            }
+            counts[0] += n0
+            if dlen == 2 {
+                counts[1] += n1
+            }
+        } else {
+            if dlen < 256 && rows >= 1024 {
+                r = count_low_ids(ids, rows, mut counts)
+            }
+            while rows - r >= 8 {
+                let first = ids[r]
+                let lanes: Simd[u32, 8] = list.lanes(ids, r)
+                if simd.bitmask(simd.eq(lanes, simd.splat(first))) == 0xff {
+                    if first != NULL_ID {
+                        counts[int.widen(first)] += 8
+                    }
+                    r += 8
+                    continue
+                }
+                for _ in 0u64 .. 8 {
                     let id = ids[r]
                     if id != NULL_ID {
                         counts[int.widen(id)] += 1
                     }
                     r += 1
                 }
-            } else {
-                for b in 0u64 .. list.len(g.selection.bits) {
-                    let mut live = g.selection.bits[b]
-                    while live != 0 {
-                        let id = ids[b * 64 + int.widen(int.trailing_zeros(live))]
-                        if id != NULL_ID {
-                            counts[int.widen(id)] += 1
-                        }
-                        live &= live - 1
-                    }
-                }
             }
+        }
+        while r < rows {
+            let id = ids[r]
+            if id != NULL_ID {
+                counts[int.widen(id)] += 1
+            }
+            r += 1
+        }
+    } else {
+        for b in 0u64 .. list.len(g.selection.bits) {
+            let mut live = g.selection.bits[b]
+            while live != 0 {
+                let id = ids[b * 64 + int.widen(int.trailing_zeros(live))]
+                if id != NULL_ID {
+                    counts[int.widen(id)] += 1
+                }
+                live &= live - 1
+            }
+        }
+    }
+}
+
+/// Counts surviving non-null occurrences per dictionary ID for a dictionary
+/// column (`Dict32Layout`, `Dict64Layout`, `DictVarLayout`) into `counts`
+/// (cleared and resized to `col_dict_entry_count`). Returns `false` if `col`
+/// is not dictionary-encoded.
+pub fn col_dict_counts(g: ColumnGroup, col: u64, mut counts: List[u64]) -> bool {
+    let dlen = col_dict_entry_count(g, col)
+    match g.cols[col] {
+        BufDict32(..) | BufDict64(..) | BufDictVar(..) => {
+            list.clear(mut counts)
+            list.fill(mut counts, dlen, 0u64)
+            add_dict_counts(g, col, mut counts)
             true
         },
         parquet.BufRaw32(..)
