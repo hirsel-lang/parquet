@@ -1243,12 +1243,12 @@ fn run_head(word: u64, at: u64) -> Option[(u64, u64)] noalloc {
     Some((units, from))
 }
 
-// Rows that `whole_runs` writes at once for a repeated value, and its room behind the last one.
+// Minimum size for the whole-run writer. The filtering loop also keeps this
+// many spare rows for its overlapping stores.
 const RUN_LANES: u64 = 32
 
-// Appends runs for as long as a whole one fits in `most` rows and the bytes it is read from are
-// all there. Returns how many rows they have. Most runs are short, so a repeated value is
-// written to more rows than it has and the next run goes over the rest.
+// Reserve once, then append only complete runs. The list length is the next
+// output position. A header or run that does not fit is left for the caller.
 fn whole_runs(
     b: Bytes,
     mut ids: IdCursor,
@@ -1268,13 +1268,13 @@ fn whole_runs(
     let base = list.len(out)
     // A list with room for most of the rows is not moved for the last few.
     let free = list.capacity(out) - base
-    let most = if free > most / 2 + RUN_LANES {
-        order.min(most, free - RUN_LANES)
+    let most = if free > most / 2 {
+        order.min(most, free)
     } else {
         most
     }
     let stop = base + most
-    list.fill(mut out, most + RUN_LANES, 0)
+    list.reserve(mut out, most)
     let lift: Simd[u32, 8] = inline.lanes(LANE_LIFT, width * 8)
     let mask: Simd[u32, 8] = simd.splat((1u32 << int.narrow(width)) - 1)
     let pick: Simd[u8, 32] = inline.lanes(LANE_BYTES, width * 32)
@@ -1286,29 +1286,19 @@ fn whole_runs(
     let mut top = 0u64
     let end = list.len(b)
     let mut at = ids.at
-    let mut to = base
     while at + 8 <= end {
         let word: u64 = list.word_le(b, at)
         let Some((units, from)) = run_head(word, at) else {
             break
         }
+        let to = list.len(out)
         if word & 1 == 0 {
             if units > stop - to {
                 break
             }
             let value = (word >> (8 * (from - at))) & value_mask
             top = order.max(top, value)
-            let lanes: Simd[u32, 8] = simd.splat(int.truncate(value))
-            list.set_lanes(mut out, to, lanes)
-            list.set_lanes(mut out, to + 8, lanes)
-            list.set_lanes(mut out, to + 16, lanes)
-            list.set_lanes(mut out, to + 24, lanes)
-            let mut k = RUN_LANES
-            while k < units {
-                list.set_lanes(mut out, to + k, lanes)
-                k += 8
-            }
-            to += units
+            assert(list.fill_within(mut out, units, int.truncate(value)))
             at = from + value_bytes
             continue
         }
@@ -1325,7 +1315,7 @@ fn whole_runs(
                 ] = simd.cast(simd.join(simd.swizzle(half0, pick0), simd.swizzle(half1, pick1)))
                 let v = (simd.wrapping_mul(spread, lift) >> 7) & mask
                 high = simd.max(high, v)
-                list.set_lanes(mut out, to + i * 8, v)
+                assert(list.put_lanes_within(mut out, v, 8))
             }
         } else {
             for i in 0 .. units {
@@ -1333,13 +1323,12 @@ fn whole_runs(
                 let spread: Simd[u32, 8] = simd.cast(simd.swizzle(group, pick))
                 let v = (simd.wrapping_mul(spread, lift) >> 7) & mask
                 high = simd.max(high, v)
-                list.set_lanes(mut out, to + i * 8, v)
+                assert(list.put_lanes_within(mut out, v, 8))
             }
         }
-        to += units * 8
         at = from + units * width
     }
-    list.truncate(mut out, to)
+    let to = list.len(out)
     if top >> width != 0 {
         return Error(corrupt("RLE value exceeds its bit width"))
     }

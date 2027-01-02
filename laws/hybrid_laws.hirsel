@@ -265,6 +265,45 @@ fn counted_entries(b: Bytes, width: u64, want: List[u32], top: u64) -> Result[()
     Ok(())
 }
 
+// A full destination may be reused with a live prefix. The fast path must stop before
+// the next incomplete run, leaving the ordinary reader at its header.
+@test
+fn whole_runs_keep_the_prefix_and_resume_on_run_boundaries() -> Result[(), String] {
+    let runs: List[SpecRun] = [
+        Repeat(1, 63),
+        Packed([1, 0, 0, 1, 0, 1, 1, 0]),
+        Repeat(0, 65),
+    ]
+    let cases: List[(u64, u64)] = [
+        (32, 0), (62, 0), (63, 63), (70, 63), (71, 71), (135, 71), (136, 136),
+    ]
+    for width in 1u64 .. 26 {
+        let (take data, want) = spec_encode(runs, width)
+        let mut b = take data
+        let end = list.len(b)
+        list.fill(mut b, 40, 0xff)
+        let n = list.len(want)
+        for (limit, expected) in cases {
+            let mut out = list.filled(n + 7, 0xa5a5a5a5u32)
+            let room = list.capacity(out)
+            list.truncate(mut out, 7)
+            let mut ids = id_cursor(0, width, n) ?=> |_| "valid width"
+            let read = whole_runs(b, mut ids, limit, 2, mut out) ?=> |_| "whole runs"
+            assert(read == expected && ids.left == n - expected)
+            assert(list.len(out) == 7 + read)
+            assert(list.slice(out, 7, 7 + read) == list.slice(want, 0, read))
+            dense_hybrid(b, mut ids, n - read, 2, mut out) ?=> |_| "resume"
+            assert(ids.at == end && ids.left == 0)
+            assert(list.capacity(out) == room && list.len(out) == 7 + n)
+            assert(list.slice(out, 7, 7 + n) == want)
+            for i in 0u64 .. 7 {
+                assert(out[i] == 0xa5a5a5a5u32)
+            }
+        }
+    }
+    Ok(())
+}
+
 // The second packed run is there for the first: eight ids are only read at once where enough
 // bytes follow them.
 @test
