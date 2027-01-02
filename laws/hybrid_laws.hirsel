@@ -6,6 +6,25 @@
 
 type SpecRun = Repeat(u32, u64) | Packed(List[u32])
 
+@test
+fn short_run_heads_agree_with_the_full_decoder_on_every_prefix() {
+    let mut b: Bytes = list.filled(11, 0xff)
+    // Terminate prefixes that need a third byte. Only the full reader consumes it.
+    b[5] = 1
+    for prefix in 0u64 .. 65536 {
+        list.set_word_le(mut b, 3, int.narrow::[u64, u16](prefix))
+        let word: u64 = list.word_le(b, 3)
+        let mut at = 3u64
+        let header = result.unwrap(hybrid_header(b, mut at, list.len(b)))
+        if at > 5 || header >> 1 == 0 {
+            assert(run_head(word, 3) == None)
+        } else {
+            assert(run_head(word, 3) == Some((header >> 1, at)))
+            assert((header & 1) == (word & 1))
+        }
+    }
+}
+
 fn spec_decode(b: Bytes, width: u64, count: u64) -> Option[List[u32]] {
     let mut out: List[u32] = list.new()
     let mut at: u64 = 0
