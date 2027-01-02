@@ -434,39 +434,6 @@ fn next_page_header(chunk: Bytes, mut at: u64, mut zr: DecodeReuse) -> Result[He
     Ok(take header)
 }
 
-type PageRead = Page(Header) | More(u64)
-
-// Reads the header of the page at `at`. When `chunk` ends before the page does and `rest` more
-// bytes of the chunk follow it, `at` stays and the answer is how many bytes to have from there.
-fn next_page(chunk: Bytes, rest: u64, mut at: u64, mut zr: DecodeReuse) -> Result[PageRead, Fault] {
-    let from = at
-    let left = list.len(chunk) - from
-    if left == 0 {
-        return if rest == 0 {
-            Error(Truncated)
-        } else {
-            Ok(More(1))
-        }
-    }
-    match next_page_header(chunk, mut at, mut zr) {
-        Ok(take h) => {
-            let lead = at - from
-            if h.stored > left - lead && h.stored <= left - lead + rest {
-                at = from
-                return Ok(More(lead + h.stored))
-            }
-            Ok(Page(take h))
-        },
-        Error(take e) => {
-            if rest == 0 {
-                return Error(take e)
-            }
-            at = from
-            Ok(More(left * 2))
-        },
-    }
-}
-
 fn zstd_decode_reused(
     mut zr: DecodeReuse,
     data: Bytes,
@@ -3463,8 +3430,52 @@ fn page_work_width(h: Header, field: Field) -> u64 {
     }
 }
 
-type PageStep = Ready(Header, u64, u64, u64, u64) | NeedPage(u64)
+// What the headers of a column's pages can rule out. `any` says whether an entry of the dictionary
+// passes the terms, and `null_ok` whether a null does.
+type PageTest: plain {
+    use_bits: bool,
+    has_dict: bool,
+    any: bool,
+    null_ok: bool,
+}
 
+// Whether none of the page's rows, which start at row `decoded`, are selected.
+fn page_ruled_out(
+    chunk: Bytes,
+    h: Header,
+    test: PageTest,
+    bits: List[u64],
+    decoded: u64,
+    page_idx: u64,
+    page_stats: Option[List[PageStatsEntry]],
+    info: ChunkInfo,
+    field: Field,
+    kind: Kind,
+    terms: List[ColTerm],
+) -> bool {
+    if test.use_bits && !any_kept(bits, decoded, decoded + h.values) {
+        return true
+    }
+    !list.is_empty(terms)
+        && (
+            page_index_prunes(page_stats, page_idx, decoded, h.values, field, terms)
+                || v1_stats_prunes(chunk, h, info, field, kind, terms)
+                || (
+                    test.has_dict
+                        && (h.encoding == 2 || h.encoding == 8)
+                        && !test.any
+                        && !test.null_ok
+                )
+        )
+}
+
+// The header of a page, whether its rows are ruled out, and where its bytes start and end.
+type PageStep = Ready(Header, bool, u64, u64) | NeedPage(u64)
+
+// Reads the header of the page at `at` and goes on to the next page. `rest` more bytes of the
+// chunk follow `chunk`. When that ends before a page that is needed, `at` stays and the answer
+// is how many bytes to have from there. A page that `ruled_out` refuses may end behind it, and
+// then the next one starts there.
 fn next_page_stored(
     chunk: Bytes,
     rest: u64,
@@ -3475,15 +3486,41 @@ fn next_page_stored(
     mut zr: DecodeReuse,
     field: Field,
     l: Limits,
+    rows_left: u64,
+    ruled_out: scoped fn(Header) -> bool,
 ) -> Result[PageStep, Fault] {
     let start = at
-    let h = match next_page(chunk, rest, mut at, mut zr)? {
-        Page(take h) => take h,
-        More(need) => return Ok(NeedPage(need)),
+    let end = list.len(chunk)
+    if start >= end {
+        return if start - end == rest {
+            Error(Truncated)
+        } else {
+            Ok(NeedPage(1))
+        }
     }
-    if (h.kind == DataV1 || h.kind == DataV2) && ends_run(run, field, h.encoding) {
+    let h = match next_page_header(chunk, mut at, mut zr) {
+        Ok(take h) => h,
+        Error(take e) => {
+            if rest == 0 {
+                return Error(take e)
+            }
+            at = start
+            return Ok(NeedPage((end - start) * 2))
+        },
+    }
+    let from = at
+    let data = h.kind == DataV1 || h.kind == DataV2
+    if data && ends_run(run, field, h.encoding) {
         at = start
         return Ok(NeedPage(0))
+    }
+    if data && h.values > rows_left {
+        return Error(corrupt("page value count"))
+    }
+    let skip = h.kind == OtherPage || (data && ruled_out(h))
+    if !skip && h.stored > end - from && h.stored <= end - from + rest {
+        at = start
+        return Ok(NeedPage(from - start + h.stored))
     }
     if h.plain > l.page_bytes {
         return Error(Over("page_bytes"))
@@ -3492,14 +3529,12 @@ fn next_page_stored(
         return Error(Over("group_bytes"))
     }
     reserve_work(mut work, h.plain, page_work_width(h, field))?
-    let from = at
-    let end = list.len(chunk)
-    if h.stored > end - at {
+    if h.stored > end - from + rest {
         return Error(Truncated)
     }
     at += h.stored
     budget -= h.plain
-    Ok(Ready(take h, from, at, budget, work))
+    Ok(Ready(take h, skip, from, at))
 }
 
 // The rows that a run with a page of `values` makes room for at once. A column decoded in one
@@ -3637,8 +3672,10 @@ fn decode_chunk_raw(
             }
             continue
         }
+        let test = PageTest(use_bits, has_dict, any: any_dict_match, null_ok)
         let (
             h,
+            skip,
             from,
             page_end,
         ) = match next_page_stored(
@@ -3651,19 +3688,38 @@ fn decode_chunk_raw(
             mut zr,
             field,
             l,
-        )? {
-            Ready(take h, from, next_at, next_budget, next_work) => {
-                at = next_at
-                budget = next_budget
-                work = next_work
-                (take h, from, next_at)
+            rows - decoded,
+            scoped fn(h: Header) -> bool {
+                page_ruled_out(
+                    chunk,
+                    h,
+                    test,
+                    row_bits,
+                    decoded,
+                    page_idx,
+                    page_stats,
+                    info,
+                    field,
+                    kind,
+                    col_preds,
+                )
             },
+        )? {
+            Ready(take h, skip, from, page_end) => (take h, skip, from, page_end),
             NeedPage(need) => {
                 stopped = Some(need)
                 break
             },
         }
-        let stored: View[Bytes] = list.slice(chunk, from, page_end)
+        let stored: View[Bytes] = list.slice(
+            chunk,
+            from,
+            if skip {
+                from
+            } else {
+                page_end
+            },
+        )
         match h.kind {
             OtherPage => continue,
             Dict => {
@@ -3729,32 +3785,13 @@ fn decode_chunk_raw(
                 has_dict = true
             },
             DataV1 | DataV2 => {
-                if h.values > rows - decoded {
-                    return Error(corrupt("page value count"))
-                }
                 let plain = plain_values(field, h.encoding)
                 if decoded == part.run {
                     part.coded = has_dict && (!part.splits || !plain)
                 }
                 let (levels, lead) = level_range(field, h)?
-                let blank_skip = use_bits && !any_kept(row_bits, decoded, decoded + h.values)
-                let stats_skip = !blank_skip
-                    && has_preds
-                    && (
-                        page_index_prunes(page_stats, page_idx, decoded, h.values, field, col_preds)
-                            || v1_stats_prunes(chunk, h, info, field, kind, col_preds)
-                    )
-                let dict_skip = !blank_skip
-                    && !stats_skip
-                    && has_preds
-                    && has_dict
-                    && (h.encoding == 2 || h.encoding == 8)
-                    && !any_dict_match
-                    && !null_ok
-                if blank_skip || stats_skip || dict_skip {
-                    if stats_skip || dict_skip {
-                        drop_rows(mut row_bits, mut kept, decoded, h.values)
-                    }
+                if skip {
+                    drop_rows(mut row_bits, mut kept, decoded, h.values)
                     page_idx += 1
                     if part.coded {
                         open = Some(blank_page(h.values))
@@ -4103,8 +4140,10 @@ fn decode_chunk_bool(
     let mut bits: Bytes = list.new()
     let mut stopped: Option[u64] = None
     while decoded < rows {
+        let test = PageTest(use_bits, has_dict, any: any_dict_match, null_ok)
         let (
             h,
+            skip,
             from,
             page_end,
         ) = match next_page_stored(
@@ -4121,19 +4160,38 @@ fn decode_chunk_bool(
             mut zr,
             field,
             l,
-        )? {
-            Ready(take h, from, next_at, next_budget, next_work) => {
-                at = next_at
-                budget = next_budget
-                work = next_work
-                (take h, from, next_at)
+            rows - decoded,
+            scoped fn(h: Header) -> bool {
+                page_ruled_out(
+                    chunk,
+                    h,
+                    test,
+                    row_bits,
+                    decoded,
+                    page_idx,
+                    page_stats,
+                    info,
+                    field,
+                    Bool,
+                    col_preds,
+                )
             },
+        )? {
+            Ready(take h, skip, from, page_end) => (take h, skip, from, page_end),
             NeedPage(need) => {
                 stopped = Some(need)
                 break
             },
         }
-        let stored: View[Bytes] = list.slice(chunk, from, page_end)
+        let stored: View[Bytes] = list.slice(
+            chunk,
+            from,
+            if skip {
+                from
+            } else {
+                page_end
+            },
+        )
         match h.kind {
             OtherPage => continue,
             Dict => {
@@ -4167,28 +4225,9 @@ fn decode_chunk_bool(
                 has_dict = true
             },
             DataV1 | DataV2 => {
-                if h.values > rows - decoded {
-                    return Error(corrupt("page value count"))
-                }
                 let (levels, lead) = level_range(field, h)?
-                let blank_skip = use_bits && !any_kept(row_bits, decoded, decoded + h.values)
-                let stats_skip = !blank_skip
-                    && has_preds
-                    && (
-                        page_index_prunes(page_stats, page_idx, decoded, h.values, field, col_preds)
-                            || v1_stats_prunes(chunk, h, info, field, Bool, col_preds)
-                    )
-                let dict_skip = !blank_skip
-                    && !stats_skip
-                    && has_preds
-                    && has_dict
-                    && (h.encoding == 2 || h.encoding == 8)
-                    && !any_dict_match
-                    && !null_ok
-                if blank_skip || stats_skip || dict_skip {
-                    if stats_skip || dict_skip {
-                        drop_rows(mut row_bits, mut kept, decoded, h.values)
-                    }
+                if skip {
+                    drop_rows(mut row_bits, mut kept, decoded, h.values)
                     list.fill(mut vals, h.values, 0u8)
                     if field.nullable {
                         append_absent(mut valid, decoded - part.run, h.values)
@@ -4380,8 +4419,10 @@ fn decode_chunk_var(
             }
             continue
         }
+        let test = PageTest(use_bits, has_dict, any: any_dict_match, null_ok)
         let (
             h,
+            skip,
             from,
             page_end,
         ) = match next_page_stored(
@@ -4394,19 +4435,38 @@ fn decode_chunk_var(
             mut zr,
             field,
             l,
-        )? {
-            Ready(take h, from, next_at, next_budget, next_work) => {
-                at = next_at
-                budget = next_budget
-                work = next_work
-                (take h, from, next_at)
+            rows - decoded,
+            scoped fn(h: Header) -> bool {
+                page_ruled_out(
+                    chunk,
+                    h,
+                    test,
+                    row_bits,
+                    decoded,
+                    page_idx,
+                    page_stats,
+                    info,
+                    field,
+                    kind,
+                    col_preds,
+                )
             },
+        )? {
+            Ready(take h, skip, from, page_end) => (take h, skip, from, page_end),
             NeedPage(need) => {
                 stopped = Some(need)
                 break
             },
         }
-        let stored: View[Bytes] = list.slice(chunk, from, page_end)
+        let stored: View[Bytes] = list.slice(
+            chunk,
+            from,
+            if skip {
+                from
+            } else {
+                page_end
+            },
+        )
         match h.kind {
             OtherPage => continue,
             Dict => {
@@ -4459,31 +4519,12 @@ fn decode_chunk_var(
                 has_dict = true
             },
             DataV1 | DataV2 => {
-                if h.values > rows - decoded {
-                    return Error(corrupt("page value count"))
-                }
                 if decoded == part.run {
                     part.coded = has_dict && (!part.splits || h.encoding != 0)
                 }
                 let (levels, lead) = level_range(field, h)?
-                let blank_skip = use_bits && !any_kept(row_bits, decoded, decoded + h.values)
-                let stats_skip = !blank_skip
-                    && has_preds
-                    && (
-                        page_index_prunes(page_stats, page_idx, decoded, h.values, field, col_preds)
-                            || v1_stats_prunes(chunk, h, info, field, kind, col_preds)
-                    )
-                let dict_skip = !blank_skip
-                    && !stats_skip
-                    && has_preds
-                    && has_dict
-                    && (h.encoding == 2 || h.encoding == 8)
-                    && !any_dict_match
-                    && !null_ok
-                if blank_skip || stats_skip || dict_skip {
-                    if stats_skip || dict_skip {
-                        drop_rows(mut row_bits, mut kept, decoded, h.values)
-                    }
+                if skip {
+                    drop_rows(mut row_bits, mut kept, decoded, h.values)
                     page_idx += 1
                     if part.coded {
                         open = Some(blank_page(h.values))

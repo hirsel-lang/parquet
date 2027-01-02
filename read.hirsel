@@ -1126,6 +1126,17 @@ fn loaded_bytes[H](src: ChunkSource[H]) -> u64 {
 // What to load of a chunk at a time, unless a page needs more.
 const LOAD_BYTES: u64 = 131072
 
+// What to load next after a window of `length` bytes from which to go on at `next` with at least
+// `need`. The next pages are likely about as large as this one, so a window stays as wide as its
+// widest page. But behind a page that was not needed there may be others.
+fn next_window(window: u64, length: u64, next: u64, need: u64, least: u64) -> u64 {
+    if next > length {
+        least
+    } else {
+        order.max(window, need)
+    }
+}
+
 // Decodes the chunk at `s`, loading it a few pages at a time when it is not in a buffer.
 fn decode_source_chunk[H](
     mut src: ChunkSource[H],
@@ -1145,10 +1156,11 @@ fn decode_source_chunk[H](
 ) -> Result[(ColBuf, bool), Fault] {
     let mut part = new_column_part(false)
     let mut done = 0u64
-    let mut window = match src {
+    let least = match src {
         InBuffer(_) => s.raw_len,
         InRanges(_) => LOAD_BYTES,
     }
+    let mut window = least
     let mut held = 0u64
     loop {
         let left = s.raw_len - done
@@ -1173,11 +1185,10 @@ fn decode_source_chunk[H](
             materialize_col,
         )? {
             Whole => return Ok(whole_column(take part, kind, list.len(col_preds) > 0, mut zr)),
-            // The next pages are likely about as large as this one.
             Stopped(next, need) => {
                 done += next
-                held = length - next
-                window = order.max(window, need)
+                held = length - order.min(length, next)
+                window = next_window(window, length, next, need, least)
             },
         }
     }

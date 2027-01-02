@@ -756,6 +756,9 @@ fn scan_row_numbers(mut rows: GroupReader[ScanHandle], mut _ctx: ScanSource) -> 
         mut rows,
         scoped fn(g: ColumnGroup) -> Result[(), Fault] {
             for r in 0u64 .. group_rows(g) {
+                if !group_row_kept(g, r) {
+                    continue
+                }
                 let text = result.unwrap(string.from_utf8(clone(col_var_at(g, 0, r))))
                 let n: u64 = result.unwrap(int.parse(text))
                 sum += n
@@ -766,26 +769,45 @@ fn scan_row_numbers(mut rows: GroupReader[ScanHandle], mut _ctx: ScanSource) -> 
     Ok(sum)
 }
 
-// The chunk has several pages, each larger than one load.
+// The chunks have several pages, each larger than one load. Alone, a worker loads every byte of a
+// group once, or only the headers of pages without a selected row.
 @test
-pub fn scan_files_load_each_stored_byte_once(tasks: Tasks) -> Result[(), String] {
+pub fn scan_files_load_only_the_pages_they_need(tasks: Tasks) -> Result[(), String] {
     let rows = 300000u64
-    let mut w = writer([Column(name: "n", kind: Text, nullable: false)], Uncompressed, rows)
+    let mut w = writer(
+        [
+            Column(name: "n", kind: Text, nullable: false),
+            Column(name: "row", kind: Int(64), nullable: false),
+        ],
+        Uncompressed,
+        rows,
+    )
         ?=> |_| "writer"
     for r in 0u64 .. rows {
         push_text(mut w, "\(r * 1000003)")
+        push_i64(mut w, int.narrow(r))
     }
     let data = finish(take w)
     let f = open(data, limits()) ?=> |_| "open"
     let expected = scan_metadata_size(data) + f.groups[0].chunks[0].length
     let source = scan_source(shared.new(take data), 0)
-    for width in [1u64, 2u64] {
+    let half = list.len(source.data) / 2
+    for n in 0u64 .. 4 {
+        let (width, from) = (1 + n % 2, n / 2 * 299000)
         let mut sum = 0u64
         let stats = scan_files_parallel(
             tasks,
             width,
             1,
-            Query(columns: None, groups: None, filter: None),
+            Query(
+                columns: Some(["n"]),
+                groups: None,
+                filter: if from == 0 {
+                    None
+                } else {
+                    Some(Ge("row", Signed(int.narrow(from))))
+                },
+            ),
             limits(),
             scoped fn() -> ScanSource {
                 clone(source)
@@ -799,11 +821,15 @@ pub fn scan_files_load_each_stored_byte_once(tasks: Tasks) -> Result[(), String]
             },
         )
             ?=> |f| "scan failed: \(reason(f))"
-        if sum != rows * (rows - 1) / 2 * 1000003 {
+        if sum != (rows - from) * (rows - 1 + from) / 2 * 1000003 {
             return Error("a page kept between loads changed")
         }
-        if stats.bytes_read != expected {
-            return Error("expected \(expected) bytes, read \(stats.bytes_read)")
+        let read = stats.bytes_read
+        if width == 1 && from == 0 && read != expected {
+            return Error("expected \(expected) bytes, read \(read)")
+        }
+        if width == 1 && from > 0 && read > half {
+            return Error("read \(read) bytes for the last rows")
         }
     }
     Ok(())
@@ -1009,9 +1035,13 @@ fn misread_copy(g: ColumnGroup, rows: List[u64]) -> Result[Option[String], Fault
     Ok(clone(read[0]))
 }
 
-// Reads a group of the piece file and returns the rows after the last one it checked.
-fn scan_pieces(mut rows: GroupReader[ScanHandle], mut source: ScanSource) -> Result[u64, Fault] {
+// Reads a part of the piece file and returns its first selected row and the one after the last.
+fn scan_pieces(
+    mut rows: GroupReader[ScanHandle],
+    mut source: ScanSource,
+) -> Result[Option[(u64, u64)], Fault] {
     let trial = source.arg
+    let mut first: Option[u64] = None
     let mut next = 0u64
     each_rows(
         mut rows,
@@ -1021,10 +1051,16 @@ fn scan_pieces(mut rows: GroupReader[ScanHandle], mut source: ScanSource) -> Res
                 if !group_row_kept(g, i) {
                     continue
                 }
-                while next < PIECE_ROWS && !piece_selects(trial, next) {
-                    next += 1
-                }
                 let fields = group_fields(g)
+                if first == None {
+                    for c in 0u64 .. list.len(fields) {
+                        if let ("id", Signed(id)) = (fields[c].name, col_cell(g, c, i)) {
+                            next = int.narrow(id)
+                        }
+                    }
+                    first = Some(next)
+                }
+                next = next_selected(trial, next)
                 for c in 0u64 .. list.len(fields) {
                     let want = piece_cell(fields[c].name, next)
                     if !same_cell(col_cell(g, c, i), want) {
@@ -1043,40 +1079,70 @@ fn scan_pieces(mut rows: GroupReader[ScanHandle], mut source: ScanSource) -> Res
             Ok(())
         },
     )?
+    Ok(
+        match first {
+            Some(row) => Some((row, next)),
+            None => None,
+        },
+    )
+}
+
+// The first selected row from `row` on.
+fn next_selected(trial: u64, row: u64) -> u64 {
+    let mut next = row
     while next < PIECE_ROWS && !piece_selects(trial, next) {
         next += 1
     }
-    Ok(next)
+    next
 }
 
 // The pages of the five columns end at different rows, some hold more rows than a run, and the
-// notes change from dictionary ids to plain values inside the chunk.
+// notes change from dictionary ids to plain values inside the chunk. Several workers get the
+// group in parts.
 @test
 pub fn group_pieces_hold_the_selected_rows_in_order(tasks: Tasks) -> Result[(), String] {
     let data = piece_file()?
-    for trial in 0u64 .. 6 {
+    for n in 0u64 .. 12 {
+        let (trial, workers) = (n / 2, 1 + n % 2 * 2)
         let source = scan_source(data, trial)
-        let _ = scan_files_parallel(
+        let mut next = 0u64
+        let mut parts = 0u64
+        let stats = scan_files(
             tasks,
+            workers,
             1,
-            1,
-            piece_query(trial),
-            limits(),
+            ScanRequest(query: piece_query(trial), by: None, limits: limits()),
             scoped fn() -> ScanSource {
                 clone(source)
             },
             open_scan_source,
             load_scan_source,
             scan_pieces,
-            scoped fn(_i: u64, _j: u64, take end: u64) -> Result[(), Fault] {
-                if end == PIECE_ROWS {
-                    Ok(())
-                } else {
-                    Error(Shape("query \(trial) lost row \(end)"))
+            1,
+            scoped fn(
+                _i: u64,
+                _j: u64,
+                take checked: Option[(u64, u64)],
+            ) -> Result[Option[Cell], Fault] {
+                parts += 1
+                let Some((first, end)) = checked else {
+                    return Ok(None)
                 }
+                next = next_selected(trial, next)
+                if next != first {
+                    return Error(Shape("row \(next) lost or read twice in query \(trial)"))
+                }
+                next = end
+                Ok(None)
             },
         )
             ?=> |f| "scan failed: \(reason(f))"
+        if next_selected(trial, next) != PIECE_ROWS {
+            return Error("query \(trial) lost row \(next)")
+        }
+        if stats.groups != 1 || (parts > 1) != (workers > 1) {
+            return Error("query \(trial) read \(stats.groups) groups in \(parts) parts")
+        }
     }
     Ok(())
 }
@@ -1144,13 +1210,12 @@ fn entry_cell(g: ColumnGroup, e: u64) -> Cell {
     }
 }
 
-// Counts the values of the only column against the selected rows. Returns whether any of them
-// came from a dictionary.
+// How many selected rows have each value of the only column, and whether any of them came from a
+// dictionary.
 fn scan_piece_values(
     mut rows: GroupReader[ScanHandle],
-    mut source: ScanSource,
-) -> Result[bool, Fault] {
-    let trial = source.arg
+    mut _source: ScanSource,
+) -> Result[(Shared[List[u64]], bool), Fault] {
     let mut name = ""
     let mut counted = false
     let mut left = list.filled(PIECE_ROWS + 1, 0u64)
@@ -1177,51 +1242,66 @@ fn scan_piece_values(
             Ok(())
         },
     )?
-    for r in 0u64 .. PIECE_ROWS {
-        if piece_selects(trial, r) {
-            let slot = piece_slot(name, piece_cell(name, r))
-            if left[slot] == 0 {
-                return Error(Shape("\(name) lost a row like \(r) in query \(trial)"))
-            }
-            left[slot] -= 1
-        }
-    }
-    for n in left {
-        if n != 0 {
-            return Error(Shape("\(name) has rows too many in query \(trial)"))
-        }
-    }
-    Ok(counted)
+    Ok((shared.new(take left), counted))
 }
 
 @test
 pub fn values_count_the_selected_rows(tasks: Tasks) -> Result[(), String] {
     let data = piece_file()?
-    for trial in 0u64 .. 6 {
+    for n in 0u64 .. 12 {
+        let (trial, workers) = (n / 2, 1 + n % 2 * 2)
         for name in ["id", "note", "code", "flag", "tier"] {
             let source = scan_source(data, trial)
             let Query(filter: take filter, ..) = piece_query(trial)
-            let _ = scan_files_parallel(
+            let mut left = list.filled(PIECE_ROWS + 1, 0u64)
+            let mut coded = false
+            let _ = scan_files(
                 tasks,
+                workers,
                 1,
-                1,
-                Query(columns: Some([clone(name)]), groups: None, filter: take filter),
-                limits(),
+                ScanRequest(
+                    query: Query(columns: Some([clone(name)]), groups: None, filter: take filter),
+                    by: None,
+                    limits: limits(),
+                ),
                 scoped fn() -> ScanSource {
                     clone(source)
                 },
                 open_scan_source,
                 load_scan_source,
                 scan_piece_values,
-                scoped fn(_i: u64, _j: u64, take counted: bool) -> Result[(), Fault] {
-                    if counted || name == "id" || name == "flag" {
-                        Ok(())
-                    } else {
-                        Error(Shape("\(name) read by its rows"))
+                1,
+                scoped fn(
+                    _i: u64,
+                    _j: u64,
+                    take part: (Shared[List[u64]], bool),
+                ) -> Result[Option[Cell], Fault] {
+                    let (counts, counted) = take part
+                    for slot in 0u64 .. PIECE_ROWS + 1 {
+                        left[slot] += counts[slot]
                     }
+                    coded = coded || counted
+                    Ok(None)
                 },
             )
                 ?=> |f| "scan failed: \(reason(f))"
+            if !coded && name != "id" && name != "flag" {
+                return Error("\(name) read by its rows")
+            }
+            for r in 0u64 .. PIECE_ROWS {
+                if piece_selects(trial, r) {
+                    let slot = piece_slot(name, piece_cell(name, r))
+                    if left[slot] == 0 {
+                        return Error("\(name) lost a row like \(r) in query \(trial)")
+                    }
+                    left[slot] -= 1
+                }
+            }
+            for count in left {
+                if count != 0 {
+                    return Error("\(name) has rows too many in query \(trial)")
+                }
+            }
         }
     }
     Ok(())

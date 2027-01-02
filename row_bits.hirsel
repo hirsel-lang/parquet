@@ -18,6 +18,15 @@ fn all_rows(rows: u64) -> List[u64] {
     take bits
 }
 
+// The rows `from .. to` of `rows`.
+fn rows_between(from: u64, to: u64, rows: u64) -> List[u64] {
+    let mut bits = all_rows(rows)
+    let mut kept = rows
+    drop_rows(mut bits, mut kept, 0, from)
+    drop_rows(mut bits, mut kept, to, rows - to)
+    take bits
+}
+
 fn row_kept(bits: List[u64], r: u64) -> bool noalloc {
     (bits[r >> 6] >> (r & 63)) & 1 == 1
 }

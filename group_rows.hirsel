@@ -15,8 +15,8 @@ type RunColumn {
     wanted: bool,
 }
 
-/// One row group of a scanned file, which its fold reads front to back. `each_rows` decodes
-/// it a few pages at a time, so a fold never holds a whole group's columns.
+/// A row group of a scanned file or a part of its rows, which a fold reads front to back.
+/// `each_rows` decodes it a few pages at a time, so a fold never holds a whole group's columns.
 pub opaque type GroupReader[H] {
     handle: H,
     load: LoadRange[H],
@@ -31,12 +31,14 @@ pub opaque type GroupReader[H] {
     filters: List[u64],
     residuals: List[CompiledPred],
     in_residual: List[bool],
-    // The rows still selected, unless the whole group is.
+    // The rows still selected, unless the whole group is. Those outside the part never are.
     bits: List[u64],
     kept: u64,
     // Rows before `next` are handed out or dropped, and the residuals are tested before `tested`.
     next: u64,
     tested: u64,
+    end: u64,
+    whole: bool,
     fields: List[Field],
     col_indices: List[u64],
     zr: DecodeReuse,
@@ -47,6 +49,8 @@ fn open_group_rows[H](
     load: LoadRange[H],
     meta: UnpackedReadMeta,
     grp: GroupSpanRef,
+    from: u64,
+    to: u64,
     take stats: Shared[List[Stats]],
     take filter: Option[CompiledPred],
     take zr: DecodeReuse,
@@ -63,6 +67,10 @@ fn open_group_rows[H](
     if let Some(cp) = filter {
         collect_top_and(cp, mut single, mut residuals, mut in_residual)
         bits = all_rows(grp.rows)
+    }
+    let whole = to - from == grp.rows
+    if !whole {
+        bits = rows_between(from, to, grp.rows)
     }
     let mut filters: List[u64] = list.new()
     for (_, _, c) in filter_columns(single, slices, meta.kinds) {
@@ -111,9 +119,11 @@ fn open_group_rows[H](
         residuals: take residuals,
         in_residual: take in_residual,
         bits: take bits,
-        kept: grp.rows,
-        next: 0,
+        kept: to - from,
+        next: from,
         tested: 0,
+        end: to,
+        whole,
         fields: take fields,
         col_indices: take col_indices,
         zr: take zr,
@@ -221,11 +231,10 @@ fn decode_runs[H](
                     column.done += length
                     column.held = 0
                 },
-                // The next pages are likely about as large as this one.
                 Stopped(next, need) => {
                     column.done += next
-                    column.held = length - next
-                    column.window = order.max(column.window, need)
+                    column.held = length - order.min(length, next)
+                    column.window = next_window(column.window, length, next, need, LOAD_BYTES)
                 },
             }
         }
@@ -338,9 +347,9 @@ fn test_residuals[H](mut g: GroupReader[H], from: u64, to: u64) {
 // The next rows with a selected one among them: as many as every column has decoded.
 fn next_rows[H](mut g: GroupReader[H]) -> Result[Option[ColumnGroup], Fault] {
     let proj = list.len(g.col_indices)
-    while g.next < g.rows {
+    while g.next < g.end {
         let from = g.next
-        let mut to = g.rows
+        let mut to = g.end
         let mut live = true
         for i in 0u64 .. list.len(g.filters) {
             let c = g.filters[i]
@@ -455,7 +464,8 @@ pub fn each_value[H](
     if list.len(g.col_indices) != 1 {
         return Error(Shape("the values of one column need a query for it alone"))
     }
-    // A filter on the column itself is for its entries to pass. Any other chooses rows.
+    // A filter on the column itself is for its entries to pass. Any other chooses rows. A part of
+    // a group does not, since it starts and ends where runs of ids do (`part_rows`).
     let alone = list.len(g.columns) == 1 && list.is_empty(g.residuals)
     let mut counts = spare_u64(mut g.zr, RUN_ROWS)
     if alone {
@@ -542,7 +552,13 @@ pub fn rows_group_index[H](g: GroupReader[H]) -> u64 {
 }
 
 /// What the file says about projected column `col` in this row group, without decoding it.
-/// Every value lies within the bounds, which for text may be shortened.
+/// Every value lies within the bounds, which for text may be shortened. The numbers of nulls and
+/// NaNs are there only when `g` reads the whole group.
 pub fn rows_stats[H](g: GroupReader[H], col: u64) -> Stats {
-    clone(g.stats[col])
+    let mut stats = clone(g.stats[col])
+    if !g.whole {
+        stats.nulls = None
+        stats.nans = None
+    }
+    take stats
 }

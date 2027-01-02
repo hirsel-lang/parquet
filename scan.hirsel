@@ -94,9 +94,11 @@ type ScanStep[
     A: cross,
 ]: cross =
     ReadFooter(Shared[ScanRequest])
-    | FoldGroup(
+    | FoldRows(
         Shared[ReadMeta],
         ScanGroup,
+        u64,
+        u64,
         Option[CompiledPred],
         fn(mut GroupReader[H], mut C) -> Result[A, Fault],
     )
@@ -108,7 +110,7 @@ type ScanJob[H, C: cross, A: cross]: cross {
     step: ScanStep[H, C, A],
 }
 
-type ScanPart[A: cross]: cross = FooterRead(ScanFile) | GroupFolded(u64, A)
+type ScanPart[A: cross]: cross = FooterRead(ScanFile) | RowsFolded(u64, A)
 
 fn read_scan_footer[H](
     mut h: H,
@@ -184,7 +186,7 @@ fn run_scan_step[H, C: cross, A: cross](
             let mut h = take handle
             Ok(FooterRead(read_scan_footer(mut h, size, load, wanted)?))
         },
-        FoldGroup(packed, ScanGroup(take grp, take stats), take bound, fold) => {
+        FoldRows(packed, ScanGroup(take grp, take stats), from, to, take bound, fold) => {
             let mut meta = unpack_read_meta(packed)
             let mut terms: List[CompiledPred] = list.new()
             if !grp.all_pass {
@@ -205,6 +207,8 @@ fn run_scan_step[H, C: cross, A: cross](
                 load,
                 meta,
                 grp,
+                from,
+                to,
                 take stats,
                 take filter,
                 replace(mut zr, new_decode_reuse()),
@@ -212,7 +216,7 @@ fn run_scan_step[H, C: cross, A: cross](
             let folded = fold(mut group, mut ctx)
             let (loaded, take kept) = close_group_rows(take group)
             zr = take kept
-            Ok(GroupFolded(loaded, folded?))
+            Ok(RowsFolded(loaded, folded?))
         },
     }
 }
@@ -226,11 +230,11 @@ fn run_scan_step[H, C: cross, A: cross](
 /// The workers first read every footer, so a file that cannot be read or has other columns
 /// fails the scan before any fold. Then they open the file again for each row group and load
 /// that group's chunks a few pages at a time. Both callbacks run on every worker at once.
-/// `fold` runs once for each
-/// row group whose statistics do not rule it out, and reads its rows with `each_rows`. Merge
-/// runs on the calling unit and gets one result per fold in (file, row
-/// group) order. An error leaves the already merged prefix visible and stops
-/// further merges.
+/// `fold` runs for each row group whose statistics do not rule it out, and reads its rows with
+/// `each_rows`. A group that holds much of what the scan has left comes in several parts, each
+/// with a fold of its own, so that every worker has a share of it. Merge runs on the calling
+/// unit and gets one result per fold in the order of files, row groups and rows. An error
+/// leaves the already merged prefix visible and stops further merges.
 pub fn scan_files_parallel[H, C: cross, A: cross](
     tasks: Tasks,
     workers: u64,
@@ -252,6 +256,7 @@ pub fn scan_files_parallel[H, C: cross, A: cross](
         open_file,
         load,
         fold,
+        PART_BYTES,
         scoped fn(file: u64, group: u64, take a: A) -> Result[Option[Cell], Fault] {
             merge(file, group, take a)?
             Ok(None)
@@ -324,7 +329,7 @@ fn can_win(s: Stats, best: Option[Cell], rows: u64, bound: Cell, low: bool) -> b
 /// Scan for the first rows by one column, such as the ten earliest. This is
 /// `scan_files_parallel` with row groups visited by their statistics, those that may hold the
 /// best keys first, and with rows left out that cannot win any more. `merge` returns the key
-/// of the last row it would keep now, or `None` while it has room. Every group that starts
+/// of the last row it would keep now, or `None` while it has room. Every fold that starts
 /// later reads only rows whose key is at least as good, ties included, and a group whose
 /// statistics rule that out is skipped. Rows with a null or NaN key must rank last,
 /// because no bound lets them through. `by` has to be one of the query's columns.
@@ -352,11 +357,13 @@ pub fn scan_files_top[H, C: cross, A: cross](
         open_file,
         load,
         fold,
+        PART_BYTES,
         merge,
     )
 }
 
-// Reads every footer and then folds the row groups, both on the same workers.
+// Reads every footer and then folds the row groups, both on the same workers. A group
+// is not read in parts of fewer than `part_bytes` stored ones.
 fn scan_files[H, C: cross, A: cross](
     tasks: Tasks,
     workers: u64,
@@ -366,6 +373,7 @@ fn scan_files[H, C: cross, A: cross](
     open_file: fn(C, u64) -> Result[(H, u64), Fault],
     load: LoadRange[H],
     fold: fn(mut GroupReader[H], mut C) -> Result[A, Fault],
+    part_bytes: u64,
     merge: scoped fn(u64, u64, take A) -> Result[Option[Cell], Fault],
 ) -> Result[ScanStats, Fault] {
     let mut stats = ScanStats(files: 0, groups: 0, skipped: 0, bytes_read: 0, workers: 0)
@@ -383,11 +391,34 @@ fn scan_files[H, C: cross, A: cross](
         open_file,
         load,
         fold,
+        part_bytes,
         merge,
     )
     close_ordered(take pool)
     scanned?
     Ok(stats)
+}
+
+// Parts of what is left that each worker could still get. So they get smaller towards the end, and
+// the workers finish together.
+const PARTS_PER_WORKER: u64 = 4
+
+// The stored bytes worth a part. Each part reads the dictionaries of its columns again, and the
+// pages it shares with its neighbours.
+const PART_BYTES: u64 = 4194304
+
+// How many of the `rows` a part takes that gets `share` of their `stored` bytes. The next one starts
+// where a run does, which `each_value` relies on.
+fn part_rows(rows: u64, stored: u64, share: u64) -> u64 {
+    order.min(rows, (rows * share / stored + RUN_ROWS - 1) / RUN_ROWS * RUN_ROWS)
+}
+
+fn stored_bytes(grp: GroupSpanRef) -> u64 {
+    let mut stored = 0u64
+    for length in grp.raw_lens {
+        stored += length
+    }
+    stored
 }
 
 fn scan_on[H, C: cross, A: cross](
@@ -399,6 +430,7 @@ fn scan_on[H, C: cross, A: cross](
     open_file: fn(C, u64) -> Result[(H, u64), Fault],
     load: LoadRange[H],
     fold: fn(mut GroupReader[H], mut C) -> Result[A, Fault],
+    part_bytes: u64,
     merge: scoped fn(u64, u64, take A) -> Result[Option[Cell], Fault],
 ) -> Result[(), Fault] {
     let mut opened: List[ScanFile] = list.with_capacity(files)
@@ -437,6 +469,7 @@ fn scan_on[H, C: cross, A: cross](
     }
     let ranks = option.is_some(wanted.by)
     let mut ranked: List[RankedGroup] = list.new()
+    let mut left = 0u64
     for file in 0u64 .. files {
         for take group in replace(mut opened[file].groups, list.new()) {
             let best = if !ranks {
@@ -446,13 +479,18 @@ fn scan_on[H, C: cross, A: cross](
             } else {
                 ranking_key(clone(group.stats[key].max))
             }
+            left += stored_bytes(group.grp)
             list.push(mut ranked, RankedGroup(file, group: take group, best: take best))
         }
     }
     if ranks {
         rank_groups(mut ranked, low)
     }
+    let workers = pool.workers
+    // The next row to read is the one at `from` of group `next`, with `stored` more bytes of it.
     let mut next = 0u64
+    let mut from = 0u64
+    let mut stored = 0u64
     let mut loaded = 0u64
     fold_ordered(
         mut pool,
@@ -460,7 +498,10 @@ fn scan_on[H, C: cross, A: cross](
         scoped fn(bound: Option[Cell]) -> Result[Option[OrderedJob[ScanJob[H, C, A]]], Fault] {
             while next < list.len(ranked) {
                 let RankedGroup(file, group, best) = ranked[next]
-                next += 1
+                let rest = group.grp.rows - from
+                if from == 0 {
+                    stored = stored_bytes(group.grp)
+                }
                 let meta = opened[file].meta
                 let mut term: Option[CompiledPred] = None
                 if let Some(value) = bound {
@@ -471,7 +512,12 @@ fn scan_on[H, C: cross, A: cross](
                         return Error(Predicate("the merge's key does not compare with the column"))
                     }
                     if !can_win(group.stats[key], best, group.grp.rows, value, low) {
-                        stats.skipped += 1
+                        if from == 0 {
+                            stats.skipped += 1
+                        }
+                        left -= stored
+                        next += 1
+                        from = 0
                         continue
                     }
                     let side = if low {
@@ -481,12 +527,34 @@ fn scan_on[H, C: cross, A: cross](
                     }
                     term = Some(CmpCol(key, TermCmp(side, clone(value))))
                 }
-                stats.groups += 1
+                if from == 0 {
+                    stats.groups += 1
+                }
+                let share = order.max(part_bytes, left / (workers * PARTS_PER_WORKER))
+                let rows = if workers == 1 || stored < share + share / 2 {
+                    rest
+                } else {
+                    part_rows(rest, stored, share)
+                }
+                let taken = if rows == rest {
+                    stored
+                } else {
+                    stored * rows / rest
+                }
+                left -= taken
+                stored -= taken
+                let start = from
+                let to = from + rows
+                from = to
+                if rows == rest {
+                    next += 1
+                    from = 0
+                }
                 let step: ScanStep[
                     H,
                     C,
                     A,
-                ] = FoldGroup(shared.share(meta), clone(group), take term, fold)
+                ] = FoldRows(shared.share(meta), clone(group), start, to, take term, fold)
                 return Ok(Some(OrderedJob(
                     file,
                     group: group.grp.group_idx,
@@ -496,7 +564,7 @@ fn scan_on[H, C: cross, A: cross](
             Ok(None)
         },
         scoped fn(file: u64, group: u64, take part: ScanPart[A]) -> Result[Option[Cell], Fault] {
-            let GroupFolded(read, take a) = take part else {
+            let RowsFolded(read, take a) = take part else {
                 return Error(Decode)
             }
             loaded += read
@@ -607,7 +675,7 @@ fn fold_ordered[J: cross, C: cross, A: cross](
     }
 }
 
-// A worker folds one group and has the next one waiting, so it never idles until the
+// A worker folds one part and has the next one waiting, so it never idles until the
 // calling unit answers.
 const GROUPS_PER_WORKER: u64 = 2
 

@@ -192,17 +192,19 @@ To execute one query across immutable files, call
 - The scanner checks projected names, logical kinds and units across files. It
   skips groups using their statistics. For the rest, a worker loads and decodes
   projected and predicate chunks a few pages at a time, the predicate columns
-  first, and skips the other columns' pages when none of their rows pass.
-- `fold(mut rows, mut ctx)` runs once for each of those row groups and returns its
+  first, and neither loads nor decodes the other columns' pages when none of
+  their rows pass.
+- `fold(mut rows, mut ctx)` runs once for each of those row groups, or for each
+  part of one that holds much of what the scan has left, and returns its
   partial result. It calls `each_rows(mut rows, step)`, which calls
   `step(group)` with a few pages of rows at a time, in order, and leaves out
-  stretches without a selected row. A group that has none still gets its fold.
+  stretches without a selected row. A part that has none still gets its fold.
   `rows_group_index(rows)` is the row group's index in its file.
-  `rows_stats(rows, col)` has the null count and the bounds that the footer
-  gives for a projected column, so a fold that needs no more can skip
-  `each_rows` and nothing is loaded.
+  `rows_stats(rows, col)` has the bounds that the footer gives for a projected
+  column, and the null count when `rows` is a whole group. A fold that needs no
+  more can skip `each_rows`, and then nothing is loaded.
 - `each_value(mut rows, step)` reads the only projected column by its values instead, for
-  a fold that counts them. `step(group, counts)` gets the row group's dictionary once, as
+  a fold that counts them. `step(group, counts)` gets the dictionary once, as
   a group without rows, with the number of selected rows for each entry and one more
   number for the nulls. It counts the ids where they are stored, and a filter on that
   column tests the entries. Values stored outside the dictionary come as rows, with no counts.
@@ -213,11 +215,11 @@ To execute one query across immutable files, call
   dictionary ID. Nulls and excluded rows give `Missing` or empty bytes.
   `group_row_kept` and `col_cell` tell them apart from empty values.
 - `merge(file, group, take partial)` runs on the coordinator in file order
-  and original row-group order. A failure leaves earlier merges visible.
+  and original row-group order, and the parts of a group in row order. A failure leaves earlier merges visible.
   Returning an error from `merge` stops further merges and closes the pool.
 
-Each worker folds one group and has the next one waiting, and at most three
-groups per worker are started or waiting to merge. A waiting group costs only
+Each worker folds one group or part and has the next one waiting, and at most
+three per worker are started or waiting to merge. A waiting one costs only
 its plan and a finished one only its partial result. The plans of all files stay
 in memory for the whole scan. Set the root memory limit
 for a few decoded pages of every column per worker, those partials, your
